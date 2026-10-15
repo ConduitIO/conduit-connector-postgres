@@ -1215,6 +1215,118 @@ specification:
         validations:
           - type: inclusion
             value: auto,logrepl
+      - name: debezium.binary.handling.mode
+        description: |-
+          BinaryHandlingMode is Debezium's binary.handling.mode. Only "bytes" is
+          supported in this version.
+        type: string
+        default: bytes
+        validations: []
+      - name: debezium.compat
+        description: |-
+          Compat is the Debezium version boundary the output emulates: "2.6"
+          (Debezium 2.6 to 2.7) or "3.5" (3.5 and later).
+        type: string
+        default: "3.5"
+        validations: []
+      - name: debezium.decimal.handling.mode
+        description: |-
+          DecimalHandlingMode is Debezium's decimal.handling.mode. Only
+          "precise" is supported in this version.
+        type: string
+        default: precise
+        validations: []
+      - name: debezium.enabled
+        description: |-
+          Enabled switches the output mode. Off by default; with it off the
+          connector's output is unchanged.
+        type: bool
+        default: "false"
+        validations: []
+      - name: debezium.format.version
+        description: FormatVersion is the revision of Conduit's emulation; only 1 exists.
+        type: int
+        default: "1"
+        validations: []
+      - name: debezium.hstore.handling.mode
+        description: |-
+          HstoreHandlingMode is Debezium's hstore.handling.mode. Only "json" is
+          supported in this version.
+        type: string
+        default: json
+        validations: []
+      - name: debezium.interval.handling.mode
+        description: |-
+          IntervalHandlingMode is Debezium's interval.handling.mode. Only
+          "numeric" is supported in this version.
+        type: string
+        default: numeric
+        validations: []
+      - name: debezium.money.fraction.digits
+        description: |-
+          MoneyFractionDigits is Debezium's money.fraction.digits, the scale of
+          money columns.
+        type: int
+        default: "2"
+        validations: []
+      - name: debezium.provide.transaction.metadata
+        description: |-
+          ProvideTransactionMetadata is Debezium's provide.transaction.metadata:
+          fill each event's transaction block. The transaction topic is not
+          produced.
+        type: bool
+        default: "false"
+        validations: []
+      - name: debezium.schema.drift
+        description: |-
+          SchemaDrift is the schema drift policy in this mode, used instead of
+          logrepl.schemaDrift.policy: "evolve" (default; additive changes pass,
+          narrowing ones halt) or "halt".
+        type: string
+        default: evolve
+        validations: []
+      - name: debezium.skipped.operations
+        description: |-
+          SkippedOperations is Debezium's skipped.operations. Only "t" (skip
+          truncates, Debezium's default) is supported in this version.
+        type: string
+        default: t
+        validations: []
+      - name: debezium.time.precision.mode
+        description: |-
+          TimePrecisionMode is Debezium's time.precision.mode. Only "adaptive"
+          is supported in this version.
+        type: string
+        default: adaptive
+        validations: []
+      - name: debezium.topic.delimiter
+        description: TopicDelimiter is Debezium's topic.delimiter.
+        type: string
+        default: .
+        validations: []
+      - name: debezium.topic.prefix
+        description: |-
+          TopicPrefix is Debezium's topic.prefix: the first part of every topic
+          name, source.name, and the schema names. Required when enabled.
+        type: string
+        default: ""
+        validations: []
+      - name: debezium.unavailable.value.placeholder
+        description: |-
+          UnavailableValuePlaceholder is Debezium's
+          unavailable.value.placeholder, written for unchanged TOAST values.
+        type: string
+        default: __debezium_unavailable_value
+        validations: []
+      - name: debezium.version
+        description: |-
+          Version is the source.version value. Empty means the release the
+          output was verified against for the compat level (2.7.4.Final for
+          2.6, 3.7.0.Final for 3.5). `conduit migrate kafka-connect` sets the
+          version of the connector it replaces.
+        type: string
+        default: ""
+        validations: []
       - name: json.invalidUTF8
         description: |-
           JSONInvalidUTF8 is what the source does with a json or jsonb value

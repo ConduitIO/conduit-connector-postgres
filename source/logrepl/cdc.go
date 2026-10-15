@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
+	"github.com/conduitio/conduit-connector-postgres/source/debezium"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/schema"
@@ -74,6 +75,9 @@ type CDCConfig struct {
 	// BeaconFailureTimeout is how long failing beacons may hold an idle slot
 	// back (internal.Beacons.Abandoned); zero means the default.
 	BeaconFailureTimeout time.Duration
+	// Debezium switches the handler to Debezium-mode records, nil in the
+	// default mode.
+	Debezium *debezium.Settings
 }
 
 // CDCIterator asynchronously listens for events from the logical replication
@@ -238,6 +242,10 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 			_ = sub.Teardown(ctx)
 			return nil, err
 		}
+	}
+	if c.Debezium != nil {
+		sub.SessionParams = debezium.ReplicationSessionParams()
+		sub.OnSkip = handler.dbz.Skipped
 	}
 	// The handler stamps each record's position with the subscription's
 	// current change key. Set before the subscription goroutine starts.
@@ -999,6 +1007,11 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	}
 	handler.SetJSONPolicy(c.JSON)
 	handler.SetTableNamespaces(namespaces)
+	if c.Debezium != nil {
+		// Gated: the default mode builds records from pgx values and opens
+		// no catalog connection.
+		handler.dbz = debezium.NewBuilder(*c.Debezium, pool)
+	}
 	return handler, nil
 }
 

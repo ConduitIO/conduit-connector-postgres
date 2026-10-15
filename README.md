@@ -1216,6 +1216,89 @@ pipelines:
           # Type: string
           # Required: no
           cdcMode: "auto"
+          # BinaryHandlingMode is Debezium's binary.handling.mode. Only "bytes"
+          # is supported in this version.
+          # Type: string
+          # Required: no
+          debezium.binary.handling.mode: "bytes"
+          # Compat is the Debezium version boundary the output emulates: "2.6"
+          # (Debezium 2.6 to 2.7) or "3.5" (3.5 and later).
+          # Type: string
+          # Required: no
+          debezium.compat: "3.5"
+          # DecimalHandlingMode is Debezium's decimal.handling.mode. Only
+          # "precise" is supported in this version.
+          # Type: string
+          # Required: no
+          debezium.decimal.handling.mode: "precise"
+          # Enabled switches the output mode. Off by default; with it off the
+          # connector's output is unchanged.
+          # Type: bool
+          # Required: no
+          debezium.enabled: "false"
+          # FormatVersion is the revision of Conduit's emulation; only 1 exists.
+          # Type: int
+          # Required: no
+          debezium.format.version: "1"
+          # HstoreHandlingMode is Debezium's hstore.handling.mode. Only "json"
+          # is supported in this version.
+          # Type: string
+          # Required: no
+          debezium.hstore.handling.mode: "json"
+          # IntervalHandlingMode is Debezium's interval.handling.mode. Only
+          # "numeric" is supported in this version.
+          # Type: string
+          # Required: no
+          debezium.interval.handling.mode: "numeric"
+          # MoneyFractionDigits is Debezium's money.fraction.digits, the scale
+          # of money columns.
+          # Type: int
+          # Required: no
+          debezium.money.fraction.digits: "2"
+          # ProvideTransactionMetadata is Debezium's
+          # provide.transaction.metadata: fill each event's transaction block.
+          # The transaction topic is not produced.
+          # Type: bool
+          # Required: no
+          debezium.provide.transaction.metadata: "false"
+          # SchemaDrift is the schema drift policy in this mode, used instead of
+          # logrepl.schemaDrift.policy: "evolve" (default; additive changes
+          # pass, narrowing ones halt) or "halt".
+          # Type: string
+          # Required: no
+          debezium.schema.drift: "evolve"
+          # SkippedOperations is Debezium's skipped.operations. Only "t" (skip
+          # truncates, Debezium's default) is supported in this version.
+          # Type: string
+          # Required: no
+          debezium.skipped.operations: "t"
+          # TimePrecisionMode is Debezium's time.precision.mode. Only "adaptive"
+          # is supported in this version.
+          # Type: string
+          # Required: no
+          debezium.time.precision.mode: "adaptive"
+          # TopicDelimiter is Debezium's topic.delimiter.
+          # Type: string
+          # Required: no
+          debezium.topic.delimiter: "."
+          # TopicPrefix is Debezium's topic.prefix: the first part of every
+          # topic name, source.name, and the schema names. Required when
+          # enabled.
+          # Type: string
+          # Required: no
+          debezium.topic.prefix: ""
+          # UnavailableValuePlaceholder is Debezium's
+          # unavailable.value.placeholder, written for unchanged TOAST values.
+          # Type: string
+          # Required: no
+          debezium.unavailable.value.placeholder: "__debezium_unavailable_value"
+          # Version is the source.version value. Empty means the release the
+          # output was verified against for the compat level (2.7.4.Final for
+          # 2.6, 3.7.0.Final for 3.5). `conduit migrate kafka-connect` sets the
+          # version of the connector it replaces.
+          # Type: string
+          # Required: no
+          debezium.version: ""
           # JSONInvalidUTF8 is what the source does with a json or jsonb value
           # (or an element of a json[] or jsonb[]) whose text is not valid
           # UTF-8, which only a database with server_encoding SQL_ASCII can
