@@ -1262,8 +1262,9 @@ pipelines:
           # Required: no
           debezium.provide.transaction.metadata: "false"
           # SchemaDrift is the schema drift policy in this mode, used instead of
-          # logrepl.schemaDrift.policy: "evolve" (default; additive changes
-          # pass, narrowing ones halt) or "halt".
+          # logrepl.schemaDrift.policy. Only "evolve" (additive changes pass,
+          # narrowing ones halt) is supported in this version; "halt" is refused
+          # until the debezium.encode processor passes drift markers through.
           # Type: string
           # Required: no
           debezium.schema.drift: "evolve"
