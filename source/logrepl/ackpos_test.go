@@ -49,7 +49,7 @@ func ackPositionHandler(ctx context.Context, t *testing.T, base position.Positio
 	return h
 }
 
-// TestAckPositions_MemoMatchesParse is the property that makes the memo safe:
+// TestAckPositions_PropertyMemoMatchesParse is the property that makes the memo safe:
 // for every position this handler can write, what the side table hands Ack is
 // what parsing the bytes would have produced — and the bytes themselves are
 // unchanged, so nothing about the serialized format moves (invariant 2, no
@@ -58,7 +58,7 @@ func ackPositionHandler(ctx context.Context, t *testing.T, base position.Positio
 // SchemaHistory is the one field the memo deliberately drops; the property
 // asserts that it is dropped and that every other field round-trips, so a
 // field added to Position later cannot quietly start differing.
-func TestAckPositions_MemoMatchesParse(t *testing.T) {
+func TestAckPositions_PropertyMemoMatchesParse(t *testing.T) {
 	ctx := context.Background()
 
 	rapid.Check(t, func(rt *rapid.T) {
