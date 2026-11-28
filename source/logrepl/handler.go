@@ -94,6 +94,18 @@ type CDCHandler struct {
 	loadNotNull func(ctx context.Context, relationID uint32) (schema.NotNull, error)
 	avroTexts   map[uint32]relationAvro
 
+	// avroRegistered records, per relation ID, the registration that
+	// payloadSchemas and keySchemas currently hold, so registerAvro is not
+	// repeated for every change of an unchanged relation (#473). See
+	// avroRegistrationValid for the correctness argument; invariant 6 is why
+	// the entry is keyed on an exact generation counter rather than on a hash
+	// of the schema text. Subscription goroutine only.
+	avroRegistered map[uint32]avroRegistration
+	// avroGen numbers the schema texts this handler has built. Every call to
+	// buildRelationAvro takes the next number, so two relationAvro values are
+	// the same texts if and only if their gen is equal (nextAvroGen).
+	avroGen uint64
+
 	// widened holds, per relation ID, the columns the catalog declares NOT
 	// NULL that this process has seen NULL in (widenForNull). Their Avro
 	// field stays ["null", T] for the rest of the process, across Relation
@@ -256,6 +268,7 @@ func NewCDCHandler(
 		keySchemas:        make(map[string]cschema.Schema),
 		payloadSchemas:    make(map[string]cschema.Schema),
 		avroTexts:         make(map[uint32]relationAvro),
+		avroRegistered:    make(map[uint32]avroRegistration),
 		widened:           make(map[uint32]map[string]bool),
 		createSchema:      sdkschema.Create,
 		batchSize:         batchSize,
@@ -1130,6 +1143,12 @@ func (h *CDCHandler) handleRelation(r *pglogrepl.RelationMessage) {
 	// The shape or the catalog may have changed (SET/DROP NOT NULL sends a
 	// new Relation message): build the Avro schemas again for the next change.
 	delete(h.avroTexts, r.RelationID)
+	// Invariant 6: the registration memo must not outlive the texts it was
+	// made from. Dropping both here in lockstep is the whole correctness
+	// argument of avroRegistrationValid — a registration left behind would
+	// attach the pre-ALTER schema to a post-ALTER record.
+	// guard: logrepl-avro-relation-invalidation tests=TestCDCHandler_AvroRegistrationMemo
+	delete(h.avroRegistered, r.RelationID)
 	h.undecidedRelations[r.RelationID] = struct{}{}
 
 	shapes := h.seenShapes[r.RelationID]
@@ -1615,13 +1634,123 @@ func (h *CDCHandler) updateAvroSchema(ctx context.Context, rel *pglogrepl.Relati
 	if err != nil {
 		return err
 	}
+	if h.avroRegistrationValid(rel, texts) {
+		return nil
+	}
 	return h.registerAvro(ctx, rel, texts)
+}
+
+// avroRegistrationTTL is how long a registration may be reused before
+// registerAvro runs again. It matches the expiry of the CreateSchema cache in
+// the SDK's schema package (conduit-connector-sdk/schema_serde_memo.go), so
+// registration is repeated on the same cadence it already was: a handler that
+// outlives a replacement of the schema service re-registers within this
+// window instead of attaching registrations made against the old service for
+// the life of the process.
+const avroRegistrationTTL = 15 * time.Minute
+
+// avroRegistration is the registration that payloadSchemas and keySchemas hold
+// for one relation: which schema texts it was made from, under which subject
+// prefix, and when it was made.
+type avroRegistration struct {
+	// gen is the relationAvro.gen of the texts that were registered. Comparing
+	// generations is exact: nextAvroGen hands out a fresh number for every
+	// text set built, so equal generations are the same texts and different
+	// texts never compare equal. A hash of the text would trade that for a
+	// collision probability, and a collision here attaches the wrong schema to
+	// a record (invariant 6) — the same reason the SDK's shape cache keys on a
+	// canonical encoding rather than a digest.
+	gen uint64
+	// name is the subject prefix the texts were registered under
+	// (CDCHandler.tableName). Held so a registration cannot be reused for a
+	// relation that now resolves to a different subject.
+	name string
+	// registeredAt is when createSchema last returned for both subjects.
+	registeredAt time.Time
+}
+
+// avroRegistrationValid reports whether payloadSchemas and keySchemas already
+// hold the registration of exactly these texts for this relation, so
+// registerAvro can be skipped for this change.
+//
+// The pre-#473 handler called registerAvro for every change, which meant two
+// createSchema calls and two subject strings per record for a relation whose
+// schema had not moved — the measured 8.6% of process CPU this removes.
+//
+// Correctness (invariant 6: schema handling never silently mangles data). The
+// only failure that matters is attaching a stale schema to a record, so the
+// memo is valid exactly while the schemas in those maps are the ones these
+// texts produced:
+//
+//   - The texts come from avroTexts, which handleRelation drops on every
+//     Relation message. pgoutput sends one before the first change decoded
+//     with a new shape — the same guarantee RelationSet relies on to decode
+//     the change at all — so a column added, dropped or retyped, and a
+//     SET/DROP NOT NULL, all rebuild the texts with a fresh generation before
+//     the next change reaches here. The memo therefore cannot be staler than
+//     the relation the record was decoded with.
+//   - handleRelation drops this entry too, so even a text rebuild that
+//     happened to reuse a generation could not be mistaken for a hit.
+//   - widenForNull registers widened texts with a fresh generation and
+//     replaces avroTexts, so the widened schema is attached from its own
+//     record on (the narrow entry never matches again).
+//   - A table dropped and created again arrives under a new relation ID, so it
+//     starts with no entry at all; one that keeps its ID is preceded by a
+//     Relation message.
+//   - registerAvro drops the entry before it starts and writes it only once
+//     both subjects are registered, so a half-finished or failed registration
+//     never leaves a claim behind (fail closed: the next change registers
+//     again).
+//   - An entry older than avroRegistrationTTL is not reused.
+func (h *CDCHandler) avroRegistrationValid(rel *pglogrepl.RelationMessage, texts relationAvro) bool {
+	r, ok := h.avroRegistered[rel.RelationID]
+	if !ok || r.gen != texts.gen || r.gen == 0 {
+		return false
+	}
+	if r.name != h.tableName(rel) {
+		return false
+	}
+	// Both schemas must still be attachable; nothing removes them today except
+	// widenForNull's rollback, which also drops this entry, but a missing
+	// schema must never be attached as a zero value (invariant 6).
+	if _, ok := h.payloadSchemas[r.name]; !ok {
+		return false
+	}
+	if _, ok := h.keySchemas[r.name]; !ok {
+		return false
+	}
+	return h.clock().Sub(r.registeredAt) < avroRegistrationTTL
+}
+
+// nextAvroGen returns a generation number no text set has used before. It
+// starts at 1 so the zero relationAvro (and the zero avroRegistration) can
+// never compare equal to a real one.
+func (h *CDCHandler) nextAvroGen() uint64 {
+	h.avroGen++
+	return h.avroGen
+}
+
+// clock is h.now, or time.Now in production where h.now is nil.
+func (h *CDCHandler) clock() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
 }
 
 // registerAvro registers the payload and key schema texts of rel and makes
 // them the schemas attached to rel's next records.
 func (h *CDCHandler) registerAvro(ctx context.Context, rel *pglogrepl.RelationMessage, texts relationAvro) error {
 	name := h.tableName(rel)
+
+	// Nothing may claim a registration while one is in progress: if either
+	// createSchema below fails, the maps hold a half-updated pair and the next
+	// change must register again rather than reuse what is there. Not marked
+	// `// guard:` on purpose: every caller that reaches here with a live memo
+	// entry (widenForNull) also restores the maps on failure, so no test can
+	// currently kill this line. It is kept as the fail-closed ordering the next
+	// caller should be able to rely on, not as a tested guarantee.
+	delete(h.avroRegistered, rel.RelationID)
 
 	// Payload schema
 	ps, err := h.createSchema(ctx, cschema.TypeAvro, name+"_payload", texts.payload)
@@ -1639,6 +1768,18 @@ func (h *CDCHandler) registerAvro(ctx context.Context, rel *pglogrepl.RelationMe
 	}
 	h.keySchemas[name] = ks
 
+	// Both subjects are registered and attachable: the memo may now claim
+	// them for exactly these texts. The map is built by NewCDCHandler; the lazy
+	// init is for a handler assembled field by field in a test.
+	if h.avroRegistered == nil {
+		h.avroRegistered = make(map[uint32]avroRegistration)
+	}
+	h.avroRegistered[rel.RelationID] = avroRegistration{
+		gen:          texts.gen,
+		name:         name,
+		registeredAt: h.clock(),
+	}
+
 	return nil
 }
 
@@ -1647,6 +1788,10 @@ func (h *CDCHandler) registerAvro(ctx context.Context, rel *pglogrepl.RelationMe
 type relationAvro struct {
 	payload, key []byte
 	notNull      schema.NotNull
+	// gen identifies this text set within the handler. See
+	// CDCHandler.nextAvroGen and avroRegistration.gen. Zero on a zero value,
+	// which never matches a registration.
+	gen uint64
 }
 
 // relationAvroText returns the schema text of rel's payload and key, built once
@@ -1665,6 +1810,7 @@ func (h *CDCHandler) relationAvroText(ctx context.Context, rel *pglogrepl.Relati
 	if err != nil {
 		return relationAvro{}, err
 	}
+	ra.gen = h.nextAvroGen()
 	h.avroTexts[rel.RelationID] = ra
 	return ra, nil
 }
@@ -1811,12 +1957,18 @@ func (h *CDCHandler) widenForNull(ctx context.Context, rel *pglogrepl.RelationMe
 	if err != nil {
 		return fmt.Errorf("failed to widen avro schema: %w", err)
 	}
+	// A fresh generation: the widened texts are not the narrow ones, so the
+	// registration memo cannot report the narrow registration as covering
+	// them (invariant 6).
+	ra.gen = h.nextAvroGen()
 	prevPayload, hadPayload := h.payloadSchemas[h.tableName(rel)]
 	if err := h.registerAvro(ctx, rel, ra); err != nil {
 		// Nothing is widened: the cache keeps the narrow texts and the next
-		// attempt detects the NULL and widens again. If the payload was
-		// registered and the key rejected, the attached payload schema goes
-		// back to the narrow one too.
+		// attempt detects the NULL and widens again. registerAvro dropped the
+		// registration before it started and did not write a new one, so the
+		// next change registers rather than reusing this half-updated pair.
+		// If the payload was registered and the key rejected, the attached
+		// payload schema goes back to the narrow one too.
 		if hadPayload {
 			h.payloadSchemas[h.tableName(rel)] = prevPayload
 		} else {

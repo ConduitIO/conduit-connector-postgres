@@ -22,6 +22,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
+	"github.com/conduitio/conduit-connector-postgres/source/schema"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -146,5 +147,61 @@ func newBenchHandler() *CDCHandler {
 		schemaDriftPolicy:  SchemaDriftPolicyHalt,
 		undecidedRelations: map[uint32]struct{}{},
 		seenShapes:         map[uint32]map[string]*pglogrepl.RelationMessage{},
+	}
+}
+
+// The benchmark below guards the per-record Avro registration #473 removes from
+// the CDC hot path. It uses only symbols that exist on both sides of this
+// change, so this file can be checked out onto the base commit to produce the
+// "before" numbers:
+//
+//	go test ./source/logrepl/ -run '^$' -bench AvroSchemaPerRecord -benchmem -count 10
+//
+// No database and no registry are involved: the schema service is the SDK's
+// in-process one.
+
+// newAvroBenchHandler is newBenchHandler with Avro schemas on and a catalog
+// that answers without I/O. NewCDCHandler is used rather than a struct literal
+// so the handler has every map the Avro path writes to.
+func newAvroBenchHandler(ctx context.Context, b *testing.B) *CDCHandler {
+	b.Helper()
+	rs := internal.NewRelationSet()
+	rs.Add(benchmarkRelation())
+	out := make(chan []opencdc.Record, 1)
+	// A batch size large enough that nothing flushes inside the timed loop,
+	// but small enough that NewCDCHandler's recordBatch pre-allocation stays
+	// trivial: updateAvroSchema adds no records at all.
+	h := NewCDCHandler(ctx, rs, map[string]string{"bench_source_0": "id"}, out, true,
+		1<<16, time.Hour, position.Position{Type: position.TypeCDC}, SchemaDriftPolicyHalt)
+	h.loadNotNull = func(context.Context, uint32) (schema.NotNull, error) {
+		return schema.NotNull{"id": true, "payload": false}, nil
+	}
+	return h
+}
+
+// BenchmarkAvroSchemaPerRecord profiles what every INSERT, UPDATE and DELETE
+// pays for its Avro schemas while the relation has not changed — the
+// updateAvroSchema call the profile attributes 8.6% of process CPU to. Before
+// #473 that was two createSchema calls and two subject strings per record;
+// after it, one map lookup.
+func BenchmarkAvroSchemaPerRecord(b *testing.B) {
+	ctx := context.Background()
+	h := newAvroBenchHandler(ctx, b)
+	rel, err := h.relationSet.Get(42)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Warm up as the relation's first change does, so this measures the steady
+	// state rather than the first registration.
+	if err := h.updateAvroSchema(ctx, rel); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := h.updateAvroSchema(ctx, rel); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
