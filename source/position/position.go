@@ -235,14 +235,24 @@ func ParseSDKPosition(sdkPos opencdc.Position) (Position, error) {
 // re-serializing a parsed legacy position upgrades it to the current version on
 // first write, with no forced migration step.
 func (p Position) ToSDKPosition() opencdc.Position {
-	p.Version = CurrentPositionVersion // p is a value copy; safe to mutate.
-
-	v, err := json.Marshal(p)
+	v, err := json.Marshal(p.Stamped())
 	if err != nil {
 		// This should never happen, all Position structs should be valid.
 		panic(err)
 	}
 	return v
+}
+
+// Stamped returns p exactly as ToSDKPosition serializes it: with Version set
+// to CurrentPositionVersion, whatever it was before (see ToSDKPosition for why
+// the stamp lives at serialization rather than at each construction site).
+//
+// It exists so a caller that wants the value equivalent of the bytes — rather
+// than the bytes — does not have to repeat the stamp and drift from it. The
+// receiver is a value, so p is not mutated.
+func (p Position) Stamped() Position {
+	p.Version = CurrentPositionVersion
+	return p
 }
 
 // ImpliesSlot reports whether the position was written by a run that held a

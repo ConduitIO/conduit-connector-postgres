@@ -77,6 +77,14 @@ type CDCHandler struct {
 	recordBatch     []opencdc.Record
 	recordBatchLock sync.Mutex
 
+	// ackPositions carries each emitted record's already-parsed position to
+	// CDCIterator.Ack, which would otherwise re-parse the JSON (#473). It is
+	// the one piece of handler state written on the subscription goroutine and
+	// read on the engine goroutine, and it does its own locking. Never nil
+	// after NewCDCHandler; a nil receiver is a no-op anyway, so a handler built
+	// by a test without it degrades to parsing.
+	ackPositions *ackPositions
+
 	// out is a sending channel with batches of records.
 	out            chan<- []opencdc.Record
 	lastTXLSN      pglogrepl.LSN
@@ -269,6 +277,7 @@ func NewCDCHandler(
 		payloadSchemas:    make(map[string]cschema.Schema),
 		avroTexts:         make(map[uint32]relationAvro),
 		avroRegistered:    make(map[uint32]avroRegistration),
+		ackPositions:      newAckPositions(),
 		widened:           make(map[uint32]map[string]bool),
 		createSchema:      sdkschema.Create,
 		batchSize:         batchSize,
@@ -981,8 +990,26 @@ func (h *CDCHandler) buildMarkerPosition(lsn pglogrepl.LSN, key internal.ChangeK
 
 // buildPositionAt is buildPosition with an explicit change key. A key that is
 // not Known leaves the position without one (the legacy resume rule).
+//
+// It also hands the position it just built to ackPositions, so CDCIterator.Ack
+// does not json.Unmarshal the bytes again to read back what was serialized
+// here (#473, source/logrepl/ackpos.go). The bytes returned are unchanged:
+// ToSDKPosition is still the only thing that produces them.
 func (h *CDCHandler) buildPositionAt(lsn pglogrepl.LSN, key internal.ChangeKey) opencdc.Position {
-	return h.positionAt(lsn, key).ToSDKPosition()
+	p := h.positionAt(lsn, key)
+	sdkPos := p.ToSDKPosition()
+
+	// commit mirrors what Position.TxCommit parses out of TxCommitLSN, which
+	// positionAt writes as formatLSN(key.CommitLSN) when the key is Known and
+	// leaves empty otherwise (TxCommit then returns 0).
+	// TestAckPositions_MemoMatchesParse pins the two against each other.
+	var commit pglogrepl.LSN
+	if key.Known() {
+		commit = key.CommitLSN
+	}
+	h.ackPositions.put(sdkPos, p, lsn, commit)
+
+	return sdkPos
 }
 
 // positionAt builds a fresh CDC position. Only the DBZ-3 fields are carried

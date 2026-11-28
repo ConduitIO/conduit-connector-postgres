@@ -150,15 +150,14 @@ func newBenchHandler() *CDCHandler {
 	}
 }
 
-// The benchmark below guards the per-record Avro registration #473 removes from
-// the CDC hot path. It uses only symbols that exist on both sides of this
-// change, so this file can be checked out onto the base commit to produce the
-// "before" numbers:
+// The two benchmarks below guard the per-record steps #473 removes from the CDC
+// hot path. They use only symbols that exist on both sides of #473, so this
+// file can be checked out onto the base commit to produce the "before" numbers:
 //
-//	go test ./source/logrepl/ -run '^$' -bench AvroSchemaPerRecord -benchmem -count 10
+//	go test ./source/logrepl/ -run '^$' -bench 'AvroSchemaPerRecord|PositionRoundTrip' -benchmem -count 10
 //
 // No database and no registry are involved: the schema service is the SDK's
-// in-process one.
+// in-process one, and Ack's subscription is a zero value it only stores into.
 
 // newAvroBenchHandler is newBenchHandler with Avro schemas on and a catalog
 // that answers without I/O. NewCDCHandler is used rather than a struct literal
@@ -201,6 +200,56 @@ func BenchmarkAvroSchemaPerRecord(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if err := h.updateAvroSchema(ctx, rel); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkPositionRoundTrip profiles the per-record position round trip: the
+// source serializes a position onto the record, and the engine hands those
+// bytes back to Ack once the record is durable — the ParseSDKPosition call the
+// profile attributes 4.9% of process CPU to.
+//
+// Both halves are timed together because both happen exactly once per record,
+// and because the marshal, which #473 does not touch, is what the saving has to
+// be read against.
+//
+// The handler comes from NewCDCHandler, not from newBenchHandler's struct
+// literal: the literal leaves every field this path needs unset, and the first
+// version of this benchmark measured nothing at all because of it — the side
+// table was nil, so both sides took the parse path and reported identical
+// allocation counts. A benchmark of a memo has to be built the way production
+// builds the thing that holds it.
+func BenchmarkPositionRoundTrip(b *testing.B) {
+	ctx := context.Background()
+	// A position as the CDC parity arm writes it: a change key, a transaction,
+	// a slot identity and a WAL history.
+	base := position.Position{
+		Type:             position.TypeCDC,
+		SlotIdentity:     "7f3c9a1b5e2d48760f1a3b5c7d9e0f2143658798a9bacbdceddfe0f102132435",
+		SystemIdentifier: "7396118419123456789",
+		Timeline:         1,
+		LowKeyGapChecked: true,
+	}
+	rs := internal.NewRelationSet()
+	rs.Add(benchmarkRelation())
+	h := NewCDCHandler(ctx, rs, map[string]string{"bench_source_0": "id"},
+		make(chan []opencdc.Record, 1), false, 1<<16, time.Hour, base, SchemaDriftPolicyHalt)
+
+	commit := pglogrepl.LSN(0x16B3A10)
+	var seq uint64
+	h.changeKey = func() internal.ChangeKey {
+		return internal.ChangeKey{CommitLSN: commit, Seq: seq}
+	}
+	h.txInfo = func() (uint32, time.Time) { return 4242, time.Unix(1_767_225_600, 0) }
+
+	iter := &CDCIterator{handler: h, sub: &internal.Subscription{}}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		seq++
+		if err := iter.Ack(ctx, h.buildPosition(pglogrepl.LSN(0x16B3A00+i))); err != nil {
 			b.Fatal(err)
 		}
 	}
