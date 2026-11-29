@@ -155,9 +155,53 @@ func (d *Destination) Config() sdk.DestinationConfig {
 	return &d.config
 }
 
+// Destination batching defaults. Write already sends every record of a batch in
+// one pgx.Batch (buildBatch, then one conn.SendBatch), so a batch costs one
+// round trip rather than one per record — but the SDK's own default for
+// sdk.batch.size is 0, i.e. batching OFF, and this connector never overrode it.
+// The engine therefore handed the destination one record per Write and each row
+// paid its own round trip, while the JDBC sink it is benchmarked against runs
+// batch.size=3000 (benchi/v021-cdc-parity/bench.yml in ConduitIO/conduit).
+//
+// defaultBatchSize is 1000, NOT the sink's 3000, and the difference is
+// deliberate. The CDC source reads 1000 records per batch
+// (source/logrepl/combined.go, defaultCDCBatchSize), and arch-v2's funnel
+// flushes on the first trigger it reaches: a threshold ABOVE the source's read
+// size is never reached by a single read, so the batch leaves only when
+// sdk.batch.delay expires and throughput becomes readSize/delay. A 3000-row
+// default against 1000-row reads would be that case —
+// docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md in
+// ConduitIO/conduit measures 3.9x lost in exactly that regime. Matching the
+// read size keeps the size trigger firing on every read.
+//
+// defaultBatchDelay bounds how long a trailing partial batch waits; with the
+// size matched to the source's read it is the only thing it bounds, because a
+// full read always hits the size trigger first. 100ms matches the file
+// destination.
+//
+// Invariant 1 is unaffected: Write returns len(recs) only after SendBatch
+// confirmed the whole batch, and (0, err) otherwise, so the SDK acks all or
+// none and a failed batch is redelivered.
+const (
+	defaultBatchSize  = 1000
+	defaultBatchDelay = 100 * time.Millisecond
+)
+
 func NewDestination() sdk.Destination {
 	d := &Destination{
 		stmtBuilder: sq.StatementBuilder.PlaceholderFormat(sq.Dollar),
+		config: destination.Config{
+			DefaultDestinationMiddleware: sdk.DefaultDestinationMiddleware{
+				// Read by conn-sdk-cli specgen, which writes them into
+				// connector.yaml as the parameters' defaults, and by the engine's
+				// resolveDestinationBatching, which takes the pipeline's value
+				// first and this default second.
+				DestinationWithBatch: sdk.DestinationWithBatch{
+					BatchSize:  defaultBatchSize,
+					BatchDelay: defaultBatchDelay,
+				},
+			},
+		},
 	}
 	return sdk.DestinationWithMiddleware(d)
 }
