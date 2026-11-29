@@ -770,9 +770,62 @@ func (i *CDCIterator) appendRecordsWithLimit(dst []opencdc.Record, src []opencdc
 	return dst
 }
 
+// ackPosition returns the position being acked, its LSN and its transaction's
+// commit LSN, from the handler's side table when the bytes are the ones it
+// emitted and nothing is pending, and by parsing them otherwise (#473,
+// source/logrepl/ackpos.go).
+//
+// The side table's positions carry no SchemaHistory, and maybeArmDriftHalt
+// compares it (samePosition). While a drift marker is pending the memo is
+// therefore not used at all:
+//
+//   - The marker's own position is never stored: emitDriftMarker builds it
+//     with buildMarkerPosition, not buildPositionAt.
+//   - The marker's own ack cannot arrive before the pending state is visible.
+//     emitDriftMarker publishes driftMarkerLSN BEFORE handing the marker to
+//     the batch channel (see the ordering argument there), and the engine
+//     cannot ack a record it has not received.
+//   - An ack that crosses the publish is for a record emitted before the
+//     marker (D4 emits nothing after it), so its LastLSN differs from the
+//     marker's and samePosition is false on the parsed position too; the key
+//     comparison that decides it is unaffected by the missing history.
+//
+// Not marked `// guard:`: dropping the pending check would not break anything
+// that a test could observe, because the marker's own position is never in the
+// side table, and samePosition can only turn from true to false when a history
+// is missing (a halting drift always has a non-empty history, so the empty ==
+// empty shortcut cannot fire). It is kept because the margin it buys is free —
+// a pending halt is a stopped pipeline, where nothing is worth optimizing —
+// and because it keeps the memo out of the one comparison that reads a field
+// the memo does not carry. TestCDCIterator_AckPositionMemo and the halt
+// subtest of TestCDCHandler_AvroRegistrationMemo pin the behaviour either way.
+//
+// A miss — a re-marshalled position, an evicted entry, a snapshot position, a
+// marker — parses exactly as the pre-#473 code did, errors included. Nothing
+// here can ack a position the source did not emit: on a hit the key is the
+// full position bytes, on a miss the bytes are parsed.
+//
+// The checks Ack runs, and the order it reports their errors in, are the same
+// on both paths: ackPosition returns only a parse error, and memoized reports
+// whether the LSN and commit LSN are already in hand. The nil-handler check is
+// part of that: an iterator without a handler exists only in tests, and before
+// this it was Ack's later maybeArmDriftHalt call that first dereferenced the
+// handler, after the position had been validated — so a malformed position has
+// to come back as its own error here, never as a nil dereference.
+func (i *CDCIterator) ackPosition(sdkPos opencdc.Position) (pos position.Position, memoized bool, lsn, commit pglogrepl.LSN, err error) {
+	if i.handler != nil && !i.handler.driftMarkerPending() {
+		if e, ok := i.handler.ackPositions.take(sdkPos); ok {
+			return e.pos, true, e.lsn, e.commit, nil
+		}
+	}
+
+	pos, err = position.ParseSDKPosition(sdkPos)
+	return pos, false, 0, 0, err
+}
+
 // Ack forwards the acknowledgment to the subscription.
 func (i *CDCIterator) Ack(ctx context.Context, sdkPos opencdc.Position) error {
-	pos, err := position.ParseSDKPosition(sdkPos)
+	pos, memoized, lsn, commit, err := i.ackPosition(sdkPos)
 	if err != nil {
 		return err
 	}
@@ -781,18 +834,20 @@ func (i *CDCIterator) Ack(ctx context.Context, sdkPos opencdc.Position) error {
 		return fmt.Errorf("invalid type %q for CDC position", pos.Type.String())
 	}
 
-	lsn, err := pos.LSN()
-	if err != nil {
-		return err
+	if !memoized {
+		if lsn, err = pos.LSN(); err != nil {
+			return err
+		}
 	}
 
 	if lsn == 0 {
 		return fmt.Errorf("cannot ack zero position")
 	}
 
-	commit, err := pos.TxCommit()
-	if err != nil {
-		return err
+	if !memoized {
+		if commit, err = pos.TxCommit(); err != nil {
+			return err
+		}
 	}
 	key := internal.ChangeKey{CommitLSN: commit, Seq: pos.TxSeq}
 	i.sub.Ack(lsn, key)
