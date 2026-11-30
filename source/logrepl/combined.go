@@ -115,15 +115,33 @@ type Config struct {
 // is also the destination's write granularity when the destination has no
 // batching of its own, a record-at-a-time destination round-trip.
 //
-// 1000 matches the v0.21 CDC-parity benchmark's CONDUIT_BATCH_SIZE and is the
-// point where the engine's per-pass cost has flattened. Memory bound: a
-// full batch is 1000 opencdc.Records (each with a JSON position, a key and a
-// 2-column payload, ~2KB including the position) ≈ 2MB per pipeline, plus the
-// handler's single buffered output channel. Latency bound: a partial batch is
-// flushed by the handler's 1s flush timer (CDCHandler.flushInterval), so a
-// sparse stream is delayed at most ~1s — the same bound the benchmark's
-// explicit sdk.batch.size: 1000 already has.
-const defaultCDCBatchSize = 1000
+// 8192, raised from 1000. CDCIterator.NextN returns the first handler batch
+// unclamped, so this is the read size the engine sees at shipped defaults. On
+// arch-v2 the plugin ack path is one goroutine per pipeline whose per-call cost
+// is amortised over the batch acked at once, so the read size sets how close a
+// pipeline gets to that goroutine's ceiling. ConduitIO/conduit's v0.21
+// CDC-parity suite measured 8192 against 1000 (three rounds, A/A controls,
+// c6i.8xlarge, arch-v2): file +51.1%, Kafka +24.1%, S3 +12.7%, Postgres
+// unchanged (-0.5% against a 0.53% A/A floor). See
+// benchi/v021-cdc-parity/results-aws/20261130T070532-qualified-batch8192 and
+// docs/design-documents/20261130-cdc-position-encoding-and-the-ack-path.md,
+// item 1, both in ConduitIO/conduit.
+//
+// Destinations do not need to move with it. arch-v2 flushes a destination when
+// its buffer reaches sdk.batch.size, and takes the whole buffer when it does,
+// so a destination threshold at or below this read size (the built-in file,
+// S3, Kafka and Postgres destinations default to 1000) flushes every read whole.
+// The regime to avoid is the opposite one, a threshold above the read size
+// (docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md).
+//
+// Memory bound: a full batch is 8192 opencdc.Records (each with a JSON
+// position, a key and a 2-column payload, ~2KB including the position)
+// ≈ 16MB per pipeline, plus the handler's single buffered output channel.
+// Latency bound: a partial batch is flushed by the handler's 1s flush timer
+// (CDCHandler.flushInterval), so a sparse stream is delayed at most ~1s, as at
+// 1000. What changes is the band between: a stream of 1,000 to 8,192 records/s
+// used to fill a batch in under a second and now waits for the timer.
+const defaultCDCBatchSize = 8192
 
 // effectiveCDCBatchSize returns the CDC streaming batch size, substituting the
 // connector default when sdk.batch.size is unset (0). It is applied only to the
