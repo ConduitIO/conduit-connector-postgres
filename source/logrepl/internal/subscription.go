@@ -674,6 +674,17 @@ func (s *Subscription) Ack(lsn pglogrepl.LSN, key ChangeKey) {
 	s.ackedMu.Unlock()
 }
 
+// AckedState returns the LSN and change key of the most recent Ack, as Ack
+// stored them. It exists so the source's ack path can be checked against what
+// it hands the subscription: CDCIterator.Ack's only upstream effect is this
+// pair, so a test that compares it compares everything Ack does upstream.
+func (s *Subscription) AckedState() (pglogrepl.LSN, ChangeKey) {
+	lsn := pglogrepl.LSN(atomic.LoadUint64((*uint64)(&s.walFlushed)))
+	s.ackedMu.Lock()
+	defer s.ackedMu.Unlock()
+	return lsn, s.acked
+}
+
 // FirstAckSeen reports whether this run has received an ack.
 func (s *Subscription) FirstAckSeen() bool {
 	s.ackedMu.Lock()
