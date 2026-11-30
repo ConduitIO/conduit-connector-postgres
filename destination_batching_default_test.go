@@ -30,11 +30,11 @@ import (
 // and the engine hands the destination one record per Write — one Postgres round
 // trip per row, against a JDBC sink running batch.size=3000.
 //
-// It also pins the size to the CDC source's read size rather than to something
-// larger. arch-v2's funnel flushes on the first trigger it reaches, so a
+// It also keeps the size at or below the CDC source's read size, never above. arch-v2's funnel flushes on the first trigger it reaches, so a
 // threshold ABOVE the source's read size is never reached by a single read and
 // the batch waits out sdk.batch.delay instead, making throughput readSize/delay.
-// 1000 matches source/logrepl's defaultCDCBatchSize. See
+// 1000 is at or below source/logrepl's defaultCDCBatchSize (8192), so every
+// read reaches the threshold and is flushed whole. See
 // docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md in
 // ConduitIO/conduit.
 func TestDestinationSpec_BatchingDefault(t *testing.T) {
@@ -72,7 +72,7 @@ func TestDestinationSpec_BatchingNotLargerThanSourceRead(t *testing.T) {
 	// The CDC source's read size, from source/logrepl/combined.go. Duplicated
 	// as a literal on purpose: importing it would make the two move together
 	// silently, and the point is that a change to either must be noticed.
-	const cdcReadSize = 1000
+	const cdcReadSize = 8192
 
 	is.True(defaultBatchSize <= cdcReadSize) // destination batch must not exceed the CDC read size
 	is.True(defaultBatchDelay > 0)           // a size-only default strands a partial batch

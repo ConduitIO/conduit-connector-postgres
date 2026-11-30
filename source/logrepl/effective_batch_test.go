@@ -24,7 +24,7 @@ func TestEffectiveCDCBatchSize(t *testing.T) {
 	}{
 		{name: "unset defaults to connector default", in: 0, want: defaultCDCBatchSize},
 		{name: "explicit size is kept", in: 500, want: 500},
-		{name: "larger than default is kept", in: 4096, want: 4096},
+		{name: "larger than default is kept", in: 16384, want: 16384},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
