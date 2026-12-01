@@ -71,14 +71,17 @@ func TestWalsender_KeepaliveInsideATransactionNeverPassesItsCommit(t *testing.T)
 	}))
 
 	// Read nothing for 7 seconds: the walsender fills the socket inside the
-	// transaction and asks for a reply.
+	// transaction and asks for a reply. lastReply is taken before the sleep, so
+	// the loop replies at once after it, 7 seconds in. Taken after the sleep, the
+	// first reply went out about 13 seconds in, past wal_sender_timeout (10s),
+	// and the walsender could drop the connection first (unexpected EOF).
+	lastReply := time.Now()
 	time.Sleep(7 * time.Second)
 	var (
-		inTx      bool
-		commit    pglogrepl.LSN
-		changes   int
-		inside    []pglogrepl.LSN // keepalive WAL ends received inside the transaction
-		lastReply = time.Now()
+		inTx    bool
+		commit  pglogrepl.LSN
+		changes int
+		inside  []pglogrepl.LSN // keepalive WAL ends received inside the transaction
 	)
 	for deadline := time.Now().Add(2 * time.Minute); len(inside) == 0 || inTx; {
 		if time.Now().After(deadline) {
