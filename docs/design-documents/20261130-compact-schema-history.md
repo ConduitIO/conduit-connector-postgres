@@ -78,6 +78,12 @@ DeVaris decided on 2026-11-30:
 - The hashes stay keyed by table name. An index into the configured table list was rejected, because adding a table to
   `tables` would then force a rebuild.
 - A less informative drift-halt message after a restart is acceptable.
+- The short hash is 64 bits (16 hex characters), not 128.
+- After a downgrade, every policy halts once per table that gets a change, and each halt needs an approving restart.
+  That cost is accepted: it is the fail-closed outcome. Alternatives 4 and 5 are not taken. The release notes carry it
+  as a one-way upgrade note.
+- Entries for tables removed from `tables` are not pruned in this change. Pruning is a separate change with its own
+  drift argument for a table that is removed and then added back.
 
 ## Constraints
 
@@ -180,7 +186,7 @@ before the drift.
 collision on purpose would take about 2^32 tries for a birthday collision between two shapes chosen together, and
 about 2^64 to hit a given shape. It also needs the privilege to run DDL on the source table. A role that can do that
 can already change the data the connector reads, so the truncation does not widen what that role can do. The
-alternative, 128 bits, is an open question below. It would cost 16 more bytes per table.
+alternative, 128 bits, would cost 16 more bytes per table. DeVaris chose 64 bits (see "Decision already taken").
 
 ### The drift-halt message
 
@@ -321,15 +327,10 @@ Written first, each shown to fail without the change:
 - The measured position size at 50 tables replaces the predicted figure in this doc and in ConduitIO/conduit's
   `docs/operations/source-ack-backlog.md`.
 
-## Open questions for DeVaris
+## Open questions
 
-1. **Hash length.** 64 bits (proposed) or 128 bits? 128 bits costs 16 bytes per table: about 4.4 KB at 50 tables
-   instead of 3.6 KB, with the fixture's names.
-2. **Downgrade behaviour.** After a downgrade, every policy halts once per table that gets a change, so N active tables
-   take up to N approving restarts. Is that acceptable? The compatible choices are alternative 5 (no downgrade halt,
-   about 6.0 KB at 50 tables) and alternative 4 (no halt, no saving with one shape per table: 7.6 KB).
-3. **Pruning dropped tables.** Should entries for tables no longer in `tables` be pruned in the same change, or in a
-   separate one? Pruning needs its own drift argument for a table that is removed and then added back.
+None. The three questions this doc raised (hash length, the downgrade halt, pruning dropped tables) are decided under
+"Decision already taken".
 
 ## Related
 
