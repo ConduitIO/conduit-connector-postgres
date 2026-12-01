@@ -10,13 +10,15 @@ Restart drift detection reads only the latest hash of each table. This change ke
 
 - Each table keeps one entry, not ten.
 - The hash is cut to its first 16 hex characters (64 bits).
-- `first_seen_lsn` is no longer written.
+- `first_seen_lsn` is no longer written, by any path (including the DML backfill that writes it today).
 
 The JSON key and the shape stay the same (`schema_history: {table: [{hash}]}`). A position written by this change
-therefore makes an older build halt on drift when it is downgraded, instead of silently losing drift detection.
+therefore makes an older build halt on drift when it is downgraded, instead of silently losing drift detection. The
+halt happens under every drift policy, once per table.
 
-Predicted effect at 50 tables: about 2.6 KB per position instead of 7.6 KB. With 10 shapes per table it is about
-2.6 KB instead of about 55 KB. These are predictions, computed below; the gate measures them.
+Predicted effect at 50 tables, with the table names of the size test in ConduitIO/conduit#3448: about 3.6 KB per
+position instead of 7.6 KB. With 10 shapes per table it is still about 3.6 KB, instead of about 55 KB. These are
+predictions, computed below; the gate measures them.
 
 Risk tier: **Tier 1.** This is a serialized-format change on the data path.
 
@@ -28,23 +30,30 @@ Risk tier: **Tier 1.** This is a serialized-format change on the data path.
 `source/position/schemahistory.go`). Without it, the in-memory relation cache starts empty after a restart. A DDL
 applied while the connector was down would then be accepted without comparison.
 
-### What the code reads
+### What the code reads and writes
 
-On `main` (after #479), the history is read in two places, and both read only the latest version of one table:
+On `main` (after #479), every read of the history for a drift decision reads only the latest entry of one table,
+through `LastSchemaVersion`. The handler computes `HashColumnSet` once per relation and uses it at these sites:
 
-- `classifyDrift` (`source/logrepl/handler.go`, around line 1287) calls `LastSchemaVersion(key)`. It compares
-  `prev.ColumnSetHash` against `HashColumnSet` of the incoming `RelationMessage`, and falls back to
-  `MatchesLegacyHash` for hashes written before #408.
-- `skipAfterDriftMarker` (`handler.go`, around line 1180) calls `LastSchemaVersion(key)` and compares hashes the same
-  way.
+| site (`source/logrepl/handler.go`, `source/position/schemahistory.go`) | what it does with the hash |
+| --- | --- |
+| `seenShapes` (`handler.go` ~1159, reset ~1258) | keys this run's `RelationMessage`s by hash |
+| `classifyDrift` (~1287) | `prev.ColumnSetHash == hash`, then `MatchesLegacyHash`, then looks up `seenShapes[id][prev.ColumnSetHash]` for an exact diff |
+| `skipAfterDriftMarker` (~1180) | `prev.ColumnSetHash != hash` to warn about a second shape while a halt is pending |
+| `RecordSchemaVersion` | skips the write when `last.ColumnSetHash == hash`, otherwise appends and prunes to 10 |
+| `ReplaceLastSchemaHash` | rewrites a verified legacy hash in place, keeping `FirstSeenLSN` |
+| `newDriftHaltError`, marker metadata, logs | print `prev.ColumnSetHash`, `hash` and `prev.FirstSeenLSN` |
+| `samePosition` (~1560) | compares the whole `SchemaHistory` of an ack with the drift marker's, to arm the halt |
 
-`RecordSchemaVersion` appends a version and prunes to `DefaultSchemaHistoryVersions` (10). `ReplaceLastSchemaHash`
-and `SetFirstSeenLSN` rewrite the last entry. Nothing reads entries other than the last. `FirstSeenLSN` appears only
-in the drift-halt message, to help an operator connect the drift to their own DDL.
+`FirstSeenLSN` is written in two places. `RecordSchemaVersion` stores the LSN of the change that decided the shape.
+`backfillFirstSeenLSN` (`handler.go` ~1072) runs on every insert, update and delete. Through `NeedsFirstSeenLSN` it
+writes the change's LSN into the last entry whenever that entry's `FirstSeenLSN` is empty or `0/0`. It is read only by
+the drift-halt message and a warning log, so an operator can connect the drift to their own DDL.
 
 ### What it costs
 
-Measured in ConduitIO/conduit#3448 (`TestSource_AckBacklogPostgresPositionGrowth`), with one shape per table:
+Measured in ConduitIO/conduit#3448 (`TestSource_AckBacklogPostgresPositionGrowth`), with one shape per table. Its
+table names are `public.some_reasonably_named_table_NNN` (38 characters), which gives 150 bytes per table entry:
 
 | tables | bytes per position |
 | --- | --- |
@@ -53,11 +62,11 @@ Measured in ConduitIO/conduit#3448 (`TestSource_AckBacklogPostgresPositionGrowth
 | 50 | 7,566 |
 | 200 | 30,066 |
 
-That is about 150 bytes per table, and most of it is the 64-character hash. The 50-table smoke run of the new benchi
-arm (ConduitIO/conduit#3449) saw a 6,908-byte position.
+Of the 150 bytes, 66 are the quoted hash and 31 are `,"first_seen_lsn":"1A/2B3C4D5E"`. The 50-table smoke run of the
+new benchi arm (ConduitIO/conduit#3449) saw a 6,908-byte position; its table names are shorter.
 
 Conduit's bounded ack backlog (ConduitIO/conduit#3446) holds up to 40,000 positions. At 50 tables that is 289 MiB. At
-50 tables with 10 shapes each, it is about 2.2 GB. Each ack also has to scan the whole position.
+50 tables with 10 shapes each, it is about 2.1 GiB. Each ack also has to scan the whole position.
 conduit-connector-postgres#483 removes the decode cost, but the scan is still linear in the bytes.
 
 ### Decision already taken
@@ -78,7 +87,8 @@ DeVaris decided on 2026-11-30:
 - **Invariant 6.** Drift that happens across a restart must still be detected. A real shape change must never read as
   "no change".
 - **Compatibility contract** (`source/position/position.go`, `CurrentPositionVersion`). The format is additive, and a
-  newer position is read rather than rejected. Code keys on the presence of a field, not on the version number.
+  newer position is read rather than rejected. Code keys on the presence of a field, not on the version number. No
+  non-test code on `main` reads `Position.Version`, so stamping 6 changes no existing branch.
 - **2026-10 postmortem rule.** A downgrade must not silently turn drift detection off. It fails closed or it is
   harmless.
 - **#483.** The light ack parser accepts only the exact shape `ToSDKPosition` writes, and falls back to the full parse
@@ -90,11 +100,12 @@ DeVaris decided on 2026-11-30:
 
 `schema_history` keeps its key and its type (`map[string][]SchemaVersion`). A version 6 writer:
 
-1. Keeps **at most one** `SchemaVersion` per table. `RecordSchemaVersion` replaces the last entry instead of appending.
+1. Keeps **at most one** `SchemaVersion` per table. `RecordSchemaVersion` replaces the entry instead of appending.
    `DefaultSchemaHistoryVersions` is removed.
 2. Writes `hash` as the **first 16 hex characters** of `HashColumnSet`'s SHA-256 (`ShortHashColumnSet`). The hash
    input, the canonical order and the injective encoding from #408 are unchanged. Only the stored form is shorter.
-3. Does not write `first_seen_lsn`. The field stays readable.
+3. Never writes `first_seen_lsn`. The struct field and its `json:"first_seen_lsn,omitempty"` tag stay, so older
+   positions still parse; the writer guarantees the field is empty (next section).
 
 A version 6 position for one table looks like this:
 
@@ -104,10 +115,43 @@ A version 6 position for one table looks like this:
 
 `CurrentPositionVersion` becomes 6. The version history comment in `position.go` gets a line for it.
 
+### Keeping `first_seen_lsn` out of the position
+
+Dropping it from `RecordSchemaVersion` alone is not enough: the DML backfill would write it back on the first insert,
+update or delete of every table, because an empty `FirstSeenLSN` is exactly what `NeedsFirstSeenLSN` treats as "needs
+backfill". So:
+
+- `backfillFirstSeenLSN`, `Position.SetFirstSeenLSN`, `Position.NeedsFirstSeenLSN` and their `SchemaHistories` forms
+  are deleted. The three DML call sites go with them. This also removes a per-record check from the hot path.
+- `RecordSchemaVersion(table, hash)` loses its `lsn` argument and stores `SchemaVersion{ColumnSetHash: hash}`.
+- Every rewrite of an entry (long to short, legacy to short) replaces the entry whole, so a `FirstSeenLSN` carried in
+  from a version 5 position does not survive it. `ReplaceLastSchemaHash` is replaced by that.
+- **On resume**, before the first record is built, the handler normalizes the history it was given: each table is
+  trimmed to its last entry and that entry's `FirstSeenLSN` is moved into the in-memory map described below and
+  cleared. This is safe because nothing reads an entry other than the last. It also shrinks tables that see no DML in
+  this run, which would otherwise carry their version 5 history (up to 10 long entries) indefinitely. A table's hash
+  stays in long form until that table's shape is seen again, because the short form needs the column set.
+
+The first-seen LSN lives only in memory: a `map[string]string` on the handler, keyed by table. It is filled from the
+normalized resume position and set when a shape is recorded in this run. The drift-halt message reads it from there.
+After a restart from a version 6 position the map has no entry, and the message omits that clause (decided above).
+
+### One hash form inside the handler
+
+The handler computes `short := ShortHashColumnSet(cols)` once per `RelationMessage` and uses it at every site in the
+table above: the `seenShapes` key, `RecordSchemaVersion` and its skip check, the equality in `classifyDrift`,
+`skipAfterDriftMarker`, the drift-halt message, the marker metadata and the logs. The long hash is computed only inside
+`SchemaVersion.Matches`, when the stored hash is long.
+
+Mixing forms is the main way this change could go wrong. With a short stored hash and a long `seenShapes` key, the
+`seenShapes` lookup in `classifyDrift` always misses. Every in-process drift would then classify as
+`driftAcrossRestart`: the column diff disappears from the halt and the marker, and `evolve` halts on additive changes,
+because `haltsOnDrift` always halts on `driftAcrossRestart`. A test pins this (see Tests).
+
 ### Reading every version
 
-One method, `SchemaVersion.Matches(cols []ColumnIdentity) bool`, replaces the two hash comparisons in `handler.go`.
-It keys on the stored hash's length, so a position from any version is read correctly:
+`SchemaVersion.Matches(cols []ColumnIdentity) bool` replaces the hash equality in `classifyDrift` and
+`skipAfterDriftMarker`. It keys on the stored hash's length, so a position from any version is read correctly:
 
 | stored `hash` | meaning | comparison |
 | --- | --- | --- |
@@ -116,9 +160,19 @@ It keys on the stored hash's length, so a position from any version is read corr
 | 64 hex characters, no match | possibly pre-#408 encoding | `MatchesLegacyHash(cols, hash)`, as today |
 | anything else | unknown | no match, so the table reads as drifted and the configured policy applies |
 
-When a 64-character hash matches, the handler rewrites it to the short form in place (as `ReplaceLastSchemaHash` does
-for legacy hashes today). The next position written is therefore version 6. A position that has entries for several
-versions keeps only its last entry when it is rewritten.
+When a long hash matches, the handler replaces the entry with `{hash: short}`. The `seenShapes` lookup for an exact
+diff goes through one helper that also accepts a long `prev`: it returns the seen shape whose `Matches` is true. With a
+long `prev` and no match, the shape changed before this process saw it, so `driftAcrossRestart` is the right answer,
+as it is today.
+
+### The drift marker and `samePosition`
+
+The marker's position is parsed back from its own serialized bytes (`ParseSDKPosition(rec.Position)` in
+`emitDriftMarker`), so it is a copy and later changes to the live history cannot alter it. After the marker, D4 decides
+nothing, so no entry is rewritten between the marker and its ack. The ack of the marker therefore carries the same
+history as `driftMarkerPos`, and `samePosition` still arms. The normalization on resume runs before any record is
+built, so it cannot change a position already in flight. A test covers the marker case with a long hash rewritten just
+before the drift.
 
 ### Truncation
 
@@ -130,42 +184,49 @@ alternative, 128 bits, is an open question below. It would cost 16 more bytes pe
 
 ### The drift-halt message
 
-The message names the table and the incoming shape. For a shape recorded in an earlier run, it no longer gives the
-LSN at which that shape was first seen. Within a run, the handler keeps the first-seen LSN in memory (not in the
-position) and still reports it. The halt's error code, `postgres.schema_drift.halt`, does not change.
+The message names the table and both hashes. For a shape recorded before the last restart, it no longer gives the LSN
+at which that shape was first seen. Within a run, and for the first run after upgrading from version 5, it still gives
+it from the in-memory map. The error code, `postgres.schema_drift.halt`, does not change.
 
 ### Effect on #483
 
 The light ack parser skips the `schema_history` value without decoding it, so a shorter value is just fewer bytes to
 skip. The shape-check allowlist in `ParseAckPosition` must accept `hash` without `first_seen_lsn`, and the
-differential fuzz target gets version 6 seeds. This is part of the implementation PR.
+differential fuzz target gets version 6 seeds. This is part of the implementation PR. A build that ships #483 but not
+this change reads a version 6 position through the full parse after a downgrade. That is correct and slower, and it
+lasts only until the first drift halt.
 
 ## Predicted sizes
 
-These are computed, not measured. The base is the measured 1-table position (216 bytes) minus one version 5 entry
-(about 150 bytes), so about 66 bytes. A version 6 entry for a 15-character table name such as `public.table_07` is
-about 50 bytes.
+These are computed, not measured, from the #3448 fixture (38-character table names, LSN `1A/2B3C4D5E`). The 1-table
+position is 216 bytes, of which the entry is 150, so the rest is 66 bytes. A version 6 entry for the same name is 71
+bytes: 150 minus 48 for the shorter hash, minus 31 for `first_seen_lsn`. A version 6 position does not depend on the
+number of shapes.
 
-| tables | v5, 1 shape each | v6 | v5, 10 shapes each | 40,000 positions, v5 (1 shape) | 40,000 positions, v6 |
+| tables | v5, 1 shape each | v5, 10 shapes each | v6 | 40,000 positions, v5 (1 shape) | 40,000 positions, v6 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 216 B | 116 B | about 1.4 KB | 8 MiB | 4 MiB |
-| 10 | 1,566 B | 566 B | about 14 KB | 60 MiB | 22 MiB |
-| 50 | 7,566 B | 2,566 B | about 55 KB | 289 MiB | 98 MiB |
-| 200 | 30,066 B | 10,066 B | about 220 KB | 1,147 MiB | 384 MiB |
+| 1 | 216 B | about 1.2 KB | 137 B | 8 MiB | 5 MiB |
+| 10 | 1,566 B | about 11 KB | 776 B | 60 MiB | 30 MiB |
+| 50 | 7,566 B | about 55 KB | 3,616 B | 289 MiB | 138 MiB |
+| 200 | 30,066 B | about 223 KB | 14,266 B | 1,147 MiB | 544 MiB |
 
-A full 40,000-position backlog stays under the 64 MiB rule from ConduitIO/conduit#3446 up to about 32 tables. Today
-that limit is about 10. Above it, the position-count bound alone does not keep memory under 64 MiB. The byte cap with
+Each extra version 5 shape is 107 bytes. For shorter table names the version 6 entry shrinks with the name: with
+15-character names such as `public.table_07` it is about 48 bytes, so about 2.5 KB at 50 tables.
+
+The 64 MiB rule from ConduitIO/conduit#3446 allows about 1,677 bytes per position at 40,000 positions. A full backlog
+stays under it up to about 22 tables with the fixture's names, or about 33 with 15-character names. Today that limit is
+about 10 tables. Above it, the position-count bound alone does not keep memory under 64 MiB. The byte cap with
 flush-on-wait (ConduitIO/conduit#3446 follow-up, item D) is what bounds memory for wide pipelines. This change reduces
 what that cap has to hold back.
 
 ## Alternatives
 
-1. **A new compact key, `schema_hashes: {table: "hash16"}`.** This is the smallest: about 38 bytes per table, so about
-   2.0 KB at 50 tables. It lost because an older build reading it finds no `schema_history`, takes the `!hadHistory`
-   branch of `classifyDrift`, and records the first shape it sees as the baseline. A downgrade would then silently
-   miss any drift that happened while the connector was down. That is fail-open, and the postmortem rule forbids it.
-   Writing both keys during a deprecation window would cost more bytes than it saves.
-2. **An index-keyed array aligned with the configured table list.** About 16 bytes per table. DeVaris rejected it
+1. **A new compact key, `schema_hashes: {table: "hash16"}`.** About 60 bytes per table with the fixture's names, so
+   about 3.1 KB at 50 tables. It lost because an older build reading it finds no `schema_history`, takes the
+   `!hadHistory` branch of `classifyDrift` (`driftInitial`), and records the first shape it sees as the baseline. A
+   downgrade would then silently miss any drift that happened while the connector was down. That is fail-open, and
+   the postmortem rule forbids it. Writing both keys during a deprecation window would cost more bytes than it saves.
+2. **An index-keyed array aligned with the configured table list.** About 19 bytes per table. DeVaris rejected it
    because adding a table to `tables` would force a rebuild of the history.
 3. **Move the history out of the position.** The options are a sidecar table in the source database, a logical
    message in the WAL, or a second state store in Conduit.
@@ -173,67 +234,84 @@ what that cap has to hold back.
    - A WAL message written before `confirmed_flush_lsn` is not replayed on restart, so the history would be lost.
    - Conduit gives a plugin no durable state other than its position.
    - Every one of these breaks invariant 5, because the history would no longer commit atomically with the position.
-4. **Keep the format and only drop the older versions.** That keeps the 64-character hash and `first_seen_lsn`, about
-   130 bytes per table. It removes the 10-shape blow-up and stays fully compatible with older builds, which would not
-   even halt. It lost on size: at 50 tables it is still about 6.6 KB. It is the fallback if the truncation is
-   rejected.
-5. **Base64 instead of hex for the short hash.** That saves 5 bytes per table. It lost because hex matches every other
+4. **Keep the format and only drop the older versions.** This keeps the 64-character hash and `first_seen_lsn` and
+   stays fully compatible with older builds, which would not halt. It only removes the growth from extra shapes. With
+   one shape per table it saves nothing: at 50 tables it is the same 7,566 bytes as today. It lost on size. It is the
+   fallback if the downgrade halt is rejected.
+5. **Keep the long hash, drop `first_seen_lsn` and the older versions.** About 119 bytes per table with the fixture's
+   names, so about 6.0 KB at 50 tables. A version 5 build reads it without halting; its backfill writes the LSN back,
+   which is harmless. It lost because the hash is most of the entry. It is a middle fallback: compatible, and about 20
+   percent smaller than today instead of about 52 percent.
+6. **Base64 instead of hex for the short hash.** That saves 5 bytes per table. It lost because hex matches every other
    hash in the format, and because an older build would still halt either way.
 
 ## Failure modes
 
 | case | what happens | why it is safe |
 | --- | --- | --- |
-| Upgrade: a version 5 position, same shapes | The 64-character hashes compare equal through `HashColumnSet` and are rewritten short. No drift is reported. | The comparison is the same one version 5 runs. The upgrade test covers it. |
-| Upgrade: version 5 position, DDL while down | A 64-character hash does not match, `MatchesLegacyHash` does not match, and the configured drift policy applies. | Same behaviour as version 5. The upgrade test covers it. |
-| Upgrade: a pre-#408 legacy hash | `MatchesLegacyHash` verifies it, then it is rewritten short. | Unchanged legacy path. |
-| Downgrade: version 6 position read by a version 5 build | The 16-character hash never equals a 64-character hash. Every table reads as drifted at its first `RelationMessage`, and the configured policy applies. With `halt` (the default), the connector stops with `postgres.schema_drift.halt`. | Fails closed. The operator uses the documented drift escape hatch (`20260829-dbz3-b1-schema-drift-escape-hatch.md`) or upgrades again. The runbook entry says this before the release. |
-| Downgrade with policy `evolve` | The version 5 build treats each table as evolved once and records a full hash. | No data changes; drift events are emitted once per table. The release notes say so. |
+| Upgrade: a version 5 position, same shapes | Normalized on resume to one long entry per table, LSN moved to memory. At each table's first decision, the long hash compares equal through `HashColumnSet` and is replaced short. No drift is reported. | The comparison is the same one version 5 runs. The upgrade test covers it. |
+| Upgrade: version 5 position, DDL while down | Long hash does not match, `MatchesLegacyHash` does not match, no seen shape matches, so `driftAcrossRestart` and the configured policy applies. The message still has the first-seen LSN from memory. | Same behaviour as version 5. The upgrade test covers it. |
+| Upgrade: a pre-#408 legacy hash | `MatchesLegacyHash` verifies it, then the entry is replaced short. | Unchanged legacy path. |
+| Upgrade: a table with no DML in this run | Trimmed to its last long entry on resume, without its LSN. It stays long until the table's shape is seen again. | Only the last entry is ever read; `Matches` reads the long form. |
+| In-process drift with short hashes | `seenShapes` is keyed by the short hash, so the lookup finds the previous shape and the diff is exact. `evolve` accepts additive changes. | One hash form in the handler. A test pins `evolve` on an additive change. |
+| Downgrade: version 6 position read by a version 5 build, any policy | The 16-character hash never equals a 64-character hash, fails `MatchesLegacyHash`, and is not in `seenShapes`. Each table reads as `driftAcrossRestart` at its first change, and `haltsOnDrift` halts on that kind under every policy, `evolve` included. The connector stops with `postgres.schema_drift.halt`. D4 stops at the first marker, so it is one halt and one approving restart per table that gets a change: up to N restarts for N tables. | Fails closed. The operator approves with a restart per table (the escape hatch in `20260829-dbz3-b1-schema-drift-escape-hatch.md`), or upgrades again. The runbook and release notes say this before the release. Each approval writes a full hash, so the cycles end. |
+| Downgrade: version 5 backfill | After an approval, the version 5 build's backfill writes `first_seen_lsn` again. | Harmless: an upgrade later normalizes it away. |
 | A 16-character hash collides for a real shape change | The drift is missed for that table. | Probability about 2^-64 per DDL. A deliberate collision needs DDL rights on the source (see Truncation). |
-| Crash mid-rewrite | The rewrite happens in memory on the next position. A crash before that position persists leaves the old position, which reads the same way. | No new write path. Invariants 2 and 5 hold. |
+| Crash mid-rewrite or mid-normalization | Both happen in memory and reach disk only with the next position. A crash before that position persists leaves the old position, which reads the same way. | No new write path. Invariants 2 and 5 hold. |
+| Marker ack after a rewrite | The marker position is a parsed copy and nothing is decided after it, so its ack carries the same history. `samePosition` arms. | Test covers it. |
 | A table dropped from `tables` | Its entry stays in the history, as it does today. | Unchanged. Pruning dropped tables is a separate change. |
 | #483's light parser meets a version 6 position | It is accepted by the updated allowlist. Without the update, it falls back to the full parse, which is correct but slower. | The differential fuzz covers both paths. |
 
 ## Upgrade and rollback
 
-- **Upgrade.** No operator action. A version 6 build reads versions 0 to 6, and rewrites each table's entry on the
-  first position after it sees that table's shape again.
-- **Rollback to a version 5 build.** The first `RelationMessage` of each table reads as drift. With `halt`, the
-  pipeline stops with a coded error. The operator then uses the escape hatch once per table, or upgrades back. This is
-  deliberate: the alternative is a build that silently stops detecting drift across that restart. The release notes and
-  the runbook state it.
-- **Deprecation.** Reading 64-character hashes stays for at least two minor versions after the first release that
-  writes version 6, per the repo's policy. It is then removed together with the pre-#408 legacy path, whose removal is
-  already scheduled the same way.
+- **Upgrade.** No operator action. A version 6 build reads versions 0 to 6, normalizes the history on resume, and
+  replaces each table's entry with the short form the first time it sees that table's shape again.
+- **Rollback to a version 5 build.** Under every drift policy, each table halts once at its first change, with a coded
+  error. The operator restarts to approve, once per table that gets a change, or upgrades back. With many active
+  tables this is many restarts. This is deliberate: the alternative is a build that silently stops detecting drift
+  across that restart. The release notes and the runbook state it, with the per-table count. Alternatives 4 and 5 are
+  the fallbacks if this is rejected.
+- **Deprecation.** Reading 64-character hashes and the normalization on resume stay for at least two minor versions
+  after the first release that writes version 6, per the repo's policy. They are then removed together with the
+  pre-#408 legacy path, whose removal is already scheduled the same way.
 
 ## Observability
 
 - ConduitIO/conduit's `conduit_source_position_bytes_max` gauge (#3448) shows the drop per pipeline.
-- A debug log when a table's hash is rewritten from long to short, once per table per run.
-- The drift-halt message and code are unchanged, except that the first-seen LSN of a shape recorded in an earlier run
-  is no longer given.
+- A debug log when a table's hash is replaced from long to short, once per table per run, and one on resume with the
+  number of entries trimmed.
+- The drift-halt message and code are unchanged, except that the first-seen LSN of a shape recorded before the last
+  restart is no longer given.
 
 ## Tests
 
 Written first, each shown to fail without the change:
 
 - **Format.** A version 6 `ToSDKPosition` of an N-table history has exactly one entry per table, a 16-character hash
-  and no `first_seen_lsn`. Its size is pinned at 1, 10, 50 and 200 tables.
+  and no `first_seen_lsn`. Its size is pinned at 1, 10, 50 and 200 tables, with the #3448 fixture's names.
+- **No backfill.** A handler resumed from a version 6 position, then fed a `RelationMessage` and inserts, updates and
+  deletes on each table, writes positions with no `first_seen_lsn`. The same with a version 5 position as input.
+- **Normalization.** A version 5 position with 10 shapes per table, resumed, yields one entry per table on the first
+  position, including for a table that gets no change in the run.
+- **One hash form.** Under `evolve`, an additive column change seen in-process is accepted, and under `halt` the
+  marker metadata carries the column diff. Both fail if `seenShapes` is keyed by the long hash.
 - **`SchemaVersion.Matches` property** (`rapid`). For arbitrary column sets and each stored form (16-character,
   64-character, legacy, garbage), it returns true exactly when the stored hash is that column set's hash in that form.
   It never returns true for garbage.
+- **Marker.** A drift decided right after a long-to-short replacement emits a marker whose ack arms the halt.
 - **Upgrade test.** Positions written by the last version 5 release are resumed by the version 6 build:
   - with no DDL: no drift, and the next position is version 6;
-  - with DDL while down: drift detected, and the policy applies;
+  - with DDL while down: drift detected, the policy applies, and the message gives the first-seen LSN;
   - with a pre-#408 legacy hash: no false drift.
-- **Downgrade test.** A version 6 position resumed by the last version 5 release with policy `halt` stops with
-  `postgres.schema_drift.halt` on the first `RelationMessage`. It is not silently accepted.
+- **Downgrade test.** A version 6 position resumed by the last version 5 release stops with
+  `postgres.schema_drift.halt` at the first change, under `halt` and under `evolve`. It is not silently accepted.
+  With two tables, it takes two approving restarts to resume.
 - **#483.** The differential fuzz target `FuzzParseAckPosition` gets version 6 seeds, and the allowlist accepts the
   version 6 shape.
 - **ConduitIO/conduit `TestSource_AckBacklogPostgresPositionGrowth`.** Its byte expectations are updated to the
   version 6 sizes. It still asserts growth with the table count, because the history is still per table.
-- **guardmut.** The comparison in `SchemaVersion.Matches` that routes 16-character hashes carries a `// guard:` marker,
-  and the property test kills its removal.
+- **guardmut.** The comparison in `SchemaVersion.Matches` that routes 16-character hashes, and the normalization that
+  clears `FirstSeenLSN`, carry `// guard:` markers. The property test and the no-backfill test kill their removal.
 
 ## Acceptance gate
 
@@ -245,10 +323,11 @@ Written first, each shown to fail without the change:
 
 ## Open questions for DeVaris
 
-1. **Hash length.** 64 bits (proposed) or 128 bits? 128 bits costs 16 bytes per table: about 3.4 KB at 50 tables
-   instead of 2.6 KB.
-2. **Downgrade behaviour.** Is a drift halt on every table after a downgrade acceptable, given a documented escape
-   hatch? The other choice is alternative 4: fully compatible, with no downgrade halt, but about 6.6 KB at 50 tables.
+1. **Hash length.** 64 bits (proposed) or 128 bits? 128 bits costs 16 bytes per table: about 4.4 KB at 50 tables
+   instead of 3.6 KB, with the fixture's names.
+2. **Downgrade behaviour.** After a downgrade, every policy halts once per table that gets a change, so N active tables
+   take up to N approving restarts. Is that acceptable? The compatible choices are alternative 5 (no downgrade halt,
+   about 6.0 KB at 50 tables) and alternative 4 (no halt, no saving with one shape per table: 7.6 KB).
 3. **Pruning dropped tables.** Should entries for tables no longer in `tables` be pruned in the same change, or in a
    separate one? Pruning needs its own drift argument for a table that is removed and then added back.
 
