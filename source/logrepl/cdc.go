@@ -782,8 +782,41 @@ func (i *CDCIterator) appendRecordsWithLimit(dst []opencdc.Record, src []opencdc
 // 20261130-cdc-position-encoding-and-the-ack-path.md, alternative E). The
 // distance is a property of the engine, not of this connector, so no bound
 // chosen here can be right; parsing needs none.
+//
+// The parse does not decode the position's SchemaHistory unless a drift
+// marker is pending (#482). Ack reads the type, the LSN and the change key;
+// the history is read only by maybeArmDriftHalt, which returns before it
+// touches its position argument while no marker is pending. Ack runs on the
+// SDK's single ack goroutine, and the history grows with the number of
+// tables, so at 50 tables decoding it was nearly all of Ack's cost.
 func (i *CDCIterator) Ack(ctx context.Context, sdkPos opencdc.Position) error {
-	pos, err := position.ParseSDKPosition(sdkPos)
+	var (
+		pos         position.AckPosition
+		full        position.Position
+		needHistory bool
+		err         error
+	)
+	// Why reading the marker's state once, before the parse, is safe:
+	// emitDriftMarker publishes driftMarkerLSN before it queues the marker
+	// (invariant 1, #369), and the marker's own ack happens-after the queue,
+	// so an ack of the marker, or of anything emitted after it, sees the
+	// marker pending here and takes the full parse. An ack that sees no
+	// marker pending is of a record emitted before the marker was published
+	// (D4 emits nothing after the marker). If the marker is published while
+	// that ack is in flight, the ack's key is before the marker's key, and
+	// maybeArmDriftHalt would return for it whether or not its history is
+	// compared: skipping the call changes nothing. The flag only goes from
+	// false to true (driftMarkerLSN is never reset), so a stale false cannot
+	// be a stale true.
+	//
+	// guard: logrepl-ack-parses-history-for-pending-marker tests=^TestCDCIterator_AckDriftHalt
+	if i.handler != nil && i.handler.driftMarkerPending() {
+		needHistory = true
+		full, err = position.ParseSDKPosition(sdkPos)
+		pos = full.ForAck()
+	} else {
+		pos, err = position.ParseAckPosition(sdkPos)
+	}
 	if err != nil {
 		return err
 	}
@@ -832,7 +865,13 @@ func (i *CDCIterator) Ack(ctx context.Context, sdkPos opencdc.Position) error {
 	// is the boundary the escape hatch depends on: the ack moves the slot's
 	// confirmed_flush_lsn to exactly the point the connector has seen and no
 	// further, and the engine's persisted position is the operator's approval.
-	i.handler.maybeArmDriftHalt(lsn, key, pos)
+	//
+	// maybeArmDriftHalt compares the history only once a marker is pending
+	// (samePosition runs after its markerLSN == 0 early return), and a pending
+	// marker took the full parse above.
+	if needHistory {
+		i.handler.maybeArmDriftHalt(lsn, key, full)
+	}
 
 	return nil
 }

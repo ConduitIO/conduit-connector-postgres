@@ -61,9 +61,11 @@ func TestCDCIterator_PropertyAckIsTheParse(t *testing.T) {
 			}
 		}
 
+		base := position.Position{Type: position.TypeCDC, SchemaHistory: drawSchemaHistory(rt)}
+
 		rs := internal.NewRelationSet()
 		h := NewCDCHandler(ctx, rs, nil, make(chan []opencdc.Record, 1), false, 1, time.Hour,
-			position.Position{Type: position.TypeCDC}, SchemaDriftPolicyHalt)
+			base, SchemaDriftPolicyHalt)
 		next := 0
 		h.changeKey = func() internal.ChangeKey { return keys[next] }
 
@@ -126,4 +128,25 @@ func TestCDCIterator_PropertyAckIsTheParse(t *testing.T) {
 			}
 		}
 	})
+}
+
+// drawSchemaHistory draws the SchemaHistory a pipeline over several tables
+// carries in every position (#482). Ack must not look at it, so drawing one,
+// with versions, empty entries and awkward table names, checks that leaving it
+// out of the parse changes nothing Ack hands the subscription. Zero tables is
+// drawn too: the history is optional.
+func drawSchemaHistory(rt *rapid.T) position.SchemaHistories {
+	var h position.SchemaHistories
+	for _, table := range rapid.SliceOfNDistinct(rapid.StringN(1, 20, -1), 0, 8, rapid.ID[string]).Draw(rt, "history tables") {
+		if h == nil {
+			h = position.SchemaHistories{}
+		}
+		for range rapid.IntRange(0, position.DefaultSchemaHistoryVersions).Draw(rt, "versions") {
+			h[table] = append(h[table], position.SchemaVersion{
+				ColumnSetHash: rapid.StringMatching(`[0-9a-f]{64}`).Draw(rt, "hash"),
+				FirstSeenLSN:  formatLSN(pglogrepl.LSN(rapid.Uint64Range(0, 1<<40).Draw(rt, "first seen"))),
+			})
+		}
+	}
+	return h
 }
