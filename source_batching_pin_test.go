@@ -27,7 +27,7 @@ import (
 // sdk.batch.delay.
 //
 // Since conduit-connector-sdk v0.18.0 the SDK default is 100 (adaptive drain).
-// For this connector that would shrink the CDC batch from its internal 1000 to
+// For this connector that would shrink the CDC batch from its internal 8192 to
 // 100 (effectiveCDCBatchSize) and the snapshot FETCH from 50000 to 100. The
 // runtime applies defaults from the embedded spec, not the struct tags, so the
 // spec is what has to say 0. Design:
