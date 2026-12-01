@@ -136,13 +136,15 @@ type Config struct {
 //
 // Memory bound: a full batch is 8192 opencdc.Records. The position dominates
 // on multi-table sources, because every CDC position carries the SchemaHistory
-// of every captured table (ConduitIO/conduit-connector-postgres#482): about
-// 2KB per record at one table, about 7.6KB at 50 tables (measured in
-// ConduitIO/conduit's TestSource_AckBacklogPostgresPositionGrowth). One batch
-// is therefore ~16MB at one table and ~64MB at 50 tables, against ~2MB and
-// ~8MB at 1000. While flush blocks on h.out it holds a full batch, the output
+// of every captured table (ConduitIO/conduit-connector-postgres#482). The
+// position alone is 7,566 B at 50 tables (ConduitIO/conduit's
+// TestSource_AckBacklogPostgresPositionGrowth); with the rest of the record it
+// is about 2KB per record at one table and about 9.5KB at 50 tables. One batch
+// is therefore ~16MB at one table and ~78MB at 50 tables, against ~2MB and
+// ~10MB at 1000. While flush blocks on h.out it holds a full batch, the output
 // channel holds one more and the engine holds the one it is reading: up to
-// ~48MB per pipeline at one table and ~190MB at 50 tables (~24MB at 1000).
+// ~48MB per pipeline at one table, ~230MB at 50 tables and ~750MB at 200
+// tables (~28MB at 50 tables at 1000).
 // #482 (design in #484) removes the per-position SchemaHistory and brings the
 // multi-table figure back to the one-table one.
 // Latency bound: a partial batch is flushed by the handler's 1s flush timer

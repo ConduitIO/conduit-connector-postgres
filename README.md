@@ -106,6 +106,26 @@ configured tables. Every detected change is converted into a record. If there ar
 records available, the connector blocks until a record is available or the connector
 receives a stop signal.
 
+#### Read size, latency and memory
+
+With `sdk.batch.size` unset (0), CDC reads up to 8192 records at a time. Before
+this default it was 1000. The larger read raised throughput at shipped defaults
+by 13-51% depending on the destination (ConduitIO/conduit's v0.21 CDC-parity
+suite). It has two costs:
+
+- **Latency.** A partial batch is sent after at most about 1 s. A stream of
+  1,000 to 8,192 records per second used to fill a batch in under a second and
+  now waits for that timer. At 4,000 records/s, measured lag rose from 0.25 s
+  to 1.0 s with a Postgres destination, and from 0.50 s to 1.25-1.50 s with
+  Kafka.
+- **Memory.** Every CDC position carries the schema history of every captured
+  table (#482), so a record is about 2 KB at 1 table and about 9.5 KB at 50
+  tables. A pipeline can hold three full batches at once: about 48 MB at 1
+  table, 230 MB at 50 tables and 750 MB at 200 tables.
+
+Set `sdk.batch.size: 1000` on a latency-sensitive or many-table pipeline to get
+the previous behaviour back.
+
 #### Logical Replication Configuration
 
 When the connector switches to CDC mode, it attempts to run the initial setup commands
