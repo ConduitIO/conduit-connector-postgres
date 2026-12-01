@@ -17,12 +17,19 @@ package logrepl
 import "testing"
 
 func TestEffectiveCDCBatchSize(t *testing.T) {
+	// Pinned as a literal: this is the shipped read size every CDC pipeline
+	// gets, measured in ConduitIO/conduit's v0.21 CDC-parity suite. Moving it
+	// changes memory per pipeline and lag in the 1,000-8,192 records/s band
+	// (see the comment on DefaultCDCBatchSize), so a change must be deliberate.
+	if DefaultCDCBatchSize != 8192 {
+		t.Fatalf("DefaultCDCBatchSize = %d, want 8192", DefaultCDCBatchSize)
+	}
 	cases := []struct {
 		name string
 		in   int
 		want int
 	}{
-		{name: "unset defaults to connector default", in: 0, want: defaultCDCBatchSize},
+		{name: "unset defaults to connector default", in: 0, want: DefaultCDCBatchSize},
 		{name: "explicit size is kept", in: 500, want: 500},
 		{name: "larger than default is kept", in: 16384, want: 16384},
 	}

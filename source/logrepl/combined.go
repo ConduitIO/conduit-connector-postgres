@@ -104,7 +104,7 @@ type Config struct {
 	JSON *types.JSONPolicy
 }
 
-// defaultCDCBatchSize is the CDC streaming batch size the connector falls back
+// DefaultCDCBatchSize is the CDC streaming batch size the connector falls back
 // to when sdk.batch.size is unset (0). The SDK's SourceWithBatch default is 0,
 // which the SDK documents as "read 1 record at a time" — its source run loop
 // literally calls ReadN with n=1 (see conduit-connector-sdk source.go runRead)
@@ -134,14 +134,22 @@ type Config struct {
 // The regime to avoid is the opposite one, a threshold above the read size
 // (docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md).
 //
-// Memory bound: a full batch is 8192 opencdc.Records (each with a JSON
-// position, a key and a 2-column payload, ~2KB including the position)
-// ≈ 16MB per pipeline, plus the handler's single buffered output channel.
+// Memory bound: a full batch is 8192 opencdc.Records. The position dominates
+// on multi-table sources, because every CDC position carries the SchemaHistory
+// of every captured table (ConduitIO/conduit-connector-postgres#482): about
+// 2KB per record at one table, about 7.6KB at 50 tables (measured in
+// ConduitIO/conduit's TestSource_AckBacklogPostgresPositionGrowth). One batch
+// is therefore ~16MB at one table and ~64MB at 50 tables, against ~2MB and
+// ~8MB at 1000. While flush blocks on h.out it holds a full batch, the output
+// channel holds one more and the engine holds the one it is reading: up to
+// ~48MB per pipeline at one table and ~190MB at 50 tables (~24MB at 1000).
+// #482 (design in #484) removes the per-position SchemaHistory and brings the
+// multi-table figure back to the one-table one.
 // Latency bound: a partial batch is flushed by the handler's 1s flush timer
 // (CDCHandler.flushInterval), so a sparse stream is delayed at most ~1s, as at
 // 1000. What changes is the band between: a stream of 1,000 to 8,192 records/s
 // used to fill a batch in under a second and now waits for the timer.
-const defaultCDCBatchSize = 8192
+const DefaultCDCBatchSize = 8192
 
 // effectiveCDCBatchSize returns the CDC streaming batch size, substituting the
 // connector default when sdk.batch.size is unset (0). It is applied only to the
@@ -149,7 +157,7 @@ const defaultCDCBatchSize = 8192
 // default 50000) and keeps its own 0-means-default handling.
 func effectiveCDCBatchSize(n int) int {
 	if n <= 0 {
-		return defaultCDCBatchSize
+		return DefaultCDCBatchSize
 	}
 	return n
 }
