@@ -135,9 +135,14 @@ backfill". So:
 - `RecordSchemaVersion(table, hash)` loses its `lsn` argument and stores `SchemaVersion{ColumnSetHash: hash}`.
 - Every rewrite of an entry (long to short, legacy to short) replaces the entry whole, so a `FirstSeenLSN` carried in
   from a version 5 position does not survive it. `ReplaceLastSchemaHash` is replaced by that.
-- **On resume**, before the first record is built, the handler normalizes the history it was given: each table is
-  trimmed to its last entry and that entry's `FirstSeenLSN` is moved into the in-memory map described below and
-  cleared. This is safe because nothing reads an entry other than the last. It also shrinks tables that see no DML in
+- **On resume**, before the first record is built, the handler normalizes a copy of the history it was given (it
+  does not modify `c.StartPosition`'s map, which `NewCDCHandler` holds by reference): each table is trimmed to its
+  last entry and that entry's `FirstSeenLSN` is moved into the in-memory map described below and cleared. Keeping
+  the last entry is a data-path guard. Keeping any other entry would let a table reverted to an older shape while
+  the connector was down match that entry and pass as `driftNone`, a silent accept (invariant 6). Version 5 catches
+  that case today, because `classifyDrift` compares against the last entry. The trim carries
+  `// guard: logrepl-normalize-keeps-last tests=<the revert-while-down upgrade test>`. Dropping the older entries
+  is safe because nothing reads an entry other than the last. It also shrinks tables that see no DML in
   this run, which would otherwise carry their version 5 history (up to 10 long entries) indefinitely. A table's hash
   stays in long form until that table's shape is seen again, because the short form needs the column set.
 
@@ -153,7 +158,10 @@ Two rules for the map:
 - **`0/0` is absent.** Positions written before #335 can hold `first_seen_lsn: "0/0"`, which the removed backfill
   used to repair. Normalization treats `0/0` as no LSN and does not put it in the map, so no message says
   "first seen at LSN 0/0" (the text #335 removed). The normalization test covers a `0/0` entry.
+
 After a restart from a version 6 position the map has no entry, and the message omits that clause (decided above).
+Today `drift_policy.go` always prints the clause, so the message code changes to drop it when the LSN is empty, and
+a test pins that.
 
 ### One hash form inside the handler
 
@@ -255,12 +263,12 @@ what that cap has to hold back.
    - Every one of these breaks invariant 5, because the history would no longer commit atomically with the position.
 4. **Keep the format and only drop the older versions.** This keeps the 64-character hash and `first_seen_lsn` and
    stays fully compatible with older builds, which would not halt. It only removes the growth from extra shapes. With
-   one shape per table it saves nothing: at 50 tables it is the same 7,566 bytes as today. It lost on size. It is the
-   fallback if the downgrade halt is rejected.
+   one shape per table it saves nothing: at 50 tables it is the same 7,566 bytes as today. It lost on size. Not taken
+   (DeVaris, 2026-11-30).
 5. **Keep the long hash, drop `first_seen_lsn` and the older versions.** About 119 bytes per table with the fixture's
    names, so about 6.0 KB at 50 tables. A version 5 build reads it without halting; its backfill writes the LSN back,
-   which is harmless. It lost because the hash is most of the entry. It is a middle fallback: compatible, and about 20
-   percent smaller than today instead of about 52 percent.
+   which is harmless. It lost because the hash is most of the entry. Not taken (DeVaris, 2026-11-30). It would have
+   been compatible, and about 20 percent smaller than today instead of about 52 percent.
 6. **Base64 instead of hex for the short hash.** That saves 5 bytes per table. It lost because hex matches every other
    hash in the format, and because an older build would still halt either way.
 
@@ -273,7 +281,7 @@ what that cap has to hold back.
 | Upgrade: a pre-#408 legacy hash | `MatchesLegacyHash` verifies it, then the entry is replaced short. | Unchanged legacy path. |
 | Upgrade: a table with no DML in this run | Trimmed to its last long entry on resume, without its LSN. It stays long until the table's shape is seen again. | Only the last entry is ever read; `Matches` reads the long form. |
 | In-process drift with short hashes | `seenShapes` is keyed by the short hash, so the lookup finds the previous shape and the diff is exact. `evolve` accepts additive changes. | One hash form in the handler. A test pins `evolve` on an additive change. |
-| Downgrade: version 6 position read by a version 5 build, any policy | The 16-character hash never equals a 64-character hash, fails `MatchesLegacyHash`, and is not in `seenShapes`. Each table reads as `driftAcrossRestart` at its first change, and `haltsOnDrift` halts on that kind under every policy, `evolve` included. The connector stops with `postgres.schema_drift.halt`. D4 stops at the first marker, so it is one halt and one approving restart per table that gets a change: up to N restarts for N tables. | Fails closed. The operator approves with a restart per table (the escape hatch in `20260829-dbz3-b1-schema-drift-escape-hatch.md`), or upgrades again. The runbook (`docs/operations/postgres-schema-drift-halt.md`, added by the implementation PR) and the release notes say this before the release. Each approval writes a full hash, so the cycles end. |
+| Downgrade: version 6 position read by a version 5 build, any policy | The 16-character hash never equals a 64-character hash, fails `MatchesLegacyHash`, and is not in `seenShapes`. Each table reads as `driftAcrossRestart` at its first insert, update or delete after the downgrade, even with no DDL, and `haltsOnDrift` halts on that kind under every policy, `evolve` included. The connector stops with `postgres.schema_drift.halt`. D4 stops at the first marker, so it is one halt and one approving restart per table that gets a change: up to N restarts for N tables. | Fails closed. The operator approves with a restart per table (the escape hatch in `20260829-dbz3-b1-schema-drift-escape-hatch.md`), or upgrades again. The runbook (`docs/operations/postgres-schema-drift-halt.md`, added by the implementation PR) and the release notes say this before the release. Each approval writes a full hash, so the cycles end. |
 | Downgrade: version 5 backfill | After an approval, the version 5 build's backfill writes `first_seen_lsn` again. | Harmless: an upgrade later normalizes it away. |
 | A 16-character hash collides for a real shape change | The drift is missed for that table. | Probability about 2^-64 per DDL. A deliberate collision needs DDL rights on the source (see Truncation). |
 | Crash mid-rewrite or mid-normalization | Both happen in memory and reach disk only with the next position. A crash before that position persists leaves the old position, which reads the same way. | No new write path. Invariants 2 and 5 hold. |
@@ -285,11 +293,13 @@ what that cap has to hold back.
 
 - **Upgrade.** No operator action. A version 6 build reads versions 0 to 6, normalizes the history on resume, and
   replaces each table's entry with the short form the first time it sees that table's shape again.
-- **Rollback to a version 5 build.** Under every drift policy, each table halts once at its first change, with a coded
-  error. The operator restarts to approve, once per table that gets a change, or upgrades back. With many active
+- **Rollback to a version 5 build.** Under every drift policy, each table halts once at its first insert, update or
+  delete, even with no DDL, with a coded error. The message says the table changed while the connector was not
+  running; after a downgrade that message is expected, and the runbook says so. The operator restarts to approve, once per table that gets a change, or upgrades back. With many active
   tables this is many restarts. This is deliberate: the alternative is a build that silently stops detecting drift
-  across that restart. The release notes and the runbook (`docs/operations/postgres-schema-drift-halt.md`, added by the implementation PR) state it, with the per-table count. Alternatives 4 and 5 are
-  the fallbacks if this is rejected.
+  across that restart. The release notes and the runbook (`docs/operations/postgres-schema-drift-halt.md`, added by
+  the implementation PR) state it, with the per-table count. DeVaris accepted this cost; alternatives 4 and 5 are not
+  taken.
 - **Deprecation.** Reading 64-character hashes and the normalization on resume stay for at least two minor versions
   after the first release that writes version 6, per the repo's policy. They are then removed together with the
   pre-#408 legacy path, whose removal is already scheduled the same way.
@@ -311,7 +321,8 @@ Written first, each shown to fail without the change:
 - **No backfill.** A handler resumed from a version 6 position, then fed a `RelationMessage` and inserts, updates and
   deletes on each table, writes positions with no `first_seen_lsn`. The same with a version 5 position as input.
 - **Normalization.** A version 5 position with 10 shapes per table, resumed, yields one entry per table on the first
-  position, including for a table that gets no change in the run.
+  position, that entry is the last one, and no entry keeps a `first_seen_lsn`, including for a table that gets no
+  change in the run. The caller's `StartPosition` is unchanged afterwards.
 - **One hash form.** Under `evolve`, an additive column change seen in-process is accepted, and under `halt` the
   marker metadata carries the column diff. Both fail if `seenShapes` is keyed by the long hash.
 - **`SchemaVersion.Matches` property** (`rapid`). For arbitrary column sets and each stored form (16-character,
@@ -323,17 +334,26 @@ Written first, each shown to fail without the change:
   - with DDL while down: drift detected, the policy applies, and the message gives the previous shape's exact
     first-seen LSN, not the new shape's;
   - with a `0/0` first-seen LSN in the input: the message omits the LSN clause;
+  - with the shape reverted while down to an older entry of the history (stored `[A, B]`, live shape `A`): drift
+    detected, under `halt` and `evolve`. This is the test the normalization guard names;
   - with a pre-#408 legacy hash: no false drift.
+- **Halt message after a version 6 resume.** The first-seen LSN is empty and the message omits the LSN clause.
 - **Downgrade test.** A version 6 position resumed by the last version 5 release stops with
-  `postgres.schema_drift.halt` at the first change, under `halt` and under `evolve`. It is not silently accepted.
+  `postgres.schema_drift.halt` at each table's first insert, with no DDL, under `halt` and under `evolve`. It is not silently accepted.
   With two tables, it takes two approving restarts to resume.
 - **#483 (regression, not fail-first).** The differential fuzz target `FuzzParseAckPosition` gets version 6 seeds, and
   a unit test asserts a version 6 position parses on the light path. Both pass on `main` today; they exist so a later
   parser change cannot drop the shape.
-- **ConduitIO/conduit `TestSource_AckBacklogPostgresPositionGrowth`.** Its byte expectations are updated to the
-  version 6 sizes. It still asserts growth with the table count, because the history is still per table.
-- **guardmut.** The comparison in `SchemaVersion.Matches` that routes 16-character hashes, and the normalization that
-  clears `FirstSeenLSN`, carry `// guard:` markers. The property test and the no-backfill test kill their removal.
+- **ConduitIO/conduit `TestSource_AckBacklogPostgresPositionGrowth`.** It builds entries by hand in the version 5
+  shape and asserts only growth today. It changes to build version 6 entries and to pin the version 6 sizes. It still
+  asserts growth with the table count, because the history is still per table.
+- **guardmut.** Two guards:
+  - the fail-closed default in `SchemaVersion.Matches`: a stored hash of any length or form other than the three
+    known ones never matches. Named test: the `Matches` property's "never true for garbage" case;
+  - the normalization trim that keeps the last entry. Named test: the revert-while-down upgrade test.
+
+  Clearing `FirstSeenLSN` is a size property, not a data-path guard. The Normalization test checks it; it carries
+  no marker.
   The gate scans only `source/logrepl` today (`Makefile`, `guardmut -dirs source/logrepl`), and `Matches` lives in
   `source/position`. The implementation PR adds `source/position` to `-dirs` and to `.github/guardmut-guards.txt`, so
   the marker is mutated. A marker outside the scanned directories is not a guard.
@@ -343,6 +363,8 @@ Written first, each shown to fail without the change:
 - The benchi multi-table arms (ConduitIO/conduit#3449: `conduit-50t`, `conduit-kafka-50t` and their twins) are run at
   this change's connector against the previous release, at least 3 rounds, at the same rate. They report throughput and
   Conduit container memory, and the A/A spread is within the harness's admissibility rule.
+- Position size is measured after every table has had a change, or from a fresh start. After an upgrade, a table with
+  no DML keeps its long entry (119 B against 71 B with the fixture's names) until it is seen again.
 - The measured position size at 50 tables replaces the predicted figure in this doc and in ConduitIO/conduit's
   `docs/operations/source-ack-backlog.md`.
 
