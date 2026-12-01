@@ -11,6 +11,7 @@ logrepl-beacon-covers-confirmed
 logrepl-beacon-held-by-this-walsender
 logrepl-beacon-xid-first
 logrepl-checkslot-refusal
+logrepl-cleanup-waits-for-inactive-slot
 logrepl-configured-table-ambiguous
 logrepl-covered-transaction-checked
 logrepl-covered-transient-refused

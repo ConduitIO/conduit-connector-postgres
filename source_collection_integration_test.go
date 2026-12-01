@@ -49,11 +49,15 @@ func openCollectionSource(ctx context.Context, t *testing.T, url, tables, slot s
 		"logrepl.publicationName": slot,
 		"logrepl.withAvroSchema":  fmt.Sprint(withAvro),
 	}, s.Config(), Connector.NewSpecification().SourceParams))
-	t.Cleanup(func() { is.NoErr(s.Teardown(context.Background())) })
 	if err := s.Open(ctx, nil); err != nil {
+		_ = s.Teardown(context.Background())
 		return nil, err
 	}
+	// One cleanup, in order: Teardown ends the replication connection, then
+	// the slot is dropped. Two t.Cleanups would run LIFO and drop the slot
+	// while this source still held it (#487).
 	t.Cleanup(func() {
+		is.NoErr(s.Teardown(context.Background()))
 		is.NoErr(logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{
 			URL: test.RepmgrConnString, SlotName: slot, PublicationName: slot,
 		}))
