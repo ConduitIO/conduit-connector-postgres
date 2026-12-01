@@ -165,7 +165,7 @@ func (d *Destination) Config() sdk.DestinationConfig {
 //
 // defaultBatchSize is 1000, NOT the sink's 3000, and the difference is
 // deliberate. The CDC source reads 1000 records per batch
-// (source/logrepl/combined.go, defaultCDCBatchSize), and arch-v2's funnel
+// (source/logrepl/combined.go, DefaultCDCBatchSize), and arch-v2's funnel
 // flushes on the first trigger it reaches: a threshold ABOVE the source's read
 // size is never reached by a single read, so the batch leaves only when
 // sdk.batch.delay expires and throughput becomes readSize/delay. A 3000-row
