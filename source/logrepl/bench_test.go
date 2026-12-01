@@ -313,3 +313,74 @@ func BenchmarkPositionRoundTripAtWindow(b *testing.B) {
 		})
 	}
 }
+
+// benchSchemaHistory builds the SchemaHistory a pipeline over `tables` tables
+// carries in every position: `versions` retained shapes per table, each a
+// 64-character hash and a first-seen LSN, the shape position.HashColumnSet and
+// the handler write (ConduitIO/conduit-connector-postgres#482).
+func benchSchemaHistory(tables, versions int) position.SchemaHistories {
+	h := make(position.SchemaHistories, tables)
+	for t := range tables {
+		vs := make([]position.SchemaVersion, versions)
+		for v := range vs {
+			vs[v] = position.SchemaVersion{
+				ColumnSetHash: position.HashColumnSet([]position.ColumnIdentity{
+					{Name: "id", DataType: 23, TypeModifier: -1},
+					{Name: fmt.Sprintf("col_%d_%d", t, v), DataType: 25, TypeModifier: -1},
+				}),
+				FirstSeenLSN: formatLSN(pglogrepl.LSN(0x16B3A00 + t*100 + v)),
+			}
+		}
+		h[fmt.Sprintf("public.bench_table_%02d", t)] = vs
+	}
+	return h
+}
+
+// BenchmarkAckSchemaHistoryTables measures CDCIterator.Ack on positions that
+// carry a SchemaHistory of 1, 10 and 50 tables with 3 retained shapes each.
+// Ack runs on the SDK's single runAck goroutine, so its per-call cost is the
+// plugin's ack-rate ceiling, and the history is the part of the position that
+// grows with the pipeline (ConduitIO/conduit-connector-postgres#482). The
+// position size is reported as pos-bytes.
+func BenchmarkAckSchemaHistoryTables(b *testing.B) {
+	for _, tables := range []int{1, 10, 50} {
+		b.Run(fmt.Sprintf("tables=%d", tables), func(b *testing.B) {
+			ctx := context.Background()
+			base := position.Position{
+				Type:             position.TypeCDC,
+				SlotIdentity:     "7f3c9a1b5e2d48760f1a3b5c7d9e0f2143658798a9bacbdceddfe0f102132435",
+				SystemIdentifier: "7396118419123456789",
+				Timeline:         1,
+				LowKeyGapChecked: true,
+				SchemaHistory:    benchSchemaHistory(tables, 3),
+			}
+			rs := internal.NewRelationSet()
+			rs.Add(benchmarkRelation())
+			h := NewCDCHandler(ctx, rs, map[string]string{"bench_source_0": "id"},
+				make(chan []opencdc.Record, 1), false, 1<<16, time.Hour, base, SchemaDriftPolicyHalt)
+			commit := pglogrepl.LSN(0x16B3A10)
+			var seq uint64
+			h.changeKey = func() internal.ChangeKey {
+				return internal.ChangeKey{CommitLSN: commit, Seq: seq}
+			}
+			h.txInfo = func() (uint32, time.Time) { return 4242, time.Unix(1_767_225_600, 0) }
+			iter := &CDCIterator{handler: h, sub: &internal.Subscription{}}
+
+			const ring = 256
+			positions := make([]opencdc.Position, ring)
+			for i := range positions {
+				seq++
+				positions[i] = h.buildPosition(pglogrepl.LSN(0x16B3A00 + i + 1))
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := iter.Ack(ctx, positions[i%ring]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(positions[0])), "pos-bytes")
+		})
+	}
+}
