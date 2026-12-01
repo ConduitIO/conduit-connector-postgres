@@ -153,7 +153,7 @@ func signalBackend(ctx context.Context, t *testing.T, conn *pgx.Conn, sig string
 // Test_Cleanup_TerminatesActiveSlotHolder: pg_terminate_backend returns before
 // the walsender exits, so a drop issued right after it used to fail with
 // "replication slot ... is active" and leave the slot behind. The walsender is
-// stopped (SIGSTOP) so its SIGTERM stays pending for 500ms, then continued;
+// stopped (SIGSTOP) so its SIGTERM stays pending for 2s, then continued;
 // Cleanup has to wait for the slot to be released and then drop it.
 func Test_Cleanup_TerminatesActiveSlotHolder(t *testing.T) {
 	is := is.New(t)
@@ -166,14 +166,22 @@ func Test_Cleanup_TerminatesActiveSlotHolder(t *testing.T) {
 	test.CreateReplicationSlot(t, conn, "conduitslot_cleanup")
 	_, pid := holdSlot(ctx, t, "conduitslot_cleanup", "conduitpub_cleanup")
 
-	signalBackend(ctx, t, ctrl, "STOP", pid)
 	resumed := make(chan struct{})
+	// Registered before the STOP, and idempotent with the goroutine's CONT
+	// (kill -CONT on a running or dead pid is harmless), so no failure path
+	// leaves the walsender stopped.
+	t.Cleanup(func() {
+		<-resumed
+		_, _ = ctrl.Exec(context.Background(), fmt.Sprintf("COPY (SELECT 1) TO PROGRAM 'kill -CONT %d'", pid))
+	})
+	signalBackend(ctx, t, ctrl, "STOP", pid)
 	go func() {
 		defer close(resumed)
-		time.Sleep(500 * time.Millisecond)
+		// Long enough that a slow runner still issues the unfixed drop while the
+		// walsender is stopped, short enough to be well inside the 10s bound.
+		time.Sleep(2 * time.Second)
 		_, _ = ctrl.Exec(ctx, fmt.Sprintf("COPY (SELECT 1) TO PROGRAM 'kill -CONT %d'", pid))
 	}()
-	t.Cleanup(func() { <-resumed })
 
 	err := Cleanup(ctx, CleanupConfig{URL: test.RepmgrConnString, SlotName: "conduitslot_cleanup", PublicationName: "conduitpub_cleanup"})
 	is.NoErr(err)
@@ -196,14 +204,37 @@ func Test_Cleanup_SlotStillHeld_FailsNamingHolder(t *testing.T) {
 	test.CreateReplicationSlot(t, conn, "conduitslot_held")
 	_, pid := holdSlot(ctx, t, "conduitslot_held", "conduitpub_held")
 
+	// Registered before the STOP so no failure path leaves the walsender
+	// stopped; it then dies and the slot cleanup drops the slot.
+	t.Cleanup(func() {
+		_, _ = ctrl.Exec(context.Background(), fmt.Sprintf("COPY (SELECT 1) TO PROGRAM 'kill -CONT %d'", pid))
+	})
 	signalBackend(ctx, t, ctrl, "STOP", pid)
 	_, err := ctrl.Exec(ctx, "SELECT pg_terminate_backend($1)", pid)
 	is.NoErr(err)
-	t.Cleanup(func() { signalBackend(ctx, t, ctrl, "CONT", pid) }) // let it die; the slot cleanup then drops it
 
 	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 	err = waitSlotReleased(ctx, pool, "conduitslot_held", 300*time.Millisecond)
 	is.True(err != nil)
 	is.True(strings.Contains(err.Error(), `"conduitslot_held"`))
 	is.True(strings.Contains(err.Error(), fmt.Sprintf("pid %d", pid)))
+}
+
+// A caller that gives up first is told so, not that a 10s timeout passed.
+func Test_waitSlotReleased_CallerCancel(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	table := test.SetupTestTable(ctx, t, conn)
+	test.CreatePublication(t, conn, "conduitpub_cancel", []string{table})
+	test.CreateReplicationSlot(t, conn, "conduitslot_cancel")
+	holdSlot(ctx, t, "conduitslot_cancel", "conduitpub_cancel")
+
+	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
+	cctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	err := waitSlotReleased(cctx, pool, "conduitslot_cancel", 10*time.Second)
+	is.True(errors.Is(err, context.DeadlineExceeded))
+	is.True(strings.Contains(err.Error(), "canceled while waiting"))
+	is.True(!strings.Contains(err.Error(), "after 10s"))
 }

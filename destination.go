@@ -176,7 +176,7 @@ func (d *Destination) Config() sdk.DestinationConfig {
 // ConduitIO/conduit measures 3.9x lost in exactly that regime.
 //
 // defaultBatchDelay bounds how long a trailing partial batch waits; with the
-// size matched to the source's read it is the only thing it bounds, because a
+// size at or below the source's read it is the only thing it bounds, because a
 // full read always hits the size trigger first. 100ms matches the file
 // destination.
 //
