@@ -108,9 +108,11 @@ specification:
     #### Read size, latency and memory
 
     With `sdk.batch.size` unset (0), CDC reads up to 8192 records at a time. Before
-    this default it was 1000. The larger read raised throughput at shipped defaults
-    by 13-51% depending on the destination (ConduitIO/conduit's v0.21 CDC-parity
-    suite). It has two costs:
+    this default it was 1000. In ConduitIO/conduit's v0.21 CDC-parity suite the
+    larger read raised throughput at shipped defaults by 51% with a file
+    destination, 24% with Kafka and 13% with S3. With a Postgres destination it
+    made no difference, so a Postgres-to-Postgres pipeline pays the costs below
+    for no gain. It has two costs:
 
     - **Latency.** A partial batch is sent after at most about 1 s. A stream of
       1,000 to 8,192 records per second used to fill a batch in under a second and
