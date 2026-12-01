@@ -422,6 +422,19 @@ func TestCDCIterator_Ack(t *testing.T) {
 			wantErr: errors.New(`invalid type "Snapshot" for CDC position`),
 		},
 		{
+			// A snapshot position after the CDC handoff, carrying a valid LSN:
+			// the type check is all that refuses it, because
+			// CombinedIterator.Ack dispatches on the active iterator, not on
+			// the position's type. Without an LSN the zero-LSN check would
+			// refuse it too and hide the type check's removal.
+			name: "snapshot position carrying an LSN",
+			pos: position.Position{
+				Type:    position.TypeSnapshot,
+				LastLSN: pglogrepl.LSN(0x16B3A00).String(),
+			}.ToSDKPosition(),
+			wantErr: errors.New(`invalid type "Snapshot" for CDC position`),
+		},
+		{
 			name: "failed to parse LSN",
 			pos: position.Position{
 				Type:    position.TypeCDC,

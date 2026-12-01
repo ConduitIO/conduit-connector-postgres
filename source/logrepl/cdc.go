@@ -770,84 +770,80 @@ func (i *CDCIterator) appendRecordsWithLimit(dst []opencdc.Record, src []opencdc
 	return dst
 }
 
-// ackPosition returns the position being acked, its LSN and its transaction's
-// commit LSN, from the handler's side table when the bytes are the ones it
-// emitted and nothing is pending, and by parsing them otherwise (#473,
-// source/logrepl/ackpos.go).
-//
-// The side table's positions carry no SchemaHistory, and maybeArmDriftHalt
-// compares it (samePosition). While a drift marker is pending the memo is
-// therefore not used at all:
-//
-//   - The marker's own position is never stored: emitDriftMarker builds it
-//     with buildMarkerPosition, not buildPositionAt.
-//   - The marker's own ack cannot arrive before the pending state is visible.
-//     emitDriftMarker publishes driftMarkerLSN BEFORE handing the marker to
-//     the batch channel (see the ordering argument there), and the engine
-//     cannot ack a record it has not received.
-//   - An ack that crosses the publish is for a record emitted before the
-//     marker (D4 emits nothing after it), so its LastLSN differs from the
-//     marker's and samePosition is false on the parsed position too; the key
-//     comparison that decides it is unaffected by the missing history.
-//
-// Not marked `// guard:`: dropping the pending check would not break anything
-// that a test could observe, because the marker's own position is never in the
-// side table, and samePosition can only turn from true to false when a history
-// is missing (a halting drift always has a non-empty history, so the empty ==
-// empty shortcut cannot fire). It is kept because the margin it buys is free —
-// a pending halt is a stopped pipeline, where nothing is worth optimizing —
-// and because it keeps the memo out of the one comparison that reads a field
-// the memo does not carry. TestCDCIterator_AckPositionMemo and the halt
-// subtest of TestCDCHandler_AvroRegistrationMemo pin the behaviour either way.
-//
-// A miss — a re-marshalled position, an evicted entry, a snapshot position, a
-// marker — parses exactly as the pre-#473 code did, errors included. Nothing
-// here can ack a position the source did not emit: on a hit the key is the
-// full position bytes, on a miss the bytes are parsed.
-//
-// The checks Ack runs, and the order it reports their errors in, are the same
-// on both paths: ackPosition returns only a parse error, and memoized reports
-// whether the LSN and commit LSN are already in hand. The nil-handler check is
-// part of that: an iterator without a handler exists only in tests, and before
-// this it was Ack's later maybeArmDriftHalt call that first dereferenced the
-// handler, after the position had been validated — so a malformed position has
-// to come back as its own error here, never as a nil dereference.
-func (i *CDCIterator) ackPosition(sdkPos opencdc.Position) (pos position.Position, memoized bool, lsn, commit pglogrepl.LSN, err error) {
-	if i.handler != nil && !i.handler.driftMarkerPending() {
-		if e, ok := i.handler.ackPositions.take(sdkPos); ok {
-			return e.pos, true, e.lsn, e.commit, nil
-		}
-	}
-
-	pos, err = position.ParseSDKPosition(sdkPos)
-	return pos, false, 0, 0, err
-}
-
 // Ack forwards the acknowledgment to the subscription.
+//
+// Every ack parses its position. A memo that handed Ack the position the
+// handler had just built, keyed on the emitted bytes, existed from #473 until
+// it was deleted: arch-v2 holds a record between emission and plugin ack for
+// the funnel's in-flight credit plus the persister's pending bundle — about
+// 22,000 positions at saturation — and the memo held 4,096, so at the rates
+// where the parse matters it missed on every ack and added its own cost on
+// top (ConduitIO/conduit docs/design-documents/
+// 20261130-cdc-position-encoding-and-the-ack-path.md, alternative E). The
+// distance is a property of the engine, not of this connector, so no bound
+// chosen here can be right; parsing needs none.
+//
+// The parse does not decode the position's SchemaHistory unless a drift
+// marker is pending (#482). Ack reads the type, the LSN and the change key;
+// the history is read only by maybeArmDriftHalt, which returns before it
+// touches its position argument while no marker is pending. Ack runs on the
+// SDK's single ack goroutine, and the history grows with the number of
+// tables, so at 50 tables decoding it was nearly all of Ack's cost.
 func (i *CDCIterator) Ack(ctx context.Context, sdkPos opencdc.Position) error {
-	pos, memoized, lsn, commit, err := i.ackPosition(sdkPos)
+	var (
+		pos         position.AckPosition
+		full        position.Position
+		needHistory bool
+		err         error
+	)
+	// Why reading the marker's state once, before the parse, is safe:
+	// emitDriftMarker publishes driftMarkerLSN before it queues the marker
+	// (invariant 1, #369), and the marker's own ack happens-after the queue,
+	// so an ack of the marker, or of anything emitted after it, sees the
+	// marker pending here and takes the full parse. An ack that sees no
+	// marker pending is of a record emitted before the marker was published
+	// (D4 emits nothing after the marker). If the marker is published while
+	// that ack is in flight, the ack's key is before the marker's key, and
+	// maybeArmDriftHalt would return for it whether or not its history is
+	// compared: skipping the call changes nothing. The flag only goes from
+	// false to true (driftMarkerLSN is never reset), so a stale false cannot
+	// be a stale true.
+	//
+	// guard: logrepl-ack-parses-history-for-pending-marker tests=^TestCDCIterator_AckDriftHalt
+	if i.handler != nil && i.handler.driftMarkerPending() {
+		needHistory = true
+		full, err = position.ParseSDKPosition(sdkPos)
+		pos = full.ForAck()
+	} else {
+		pos, err = position.ParseAckPosition(sdkPos)
+	}
 	if err != nil {
 		return err
 	}
 
+	// Invariant 2: CombinedIterator.Ack dispatches on the iterator that is
+	// active, never on the position's type, so after the snapshot-to-CDC
+	// handoff this is the only check standing between a snapshot position and
+	// the slot's confirmed_flush_lsn.
+	// guard: logrepl-ack-refuses-non-cdc tests=^TestCDCIterator_Ack$
 	if pos.Type != position.TypeCDC {
 		return fmt.Errorf("invalid type %q for CDC position", pos.Type.String())
 	}
 
-	if !memoized {
-		if lsn, err = pos.LSN(); err != nil {
-			return err
-		}
+	lsn, err := pos.LSN()
+	if err != nil {
+		return err
 	}
 
+	// Invariant 2: a zero LSN would report the slot as flushed to nothing.
+	// guard: logrepl-ack-refuses-zero-lsn tests=^TestCDCIterator_Ack$
 	if lsn == 0 {
 		return fmt.Errorf("cannot ack zero position")
 	}
 
-	if !memoized {
-		if commit, err = pos.TxCommit(); err != nil {
-			return err
-		}
+	commit, err := pos.TxCommit()
+	if err != nil {
+		return err
 	}
 	key := internal.ChangeKey{CommitLSN: commit, Seq: pos.TxSeq}
 	i.sub.Ack(lsn, key)
@@ -869,7 +865,13 @@ func (i *CDCIterator) Ack(ctx context.Context, sdkPos opencdc.Position) error {
 	// is the boundary the escape hatch depends on: the ack moves the slot's
 	// confirmed_flush_lsn to exactly the point the connector has seen and no
 	// further, and the engine's persisted position is the operator's approval.
-	i.handler.maybeArmDriftHalt(lsn, key, pos)
+	//
+	// maybeArmDriftHalt compares the history only once a marker is pending
+	// (samePosition runs after its markerLSN == 0 early return), and a pending
+	// marker took the full parse above.
+	if needHistory {
+		i.handler.maybeArmDriftHalt(lsn, key, full)
+	}
 
 	return nil
 }

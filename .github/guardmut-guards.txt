@@ -2,6 +2,9 @@
 # here has no marker (deleted or renamed) and when a marker is missing here. The
 # workflow also fails a PR that removes a line unless its body has
 # `guardmut-removed: <reason>`. Sorted; one name per line.
+logrepl-ack-parses-history-for-pending-marker
+logrepl-ack-refuses-non-cdc
+logrepl-ack-refuses-zero-lsn
 logrepl-avro-relation-invalidation
 logrepl-avro-unchanged-toast-refused
 logrepl-beacon-covers-confirmed
