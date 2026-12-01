@@ -164,18 +164,19 @@ func (d *Destination) Config() sdk.DestinationConfig {
 // batch.size=3000 (benchi/v021-cdc-parity/bench.yml in ConduitIO/conduit).
 //
 // defaultBatchSize is 1000, NOT the sink's 3000, and the difference is
-// deliberate. The CDC source reads 1000 records per batch
-// (source/logrepl/combined.go, DefaultCDCBatchSize), and arch-v2's funnel
+// deliberate. The CDC source reads up to logrepl.DefaultCDCBatchSize records
+// per batch (8192 since #480; source/logrepl/combined.go), and arch-v2's funnel
 // flushes on the first trigger it reaches: a threshold ABOVE the source's read
 // size is never reached by a single read, so the batch leaves only when
-// sdk.batch.delay expires and throughput becomes readSize/delay. A 3000-row
-// default against 1000-row reads would be that case —
+// sdk.batch.delay expires and throughput becomes readSize/delay. The default
+// therefore stays at or below the source's read size (asserted by
+// destination_batching_default_test.go), so a full read always reaches the size
+// trigger. A 3000-row default against a smaller read would be the bad case —
 // docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md in
-// ConduitIO/conduit measures 3.9x lost in exactly that regime. Matching the
-// read size keeps the size trigger firing on every read.
+// ConduitIO/conduit measures 3.9x lost in exactly that regime.
 //
 // defaultBatchDelay bounds how long a trailing partial batch waits; with the
-// size matched to the source's read it is the only thing it bounds, because a
+// size at or below the source's read it is the only thing it bounds, because a
 // full read always hits the size trigger first. 100ms matches the file
 // destination.
 //
