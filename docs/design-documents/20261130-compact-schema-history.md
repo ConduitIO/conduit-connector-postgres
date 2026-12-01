@@ -295,7 +295,8 @@ what that cap has to hold back.
   replaces each table's entry with the short form the first time it sees that table's shape again.
 - **Rollback to a version 5 build.** Under every drift policy, each table halts once at its first insert, update or
   delete, even with no DDL, with a coded error. The message says the table changed while the connector was not
-  running; after a downgrade that message is expected, and the runbook says so. The operator restarts to approve, once per table that gets a change, or upgrades back. With many active
+  running; after a downgrade that message is expected, and the runbook says so. The operator restarts to approve,
+  once per table that gets a change, or upgrades back. With many active
   tables this is many restarts. This is deliberate: the alternative is a build that silently stops detecting drift
   across that restart. The release notes and the runbook (`docs/operations/postgres-schema-drift-halt.md`, added by
   the implementation PR) state it, with the per-table count. DeVaris accepted this cost; alternatives 4 and 5 are not
@@ -339,7 +340,8 @@ Written first, each shown to fail without the change:
   - with a pre-#408 legacy hash: no false drift.
 - **Halt message after a version 6 resume.** The first-seen LSN is empty and the message omits the LSN clause.
 - **Downgrade test.** A version 6 position resumed by the last version 5 release stops with
-  `postgres.schema_drift.halt` at each table's first insert, with no DDL, under `halt` and under `evolve`. It is not silently accepted.
+  `postgres.schema_drift.halt` at each table's first insert, with no DDL, under `halt` and under `evolve`. It is not
+  silently accepted.
   With two tables, it takes two approving restarts to resume.
 - **#483 (regression, not fail-first).** The differential fuzz target `FuzzParseAckPosition` gets version 6 seeds, and
   a unit test asserts a version 6 position parses on the light path. Both pass on `main` today; they exist so a later
