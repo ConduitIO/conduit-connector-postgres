@@ -16,6 +16,7 @@ package logrepl
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -214,12 +215,9 @@ func BenchmarkAvroSchemaPerRecord(b *testing.B) {
 // and because the marshal, which #473 does not touch, is what the saving has to
 // be read against.
 //
-// The handler comes from NewCDCHandler, not from newBenchHandler's struct
-// literal: the literal leaves every field this path needs unset, and the first
-// version of this benchmark measured nothing at all because of it — the side
-// table was nil, so both sides took the parse path and reported identical
-// allocation counts. A benchmark of a memo has to be built the way production
-// builds the thing that holds it.
+// It acks each position the instant it is built, which no production pipeline
+// does; BenchmarkPositionRoundTripAtWindow holds the ack back by the distance
+// arch-v2 actually runs at.
 func BenchmarkPositionRoundTrip(b *testing.B) {
 	ctx := context.Background()
 	// A position as the CDC parity arm writes it: a change key, a transaction,
@@ -252,5 +250,66 @@ func BenchmarkPositionRoundTrip(b *testing.B) {
 		if err := iter.Ack(ctx, h.buildPosition(pglogrepl.LSN(0x16B3A00+i))); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkPositionRoundTripAtWindow is BenchmarkPositionRoundTrip with the
+// ack held back by a fixed number of emissions, which is the shape production
+// runs in and the one BenchmarkPositionRoundTrip does not model: there every
+// position is acked the instant it is built.
+//
+// On arch-v2 the distance between a record's emission and its plugin ack is
+// the funnel's in-flight credit plus the persister's pending bundle — about
+// 22,000 positions at saturation with the shipped defaults (ConduitIO/conduit
+// docs/design-documents/20261130-cdc-position-encoding-and-the-ack-path.md,
+// "The memo returns nothing"). The windows below straddle the 4096-entry bound
+// the ack-position memo had: 1,000 is a pipeline slow enough to hit it, 22,000
+// is the saturated one, which missed every time. Uses only symbols that exist
+// on both sides of the memo's deletion, so the base commit produces the
+// "before" numbers.
+func BenchmarkPositionRoundTripAtWindow(b *testing.B) {
+	for _, window := range []int{1000, 22000} {
+		b.Run(fmt.Sprintf("window=%d", window), func(b *testing.B) {
+			ctx := context.Background()
+			base := position.Position{
+				Type:             position.TypeCDC,
+				SlotIdentity:     "7f3c9a1b5e2d48760f1a3b5c7d9e0f2143658798a9bacbdceddfe0f102132435",
+				SystemIdentifier: "7396118419123456789",
+				Timeline:         1,
+				LowKeyGapChecked: true,
+			}
+			rs := internal.NewRelationSet()
+			rs.Add(benchmarkRelation())
+			h := NewCDCHandler(ctx, rs, map[string]string{"bench_source_0": "id"},
+				make(chan []opencdc.Record, 1), false, 1<<16, time.Hour, base, SchemaDriftPolicyHalt)
+			commit := pglogrepl.LSN(0x16B3A10)
+			var seq uint64
+			h.changeKey = func() internal.ChangeKey {
+				return internal.ChangeKey{CommitLSN: commit, Seq: seq}
+			}
+			h.txInfo = func() (uint32, time.Time) { return 4242, time.Unix(1_767_225_600, 0) }
+			iter := &CDCIterator{handler: h, sub: &internal.Subscription{}}
+
+			// A ring of the positions emitted and not yet acked.
+			ring := make([]opencdc.Position, window)
+			lsn := pglogrepl.LSN(0x16B3A00)
+			for i := range ring {
+				seq++
+				lsn++
+				ring[i] = h.buildPosition(lsn)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				slot := i % window
+				if err := iter.Ack(ctx, ring[slot]); err != nil {
+					b.Fatal(err)
+				}
+				seq++
+				lsn++
+				ring[slot] = h.buildPosition(lsn)
+			}
+		})
 	}
 }
