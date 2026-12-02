@@ -147,9 +147,9 @@ type Config struct {
 // and ~45MB at 50 tables, against ~2MB and ~5.5MB at 1000. While flush blocks on
 // h.out it holds a full batch, the output channel holds one more and the engine
 // holds the one it is reading: up to ~48MB per pipeline at one table, ~135MB at
-// 50 tables and ~400MB at 200 tables (~16MB at 50 tables at 1000). The 50-table
-// and 200-table figures are computed from the pinned position sizes, not
-// measured; the benchi multi-table arms (ConduitIO/conduit#3449) measure them.
+// 50 tables and ~400MB at 200 tables (~16MB at 50 tables at 1000). These
+// figures are computed from the pinned version 6 position sizes, not measured;
+// the benchi multi-table arms (ConduitIO/conduit#3449) measure them.
 // A position resumed from an earlier release keeps its long entries until each
 // table's shape is seen again, so the first run after an upgrade can hold more.
 // Latency bound: a partial batch is flushed by the handler's 1s flush timer

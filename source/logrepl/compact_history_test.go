@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -303,7 +304,7 @@ func Test_SeenShape_LongStoredHash(t *testing.T) {
 
 	_, err := h.Handle(ctx, ordersRel(ordersShape), 0)
 	is.NoErr(err)
-	added := append(ordersShape[:3:3], relCol("note", 25, -1))
+	added := append(slices.Clone(ordersShape), relCol("note", 25, -1))
 	_, err = h.Handle(ctx, ordersRel(added), 0)
 	is.NoErr(err)
 	_, err = h.Handle(ctx, &pglogrepl.InsertMessage{RelationID: ordersID, Tuple: tuple(txt("1"), txt("c"), txt("12.50"), txt("n"))}, 6000)
