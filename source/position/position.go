@@ -243,12 +243,7 @@ func ParseSDKPosition(sdkPos opencdc.Position) (Position, error) {
 // re-serializing a parsed legacy position upgrades it to the current version on
 // first write, with no forced migration step.
 func (p Position) ToSDKPosition() opencdc.Position {
-	v, err := json.Marshal(p.Stamped())
-	if err != nil {
-		// This should never happen, all Position structs should be valid.
-		panic(err)
-	}
-	return v
+	return marshalStamped(p.Stamped())
 }
 
 // Stamped returns p exactly as ToSDKPosition serializes it: with Version set

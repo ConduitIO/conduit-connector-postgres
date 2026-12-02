@@ -28,5 +28,6 @@ logrepl-slot-invalidated-refused
 logrepl-teardown-releases-flush
 logrepl-transient-check-refused
 logrepl-verifyheld-limit
+position-encode-falls-back-on-escapable-strings
 position-legacy-hash-refuses-separator-names
 position-lsn-noncanonical-falls-back
