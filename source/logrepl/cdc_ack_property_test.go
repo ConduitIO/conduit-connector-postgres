@@ -141,7 +141,12 @@ func drawSchemaHistory(rt *rapid.T) position.SchemaHistories {
 		if h == nil {
 			h = position.SchemaHistories{}
 		}
-		for range rapid.IntRange(0, position.DefaultSchemaHistoryVersions).Draw(rt, "versions") {
+		if rapid.Bool().Draw(rt, "version 6 form") {
+			// Version 6: one short entry, no first_seen_lsn.
+			h[table] = []position.SchemaVersion{{ColumnSetHash: rapid.StringMatching(`[0-9a-f]{16}`).Draw(rt, "short hash")}}
+			continue
+		}
+		for range rapid.IntRange(0, 10).Draw(rt, "versions") {
 			h[table] = append(h[table], position.SchemaVersion{
 				ColumnSetHash: rapid.StringMatching(`[0-9a-f]{64}`).Draw(rt, "hash"),
 				FirstSeenLSN:  formatLSN(pglogrepl.LSN(rapid.Uint64Range(0, 1<<40).Draw(rt, "first seen"))),

@@ -38,11 +38,22 @@ func FuzzParseAckPosition(f *testing.F) {
 				{ColumnSetHash: strings.Repeat("a", 64), FirstSeenLSN: "0/16B3A10"}, {ColumnSetHash: strings.Repeat("b", 64)}}
 		}
 		f.Add([]byte(p.ToSDKPosition()))
+
+		// Version 6 (#482): one short hash per table, no first_seen_lsn.
+		v6 := p
+		v6.SchemaHistory = SchemaHistories{}
+		for i := range tables {
+			v6.SchemaHistory[fmt.Sprintf("public.t%d", i)] = []SchemaVersion{{ColumnSetHash: strings.Repeat("c", ShortHashLen)}}
+		}
+		f.Add([]byte(v6.ToSDKPosition()))
 	}
 	for _, s := range []string{
 		``, `null`, `{}`, `{`, `[1]`, `7`, `not json`,
 		`{"type":1,"snapshots":{"public.a":{"last_read":4,"snapshot_end":9,"from_min":true}}}`,
 		`{"type":2,"last_lsn":"0/0"}`,
+		`{"version":6,"type":2,"last_lsn":"0/1","schema_history":{"public.a":[{"hash":"3f9a0c1d2b4e5f60"}]}}`,
+		`{"version":6,"type":2,"last_lsn":"0/1","schema_history":{"public.a":[{"hash":"3f9a0c1d2b4e5f60","first_seen_lsn":"0/1"}]}}`,
+		`{"version":7,"type":2,"last_lsn":"0/1","schema_history":{"public.a":[{"hash":"3f9a0c1d2b4e5f60"}]}}`,
 		`{"type":2,"last_lsn":"0/16B3`,
 		`{"type":2,"last_lsn":"0/1","schema_history":{"a":[{"hash":"x"`,
 		`{"last_lsn":"0/1","tx_seq":3,"type":2,"tx_commit_lsn":"0/2"}`,

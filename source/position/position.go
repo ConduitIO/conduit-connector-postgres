@@ -57,6 +57,14 @@ const (
 //     (docs/design-documents/20261102-snapshot-keys-at-or-below-zero.md).
 //     Versions 0 to 4 were written by builds whose snapshot skipped every row
 //     keyed 0 or below (v0.14.0 to v0.14.6, v0.15.0 to v0.19.0).
+//   - 6: SchemaHistory keeps one entry per table, with a 16-character hash
+//     (ShortHashColumnSet) and no first_seen_lsn
+//     (docs/design-documents/20261130-compact-schema-history.md). The JSON
+//     key and shape are those of version 5, so a build that writes version 5
+//     reads a version 6 position, sees a hash that matches no shape, and halts
+//     on schema drift under every policy (fail closed) instead of losing drift
+//     detection. Versions 1 to 5 wrote up to ten entries per table with the
+//     64-character hash; this build reads them (SchemaVersion.Matches).
 //
 // Backward/forward compatibility contract (see the DBZ-3 design doc,
 // docs/design-documents/20260724-dbz3-postgres-cdc-parity.md, "Upgrade / rollback"):
@@ -71,7 +79,7 @@ const (
 //     key. An absent SnapshotLowWatermarkLSN/SchemaHistory means
 //     "behave as v0.14 did"; a missing TxCommitLSN or TxSeq means the legacy
 //     resume point (logrepl/internal.ResumePoint).
-const CurrentPositionVersion = 5
+const CurrentPositionVersion = 6
 
 type Position struct {
 	// Version identifies the position format. See CurrentPositionVersion for the
@@ -97,8 +105,8 @@ type Position struct {
 	// the in-memory RelationMessage cache starts empty on every process start,
 	// so a DDL applied while the connector was down is invisible and the first
 	// RelationMessage after a restart is accepted with nothing to compare it
-	// against. Bounded per table — see DefaultSchemaHistoryVersions — because
-	// this rides in the position payload, which is checkpointed constantly.
+	// against. One entry per table, with a short hash, because this rides in the
+	// position payload, which is checkpointed constantly (version 6).
 	// Empty on a legacy (Version == 0) position.
 	SchemaHistory SchemaHistories `json:"schema_history,omitempty"`
 

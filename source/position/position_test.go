@@ -42,7 +42,7 @@ func Test_ToSDKPosition(t *testing.T) {
 	// position (leading "version" key).
 	is.Equal(
 		string(sdkPos),
-		`{"version":5,"type":1,"snapshots":{"orders":{"last_read":1,"snapshot_end":2}},"last_lsn":"4/137515E8"}`,
+		`{"version":6,"type":1,"snapshots":{"orders":{"last_read":1,"snapshot_end":2}},"last_lsn":"4/137515E8"}`,
 	)
 }
 

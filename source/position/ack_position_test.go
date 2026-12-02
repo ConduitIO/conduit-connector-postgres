@@ -223,6 +223,37 @@ func TestParseAckPosition_NeverReadsHistory(t *testing.T) {
 	}
 }
 
+// TestParseAckPosition_V6TakesTheScan is a regression test, not a fail-first
+// one (docs/design-documents/20261130-compact-schema-history.md, "Effect on
+// #483"): a version 6 position, with one short hash per table and no
+// first_seen_lsn, is read by the scan and not by the full parse. A later change
+// to the scanner's history shape must not send every ack of a version 6
+// pipeline down the slow path unnoticed. Version 5 positions stay on the scan
+// too, since a mixed-version fleet writes both.
+func TestParseAckPosition_V6TakesTheScan(t *testing.T) {
+	for name, p := range map[string]Position{
+		"v6": {Type: TypeCDC, LastLSN: "0/16B3A10", TxCommitLSN: "0/16B3A20", TxSeq: 1,
+			SchemaHistory: SchemaHistories{"public.a": {{ColumnSetHash: "3f9a0c1d2b4e5f60"}}, "public.b": {{ColumnSetHash: "0123456789abcdef"}}}},
+		"v5": {Type: TypeCDC, LastLSN: "0/16B3A10", TxCommitLSN: "0/16B3A20", TxSeq: 1,
+			SchemaHistory: SchemaHistories{"public.a": {{ColumnSetHash: strings.Repeat("a", 64), FirstSeenLSN: "0/16B3A10"}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := p.ToSDKPosition()
+			got, ok := scanAckPosition(b)
+			if !ok {
+				t.Fatalf("the scan refused %s", b)
+			}
+			if want := p.ForAck(); got != want {
+				t.Fatalf("the scan read %+v from %s, want %+v", got, b, want)
+			}
+		})
+	}
+	raw := []byte(`{"version":6,"type":2,"last_lsn":"0/1","schema_history":{"public.a":[{"hash":"3f9a0c1d2b4e5f60"}]}}`)
+	if _, ok := scanAckPosition(raw); !ok {
+		t.Fatalf("the scan refused the documented version 6 shape %s", raw)
+	}
+}
+
 // TestParseAckPosition_PropertyWrittenPositionsTakeTheScan: every position
 // the connector writes, snapshot positions aside, is read by the scan and not
 // by the full parse, whatever it carries. This is what keeps a field added to

@@ -127,7 +127,8 @@ const haltRevertTrap = "Restart this pipeline to approve the change, or revert t
 //
 // driftInProcess renders the full column diff (the diff exists — this process
 // saw the previous shape). driftAcrossRestart renders only what survived: the
-// durable hash transition and the previous shape's FirstSeenLSN. It never
+// durable hash transition and, when this process knows it, the previous shape's
+// first-seen LSN (prev.FirstSeenLSN, filled from memory by classifyDrift). It never
 // fabricates a column diff — the columns are not recoverable, and inventing
 // them would send an operator chasing a diff that never happened (FM7/AC7).
 func newDriftHaltError(
@@ -143,13 +144,20 @@ func newDriftHaltError(
 		return fmt.Errorf("%s: %s; observed at LSN %s. %s",
 			ErrorCodeSchemaDriftHalt, diff.String(), lsn.String(), haltRevertTrap)
 	case driftAcrossRestart:
+		// The first-seen LSN lives in memory only (version 6 positions do not
+		// carry it), so after a restart from a version 6 position there is none
+		// to give, and the clause is left out rather than printed empty.
+		var seen string
+		if prev.FirstSeenLSN != "" {
+			seen = "; last durable shape first seen at LSN " + prev.FirstSeenLSN
+		}
 		return fmt.Errorf(
 			"%s: table %s changed while the connector was not running"+
-				" (schema hash %s -> %s; last durable shape first seen at LSN %s);"+
+				" (schema hash %s -> %s%s);"+
 				" observed at LSN %s. %s Compare against your DDL history for the"+
 				" exact columns",
 			ErrorCodeSchemaDriftHalt, key,
-			prev.ColumnSetHash, hash, prev.FirstSeenLSN,
+			prev.ColumnSetHash, hash, seen,
 			lsn.String(), haltRevertTrap)
 	default:
 		// driftNone/driftInitial never halt; this is defensive and unreachable.

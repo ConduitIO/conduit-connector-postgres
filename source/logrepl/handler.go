@@ -162,8 +162,25 @@ type CDCHandler struct {
 	//     the drift gets a full column diff. Pruned to the accepted shape on
 	//     every accepted decision, so it holds at most the shapes sighted
 	//     since the last decision.
+	//
+	// seenShapes is keyed by position.ShortHashColumnSet, the one hash form the
+	// handler uses at every site (the seenShapes key, RecordSchemaVersion and
+	// its skip check, classifyDrift, skipAfterDriftMarker, the halt message,
+	// the marker metadata and the logs). A long hash is computed only inside
+	// SchemaVersion.Matches, when the stored hash is long. Mixing the forms
+	// would make the classifyDrift lookup always miss, so every in-process
+	// drift would read as driftAcrossRestart: no column diff, and evolve would
+	// halt on additive changes.
 	undecidedRelations map[uint32]struct{}
 	seenShapes         map[uint32]map[string]*pglogrepl.RelationMessage
+
+	// firstSeenLSN holds, per table, the LSN where the table's current shape
+	// was first seen. It is memory only: a version 6 position does not carry
+	// it. It is filled from the resume position (NormalizeSchemaHistory) and
+	// when a shape is recorded in this run, and read only for the drift-halt
+	// message and its log. After a restart from a version 6 position it has no
+	// entry and the message omits that clause. Subscription goroutine only.
+	firstSeenLSN map[string]string
 
 	// Drift-halt state (DBZ-3 B1, D3). The invariant: the halt error is
 	// surfaced only after the marker record has been acked, because the engine
@@ -259,6 +276,22 @@ func NewCDCHandler(
 	startPosition position.Position,
 	schemaDriftPolicy SchemaDriftPolicy,
 ) *CDCHandler {
+	// Normalize a copy of the history the connector resumed from: one entry per
+	// table, no first_seen_lsn (the LSN moves to memory). startPosition's map is
+	// shared with the caller (cdc.go keeps it in CDCConfig.StartPosition), so it
+	// is never modified here.
+	history, firstSeen, trimmed := position.NormalizeSchemaHistory(startPosition.SchemaHistory)
+	startPosition.SchemaHistory = history
+	if firstSeen == nil {
+		firstSeen = make(map[string]string)
+	}
+	if trimmed > 0 {
+		sdk.Logger(ctx).Debug().
+			Int("entries_trimmed", trimmed).
+			Int("tables", len(history)).
+			Msg("trimmed the resumed schema history to one entry per table")
+	}
+
 	h := &CDCHandler{
 		tableKeys:         tableKeys,
 		relationSet:       rs,
@@ -282,6 +315,7 @@ func NewCDCHandler(
 
 		undecidedRelations: make(map[uint32]struct{}),
 		seenShapes:         make(map[uint32]map[string]*pglogrepl.RelationMessage),
+		firstSeenLSN:       firstSeen,
 	}
 
 	go h.scheduleFlushing(ctx)
@@ -541,13 +575,6 @@ func (h *CDCHandler) handleInsert(
 		return err
 	}
 
-	// Backfill the shape's FirstSeenLSN if it is the "0/0" placeholder. Shapes
-	// are now recorded at the deciding change's LSN, but a position written by
-	// an earlier build may still carry the relation message's WALStart 0. The
-	// first DML using a shape is its true first-seen position, which the
-	// drift-halt message reports. See position.SetFirstSeenLSN.
-	h.backfillFirstSeenLSN(rel, lsn)
-
 	newValues, rawJSON, err := h.relationSet.Values(msg.RelationID, msg.Tuple)
 	if err != nil {
 		return fmt.Errorf("failed to decode new values: %w", err)
@@ -595,9 +622,6 @@ func (h *CDCHandler) handleUpdate(
 	if err := h.checkTable(ctx, rel); err != nil {
 		return err
 	}
-
-	// Backfill the shape's FirstSeenLSN — see handleInsert.
-	h.backfillFirstSeenLSN(rel, lsn)
 
 	newValues, rawJSON, err := h.relationSet.Values(msg.RelationID, msg.NewTuple)
 	if err != nil {
@@ -712,9 +736,6 @@ func (h *CDCHandler) handleDelete(
 	if err := h.checkTable(ctx, rel); err != nil {
 		return err
 	}
-
-	// Backfill the shape's FirstSeenLSN — see handleInsert.
-	h.backfillFirstSeenLSN(rel, lsn)
 
 	oldValues, rawJSONBefore, err := h.relationSet.Values(msg.RelationID, msg.OldTuple)
 	if err != nil {
@@ -1063,19 +1084,6 @@ func (h *CDCHandler) setBasePositionLowWatermark(lsn string) {
 	h.basePosition.SnapshotLowWatermarkLSN = lsn
 }
 
-// backfillFirstSeenLSN repairs a "0/0" FirstSeenLSN placeholder (carried in
-// from a position written before #335) with the LSN of the first delivered DML
-// that uses the shape. It wraps Position.SetFirstSeenLSN with its cheap
-// NeedsFirstSeenLSN pre-check so the steady state — where every shape already
-// records a real first-seen LSN — pays neither for the LSN -> string format
-// nor for it. It runs once per delivered change, on the subscription goroutine.
-func (h *CDCHandler) backfillFirstSeenLSN(rel *pglogrepl.RelationMessage, lsn pglogrepl.LSN) {
-	key := relationKey(rel)
-	if h.basePosition.NeedsFirstSeenLSN(key) {
-		h.basePosition.SetFirstSeenLSN(key, formatLSN(lsn))
-	}
-}
-
 // driftKind classifies the shape a delivered change is decoded with, relative
 // to everything known about that table's shape.
 //
@@ -1156,7 +1164,7 @@ func (h *CDCHandler) handleRelation(r *pglogrepl.RelationMessage) {
 		shapes = make(map[string]*pglogrepl.RelationMessage)
 		h.seenShapes[r.RelationID] = shapes
 	}
-	shapes[position.HashColumnSet(columnIdentities(r))] = r
+	shapes[position.ShortHashColumnSet(columnIdentities(r))] = r
 }
 
 // skipAfterDriftMarker implements D4: once a drift marker has been emitted,
@@ -1176,8 +1184,9 @@ func (h *CDCHandler) skipAfterDriftMarker(ctx context.Context, relationID uint32
 	if _, undecided := h.undecidedRelations[relationID]; undecided {
 		if rel, err := h.relationSet.Get(relationID); err == nil {
 			key := relationKey(rel)
-			hash := position.HashColumnSet(columnIdentities(rel))
-			if prev, ok := h.basePosition.LastSchemaVersion(key); ok && prev.ColumnSetHash != hash {
+			cols := columnIdentities(rel)
+			hash := position.ShortHashColumnSet(cols)
+			if prev, ok := h.basePosition.LastSchemaVersion(key); ok && !prev.Matches(cols) {
 				// FM8 chaospoint: a second shape reached a delivered change
 				// while the first marker is pending. Parking here proves a kill
 				// with the second shape seen in-run and not committed — the
@@ -1254,7 +1263,13 @@ func (h *CDCHandler) decideDriftOnDelivery(ctx context.Context, relationID uint3
 		// Accepted shape (an unchanged or replayed shape, the first sighting,
 		// or an evolve-compatible change): commit it to the live history, so
 		// this change's position and every later one carry it.
-		h.basePosition.RecordSchemaVersion(relationKey(rel), hash, lsn.String())
+		key := relationKey(rel)
+		h.basePosition.RecordSchemaVersion(key, hash)
+		if kind != driftNone {
+			// A new shape (the first one, or an accepted change): this is where
+			// it was first seen. An unchanged shape keeps the LSN it has.
+			h.setFirstSeenLSN(key, lsn)
+		}
 		// The accepted shape is the only diff base needed from here on.
 		h.seenShapes[relationID] = map[string]*pglogrepl.RelationMessage{hash: rel}
 		return kind, false
@@ -1283,20 +1298,27 @@ func (h *CDCHandler) classifyDrift(
 	lsn pglogrepl.LSN,
 ) (driftKind, internal.SchemaDiff, position.SchemaVersion, string) {
 	key := relationKey(r)
-	hash := position.HashColumnSet(columnIdentities(r))
+	cols := columnIdentities(r)
+	hash := position.ShortHashColumnSet(cols)
 	prev, hadHistory := h.basePosition.LastSchemaVersion(key)
+	// prev is a copy. Give it the first-seen LSN from memory NOW, before any
+	// caller records the new shape and overwrites the map entry: the halt
+	// message must name the PREVIOUS shape's LSN, not the new one's.
+	prev.FirstSeenLSN = h.firstSeenLSN[key]
 
 	switch {
-	case hadHistory && prev.ColumnSetHash == hash:
+	case hadHistory && prev.Matches(cols):
 		// Same shape as the last durable version: a re-sent or replayed
-		// Relation message, or no DDL at all. Must stay silent.
-		return driftNone, internal.SchemaDiff{}, prev, hash
-	case hadHistory && position.MatchesLegacyHash(columnIdentities(r), prev.ColumnSetHash):
-		// The durable hash is in the encoding used before #408 and is proven
-		// to be this very shape (MatchesLegacyHash). Re-record it in the
-		// current encoding in place, so the history keeps one entry with its
-		// FirstSeenLSN and the next start compares equal.
-		h.basePosition.ReplaceLastSchemaHash(key, hash)
+		// Relation message, or no DDL at all. Must stay silent. A long hash
+		// (written by version 1 to 5, or by a build before #408) is proven to be
+		// this shape by Matches; the caller's RecordSchemaVersion rewrites the
+		// entry short.
+		if !prev.IsShort() {
+			sdk.Logger(ctx).Debug().
+				Str("table", key).
+				Str("schema_hash", hash).
+				Msg("rewrote the table's stored schema hash in the short form")
+		}
 		return driftNone, internal.SchemaDiff{}, prev, hash
 	case !hadHistory:
 		// First shape ever recorded for this table — on a first run, or on the
@@ -1309,7 +1331,7 @@ func (h *CDCHandler) classifyDrift(
 		return driftInitial, internal.SchemaDiff{}, prev, hash
 	}
 
-	if base, ok := h.seenShapes[r.RelationID][prev.ColumnSetHash]; ok {
+	if base, ok := h.seenShape(r.RelationID, prev); ok {
 		if diff := internal.DiffRelations(base, r); diff.HasDrift() {
 			sdk.Logger(ctx).Warn().
 				Str("table", key).
@@ -1328,12 +1350,40 @@ func (h *CDCHandler) classifyDrift(
 		Str("table", key).
 		Str("lsn", lsn.String()).
 		Str("previous_schema_hash", prev.ColumnSetHash).
-		Str("previous_seen_lsn", prev.FirstSeenLSN).
+		Str("previous_seen_lsn", prev.FirstSeenLSN). // empty after a restart from a version 6 position
 		Str("current_schema_hash", hash).
 		Msg("schema of table changed while the connector was not running; " +
 			"the change happened before this process started, so the affected " +
 			"columns cannot be reported — compare against your DDL history")
 	return driftAcrossRestart, internal.SchemaDiff{}, prev, hash
+}
+
+// setFirstSeenLSN remembers where a table's current shape was first seen. It is
+// kept in memory only; see the firstSeenLSN field.
+func (h *CDCHandler) setFirstSeenLSN(key string, lsn pglogrepl.LSN) {
+	if h.firstSeenLSN == nil {
+		h.firstSeenLSN = make(map[string]string)
+	}
+	h.firstSeenLSN[key] = lsn.String()
+}
+
+// seenShape returns the shape this process has seen that prev records, for the
+// exact column diff. A short prev is looked up by its key, which is the short
+// hash. A long prev (a position from version 1 to 5) is matched with
+// SchemaVersion.Matches over the few shapes seen since the last decision; no
+// match means the shape changed before this process saw it.
+func (h *CDCHandler) seenShape(relationID uint32, prev position.SchemaVersion) (*pglogrepl.RelationMessage, bool) {
+	shapes := h.seenShapes[relationID]
+	if prev.IsShort() {
+		rel, ok := shapes[prev.ColumnSetHash]
+		return rel, ok
+	}
+	for _, rel := range shapes {
+		if prev.Matches(columnIdentities(rel)) {
+			return rel, true
+		}
+	}
+	return nil, false
 }
 
 // haltsOnDrift decides whether the drift policy stops records for this drift.
@@ -1408,12 +1458,14 @@ func (h *CDCHandler) emitDriftMarker(
 	chaospoint.Reach(chaospoint.DriftVersionRecorded)
 
 	key := relationKey(r)
-	h.basePosition.RecordSchemaVersion(key, hash, lsn.String())
 	// The D5 error is built at the marker's LSN — the first delivered change
 	// that uses the new shape. The prev passed in is the PREVIOUS durable
-	// shape, so the message's "first seen at LSN" is real for both sides of
-	// the arrow.
+	// shape, with its first-seen LSN already read from memory by classifyDrift,
+	// so recording the new shape below cannot change what the message says.
+	// Build the error BEFORE the first-seen map is updated.
 	haltErr := newDriftHaltError(kind, key, diff, prev, hash, lsn)
+	h.basePosition.RecordSchemaVersion(key, hash)
+	h.setFirstSeenLSN(key, lsn)
 	metadata := map[string]string{
 		MetadataSchemaDrift:       "true", //nolint:goconst // metadata values are plain strings; tests assert the same literal
 		MetadataSchemaDriftTable:  key,

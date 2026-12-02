@@ -796,19 +796,19 @@ func TestB1_AC5_RevertAfterApproval(t *testing.T) {
 //     new-shape DML), never the RelationMessage's WALStart 0. A message
 //     saying "observed at LSN 0/0" would be a fabricated position — the
 //     connector DID observe the change, at a real WAL position.
-//  3. The "last durable shape first seen at LSN" is the OLD shape's real
-//     first DML LSN, backfilled from the relation message's WALStart-0
-//     placeholder by position.SetFirstSeenLSN (the marker's position carries
-//     both shapes, and this test checks the reported LSN against the ledger's
-//     first run-1 CDC entry). A "0/0" here would tell an operator nothing.
+//  3. The message has no "last durable shape first seen at LSN" clause. Run 1
+//     wrote position version 6, which carries one short hash per table and
+//     no first_seen_lsn; the LSN lives in memory only, so after a restart
+//     there is none to give, and the clause is left out rather than printed
+//     empty or as "0/0" (docs/design-documents/20261130-compact-schema-history.md).
 //
 // Perturbation proof: if the D5 error were built at relation-message time
 // (with WALStart 0), the NOT-"observed at LSN 0/0" assertion fails —
 // verified during development (the first run of this scenario showed exactly
 // that bug). If the message fabricated a column diff (the FM7-forbidden
 // regression), the NOT-Contains(b1DriftColumn) and Contains(DDL-history
-// sentence) assertions fail. If SetFirstSeenLSN were dropped, the "first seen
-// at LSN 0/0" assertion fails.
+// sentence) assertions fail. If the position carried first_seen_lsn again, the
+// empty-FirstSeenLSN assertion fails.
 func TestB1_AC7_RestartHaltTruthfulMessage(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -858,17 +858,6 @@ func TestB1_AC7_RestartHaltTruthfulMessage(t *testing.T) {
 	markerLSN, err := b1MarkerLSN(t, drift[0])
 	is.NoErr(err)
 
-	// The marker's position carries the durable history: both shapes, with the
-	// old shape's first-seen backfilled to the first run-1 CDC DML (the
-	// baseline insert) — assert what the message must report against what the
-	// ledger actually proves.
-	markerPos, err := b1DecodePosition(t, drift[0].RawPosition)
-	is.NoErr(err)
-	versions := markerPos.SchemaHistory["public."+table]
-	is.Equal(len(versions), 2) // old shape, then the drifted shape
-	oldHash, newHash := versions[0].ColumnSetHash, versions[1].ColumnSetHash
-	is.True(oldHash != newHash)
-
 	var firstRun1CDC *LedgerEntry
 	for i := range entries {
 		if entries[i].Run == 1 && !entries[i].Drift && entries[i].Op == "cdc" {
@@ -879,9 +868,21 @@ func TestB1_AC7_RestartHaltTruthfulMessage(t *testing.T) {
 	is.True(firstRun1CDC != nil) // the baseline DML exists
 	firstRun1Pos, err := b1DecodePosition(t, firstRun1CDC.RawPosition)
 	is.NoErr(err)
-	firstRun1LSN, err := firstRun1Pos.LSN()
+
+	// The durable history is one entry per table (position version 6). Run 1's
+	// baseline record holds the old shape's hash; the marker's position holds
+	// the drifted shape's, in place of it, and neither carries an LSN.
+	oldVersions := firstRun1Pos.SchemaHistory["public."+table]
+	is.Equal(len(oldVersions), 1)
+	markerPos, err := b1DecodePosition(t, drift[0].RawPosition)
 	is.NoErr(err)
-	is.Equal(versions[0].FirstSeenLSN, firstRun1LSN.String()) // SetFirstSeenLSN backfilled the real LSN
+	versions := markerPos.SchemaHistory["public."+table]
+	is.Equal(len(versions), 1)
+	oldHash, newHash := oldVersions[0].ColumnSetHash, versions[0].ColumnSetHash
+	is.True(oldHash != newHash)
+	is.Equal(len(newHash), position.ShortHashLen)
+	is.Equal(oldVersions[0].FirstSeenLSN, "")
+	is.Equal(versions[0].FirstSeenLSN, "")
 
 	stderr := cp2.stderr.String()
 	is.True(strings.Contains(stderr, logrepl.ErrorCodeSchemaDriftHalt))
@@ -890,7 +891,7 @@ func TestB1_AC7_RestartHaltTruthfulMessage(t *testing.T) {
 	// the DDL-history pointer — and NO fabricated column diff.
 	is.True(strings.Contains(stderr, "changed while the connector was not running"))
 	is.True(strings.Contains(stderr, "schema hash "+oldHash+" -> "+newHash))
-	is.True(strings.Contains(stderr, "last durable shape first seen at LSN "+firstRun1LSN.String()))
+	is.True(!strings.Contains(stderr, "first seen at LSN")) // the LSN is not in a version 6 position
 	is.True(strings.Contains(stderr, "Compare against your DDL history for the exact columns"))
 	is.True(!strings.Contains(stderr, b1DriftColumn)) // hash-only: no invented column names
 	is.True(strings.Contains(stderr, b1HaltTrap))
@@ -1101,13 +1102,15 @@ func TestB1_AC9_StackedDDLInRun(t *testing.T) {
 	drift := b1DriftEntries(t, entries)
 	is.Equal(len(drift), 1) // exactly one marker for the stacked pair — the FM8 guard held in-run
 	marker1 := drift[0]
-	// The marker's position is the staging-time snapshot: two versions, even
-	// though the connector processed (and recorded into LIVE history) the
-	// second shape before the kill — the marker must never absorb a version
-	// recorded after it was staged (review Blocker 1).
+	// The marker's position is the staging-time snapshot: the first drifted
+	// shape, even though the connector processed (and recorded into LIVE
+	// history) the second shape before the kill — the marker must never absorb
+	// a shape recorded after it was staged (review Blocker 1). One entry per
+	// table (position version 6).
 	marker1Pos, err := b1DecodePosition(t, marker1.RawPosition)
 	is.NoErr(err)
-	is.Equal(len(marker1Pos.SchemaHistory["public."+table]), 2)
+	is.Equal(len(marker1Pos.SchemaHistory["public."+table]), 1)
+	marker1Hash := marker1Pos.SchemaHistory["public."+table][0].ColumnSetHash
 
 	// Run 2: resumes from marker1; the second DDL's txn replays (its DML was
 	// never acked), the second shape halts across the restart.
@@ -1136,7 +1139,9 @@ func TestB1_AC9_StackedDDLInRun(t *testing.T) {
 	is.Equal(marker2.Run, 2)
 	marker2Pos, err := b1DecodePosition(t, marker2.RawPosition)
 	is.NoErr(err)
-	is.Equal(len(marker2Pos.SchemaHistory["public."+table]), 3) // v1, v2, v3 — the restart checkpointed the second shape
+	is.Equal(len(marker2Pos.SchemaHistory["public."+table]), 1)
+	// The restart checkpointed the second shape, in place of the first.
+	is.True(marker2Pos.SchemaHistory["public."+table][0].ColumnSetHash != marker1Hash)
 
 	// Run 3: approval by restart — clean resume.
 	cp3 := b1SpawnChild(t, b1ChildSpec{

@@ -1,0 +1,150 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package logrepl
+
+// This file is NOT compiled in this tree. test/downgrade/run.sh copies it into a
+// checkout of the v0.23.1 tag (the last release that writes position version 5)
+// as source/logrepl/downgrade_v0231_test.go, with the version 6 position
+// test/downgrade/v6-two-tables.json, and runs it there. See
+// docs/design-documents/20261130-compact-schema-history.md, "Downgrade test".
+//
+// It checks what the design promises for a rollback: a version 5 build that
+// resumes from a version 6 position (one short hash per table) does NOT lose
+// drift detection silently. Each table halts at its first insert, update or
+// delete, with no DDL at all, under halt and under evolve, with
+// postgres.schema_drift.halt. Each halt needs an approving restart, so two
+// tables take two approvals, and the third run is clean.
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
+	"github.com/conduitio/conduit-connector-postgres/source/position"
+	"github.com/jackc/pglogrepl"
+)
+
+func dgTuple(vals ...string) *pglogrepl.TupleData {
+	cols := make([]*pglogrepl.TupleDataColumn, len(vals))
+	for i, v := range vals {
+		cols[i] = &pglogrepl.TupleDataColumn{DataType: pglogrepl.TupleDataTypeText, Data: []byte(v)}
+	}
+	return &pglogrepl.TupleData{Columns: cols}
+}
+
+func dgRel(id uint32, name string, cols ...*pglogrepl.RelationMessageColumn) *pglogrepl.RelationMessage {
+	return &pglogrepl.RelationMessage{RelationID: id, Namespace: "public", RelationName: name, Columns: cols}
+}
+
+func dgCol(name string, dt uint32, tm int32) *pglogrepl.RelationMessageColumn {
+	return &pglogrepl.RelationMessageColumn{Name: name, DataType: dt, TypeModifier: tm}
+}
+
+// dgRun is one run of the downgraded build from p: both tables' Relation
+// messages, then one insert on each. It returns the records it emitted and the
+// halt error, if the run stopped on a drift marker.
+func dgRun(t *testing.T, p position.Position, policy SchemaDriftPolicy) ([]opencdc.Record, error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := make(chan []opencdc.Record, 16)
+	h := NewCDCHandler(ctx, internal.NewRelationSet(), map[string]string{"orders": "id", "users": "id"},
+		out, false, 1, time.Hour, p, policy)
+
+	msgs := []pglogrepl.Message{
+		dgRel(1, "orders", dgCol("id", 23, -1), dgCol("customer", 25, -1), dgCol("total", 1700, 655366)),
+		dgRel(2, "users", dgCol("id", 23, -1), dgCol("email", 25, -1)),
+		&pglogrepl.InsertMessage{RelationID: 1, Tuple: dgTuple("1", "c", "12.50")},
+		&pglogrepl.InsertMessage{RelationID: 2, Tuple: dgTuple("7", "a@example.com")},
+	}
+	lsn := pglogrepl.LSN(0x2000000)
+	for _, m := range msgs {
+		if _, err := h.Handle(ctx, m, lsn); err != nil {
+			t.Fatalf("handle %T: %v", m, err)
+		}
+		lsn += 16
+	}
+
+	var recs []opencdc.Record
+	for {
+		select {
+		case b := <-out:
+			recs = append(recs, b...)
+			continue
+		default:
+		}
+		break
+	}
+	if h.driftMarkerPending() {
+		return recs, h.driftHaltErr
+	}
+	return recs, nil
+}
+
+func TestDowngrade_V6PositionHaltsOncePerTable(t *testing.T) {
+	raw, err := os.ReadFile("../../test/downgrade/v6-two-tables.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"version":6`) || strings.Contains(string(raw), "first_seen_lsn") {
+		t.Fatalf("not a version 6 position: %s", raw)
+	}
+
+	for _, policy := range []SchemaDriftPolicy{SchemaDriftPolicyHalt, SchemaDriftPolicyEvolve} {
+		t.Run(string(policy), func(t *testing.T) {
+			pos, err := position.ParseSDKPosition(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			halts := 0
+			for run := 1; run <= 5; run++ {
+				recs, haltErr := dgRun(t, pos, policy)
+				if haltErr == nil {
+					// A clean run: both inserts delivered.
+					if len(recs) != 2 {
+						t.Fatalf("run %d: clean run delivered %d records, want 2", run, len(recs))
+					}
+					if halts != 2 {
+						t.Fatalf("clean after %d halts, want 2 (one per table)", halts)
+					}
+					return
+				}
+				halts++
+				if !strings.Contains(haltErr.Error(), "postgres.schema_drift.halt") {
+					t.Fatalf("run %d: halt error without the code: %v", run, haltErr)
+				}
+				if !strings.Contains(haltErr.Error(), "changed while the connector was not running") {
+					t.Fatalf("run %d: unexpected halt text: %v", run, haltErr)
+				}
+				// D4: the marker, then nothing. Approve by restarting from the
+				// marker's position, which records the shape in full.
+				marker := recs[len(recs)-1]
+				if marker.Metadata[MetadataSchemaDrift] != "true" {
+					t.Fatalf("run %d: last record is not a drift marker: %+v", run, marker.Metadata)
+				}
+				pos, err = position.ParseSDKPosition(marker.Position)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Fatalf("still halting after 5 runs (%d halts)", halts)
+		})
+	}
+}
