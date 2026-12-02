@@ -65,7 +65,7 @@ func genString(t *rapid.T, label string) string {
 	}
 }
 
-// genPlainOrOdd is genString for fields that are plain in every real
+// genField is genString for fields that are plain in every real
 // position (LSNs, hashes, identities): mostly plain, sometimes anything.
 func genField(t *rapid.T, label string) string {
 	if rapid.IntRange(0, 9).Draw(t, label+" odd?") == 0 {

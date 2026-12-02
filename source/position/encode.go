@@ -59,16 +59,21 @@ func marshalStamped(p Position) []byte {
 	// table name, say) must not be written with that string unescaped.
 	// guard: position-encode-falls-back-on-escapable-strings tests=^(TestPosition_Encode|FuzzPositionEncode)
 	if !ok {
-		*bp = b[:0]
-		bufPool.Put(bp)
+		putBuf(bp, b)
 		return marshalReference(p)
 	}
 	out := bytes.Clone(b)
+	putBuf(bp, b)
+	return out
+}
+
+// putBuf returns the encode buffer to the pool unless it grew past
+// maxPooledBuf, on the fallback path as on the direct one.
+func putBuf(bp *[]byte, b []byte) {
 	if cap(b) <= maxPooledBuf {
 		*bp = b[:0]
 		bufPool.Put(bp)
 	}
-	return out
 }
 
 // marshalReference is the encoding/json encoding the direct encoder has to
