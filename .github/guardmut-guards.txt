@@ -25,5 +25,6 @@ logrepl-json-halt-old-row
 logrepl-json-no-before-unnamed
 logrepl-json-raw-named
 logrepl-slot-invalidated-refused
+logrepl-teardown-releases-flush
 logrepl-transient-check-refused
 logrepl-verifyheld-limit
