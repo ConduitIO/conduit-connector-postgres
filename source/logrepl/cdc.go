@@ -180,6 +180,18 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 	if err != nil {
 		return nil, err
 	}
+	// The handler's flush timer goroutine runs from construction until Stop
+	// or ctx ends. Every return below that does not hand the handler to a
+	// CDCIterator (whose Teardown stops it) must stop it, or the goroutine
+	// outlives the failed start. The batch is empty here, so nothing is lost
+	// or acked by stopping.
+	started := false
+	defer func() {
+		// guard: logrepl-newcdc-stops-handler tests=TestNewCDCIterator_EarlyError_StopsFlushTimer
+		if !started {
+			handler.Stop()
+		}
+	}()
 
 	newSub := subscriptionOpener(c)
 	sub, err := newSub(
@@ -232,6 +244,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 	handler.changeKey = sub.CurrentChange
 	handler.txInfo = sub.CurrentTx
 
+	started = true
 	return &CDCIterator{
 		config:       c,
 		batchesCh:    batchesCh,
