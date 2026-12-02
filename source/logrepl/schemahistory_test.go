@@ -83,10 +83,18 @@ func Test_HandleRelation_FirstSightIsNotDrift(t *testing.T) {
 	kind, _ := relate(context.Background(), t, h, relMsg(shapeV1...), 100)
 	is.Equal(kind, driftInitial)
 
-	// The shape is now durable.
+	// The shape is now durable, in the version 6 form: short hash, no LSN. The
+	// LSN where it was first seen is kept in memory for the halt message.
 	v, ok := h.basePosition.LastSchemaVersion("public.users")
 	is.True(ok)
-	is.Equal(v.FirstSeenLSN, pglogrepl.LSN(100).String())
+	is.Equal(v.ColumnSetHash, position.ShortHashColumnSet(identities(shapeV1)))
+	is.Equal(v.FirstSeenLSN, "")
+	is.Equal(h.firstSeenLSN["public.users"], pglogrepl.LSN(100).String())
+}
+
+// identities converts relation columns to the identities the hash covers.
+func identities(cols []*pglogrepl.RelationMessageColumn) []position.ColumnIdentity {
+	return columnIdentities(relMsg(cols...))
 }
 
 // Test_HandleRelation_RepeatIsSilent pins that a re-sent RelationMessage for an
@@ -125,13 +133,16 @@ func Test_HandleRelation_InProcessDrift(t *testing.T) {
 
 	_, err := h.Handle(ctx, relMsg(shapeV2...), 0)
 	is.NoErr(err)
-	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 1) // undecided: live history stays [v1]
+	v1 := position.ShortHashColumnSet(identities(shapeV1))
+	v2 := position.ShortHashColumnSet(identities(shapeV2))
+	is.Equal(h.basePosition.SchemaHistory["public.users"], []position.SchemaVersion{{ColumnSetHash: v1}}) // undecided: live history stays v1
 	is.True(!h.driftMarkerPending())
 
 	kind, marker := h.decideDriftOnDelivery(ctx, 1, 200)
 	is.Equal(kind, driftInProcess)
 	is.True(marker)
-	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 2) // committed with the marker
+	// Committed with the marker: the entry is replaced, not appended to.
+	is.Equal(h.basePosition.SchemaHistory["public.users"], []position.SchemaVersion{{ColumnSetHash: v2}})
 }
 
 // Test_HandleRelation_DriftAcrossRestart is the whole point of this change.
@@ -224,13 +235,15 @@ func Test_BuildPosition_CarriesSchemaHistoryOnEveryRecord(t *testing.T) {
 
 		v, ok := p.LastSchemaVersion("public.users")
 		is.True(ok) // every emitted position must carry the history
-		is.Equal(v.FirstSeenLSN, pglogrepl.LSN(100).String())
+		is.Equal(v.ColumnSetHash, position.ShortHashColumnSet(identities(shapeV1)))
+		is.Equal(v.FirstSeenLSN, "") // and never the LSN: it costs bytes in every position
 	}
 }
 
 // Test_SchemaHistory_StaysBounded pins that a table churning through many shapes
-// cannot grow the position without limit. Positions are written on every batch,
-// so an unbounded history is a real operational hazard, not a theoretical one.
+// cannot grow the position: positions are written on every batch, so growth is a
+// real operational hazard. A version 6 history keeps one entry per table, so the
+// position is the same size after 50 shapes as after one.
 func Test_SchemaHistory_StaysBounded(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -246,18 +259,22 @@ func Test_SchemaHistory_StaysBounded(t *testing.T) {
 	// it would be noise for a bound of 50.
 	var typeMod int32
 	lsn := pglogrepl.LSN(100)
+	var sizes []int
 	for range 50 {
 		cols := append([]*pglogrepl.RelationMessageColumn{relCol("id", 23, -1)},
 			relCol("churn", 23, typeMod))
 		_, _ = relate(ctx, t, h, relMsg(cols...), lsn)
+		sizes = append(sizes, len(h.buildPosition(lsn)))
 		typeMod++
 		lsn++
 	}
 
-	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), position.DefaultSchemaHistoryVersions)
+	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 1)
+	is.Equal(sizes[0], sizes[len(sizes)-1])
 
-	// And the retained window ends at the most recent shape.
+	// The entry is the most recent shape, first seen at its own LSN (in memory).
 	last, ok := h.basePosition.LastSchemaVersion("public.users")
 	is.True(ok)
-	is.Equal(last.FirstSeenLSN, pglogrepl.LSN(149).String())
+	is.Equal(len(last.ColumnSetHash), position.ShortHashLen)
+	is.Equal(h.firstSeenLSN["public.users"], pglogrepl.LSN(149).String())
 }

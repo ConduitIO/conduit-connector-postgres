@@ -94,7 +94,14 @@ func genPosition(t *rapid.T) Position {
 		if p.SchemaHistory == nil {
 			p.SchemaHistory = SchemaHistories{}
 		}
-		n := rapid.IntRange(1, DefaultSchemaHistoryVersions).Draw(t, "versions")
+		// The round trip must hold for every version it is read from: up to ten
+		// long entries with an LSN (versions 1 to 5), and one short entry
+		// without (version 6).
+		if rapid.Bool().Draw(t, "short form") {
+			p.SchemaHistory[table] = []SchemaVersion{{ColumnSetHash: rapid.StringMatching(`[0-9a-f]{16}`).Draw(t, "short hash")}}
+			continue
+		}
+		n := rapid.IntRange(1, 10).Draw(t, "versions")
 		for range n {
 			p.SchemaHistory[table] = append(p.SchemaHistory[table], SchemaVersion{
 				ColumnSetHash: rapid.StringMatching(`[0-9a-f]{64}`).Draw(t, "hash"),

@@ -25,7 +25,7 @@ test:
 GUARDMUT_PG_PORT ?= 56170
 GUARDMUT_BOUNCER_PORT ?= 56171
 GUARDMUT_RUN = env -u CONDUIT_PG_SLOT_INVALIDATION CONDUIT_PG_TEST_PORT=$(GUARDMUT_PG_PORT) \
-	CONDUIT_PG_TEST_BOUNCER_PORT=$(GUARDMUT_BOUNCER_PORT) go run ./guardmut -root .. -dirs source/logrepl \
+	CONDUIT_PG_TEST_BOUNCER_PORT=$(GUARDMUT_BOUNCER_PORT) go run ./guardmut -root .. -dirs source/logrepl,source/position \
 	-baseline ../.github/guardmut-baseline.txt -guards ../.github/guardmut-guards.txt -timeout 15m $(GUARDMUT_FLAGS)
 .PHONY: guardmut
 guardmut:
@@ -43,6 +43,13 @@ guardmut:
 		CONDUIT_PG_TEST_PORT=$(GUARDMUT_PG_PORT) CONDUIT_PG_TEST_BOUNCER_PORT=$(GUARDMUT_BOUNCER_PORT) \
 			docker compose -p pgguardmut -f ../test/docker-compose.yml down --volumes; \
 		exit $$ret
+
+.PHONY: test-downgrade
+test-downgrade:
+	# A position version 6 resumed by the last release that writes version 5
+	# (v0.23.1) halts on schema drift once per table, under halt and evolve.
+	# Needs git tag v0.23.1 and no database; see test/downgrade/run.sh.
+	test/downgrade/run.sh v0.23.1
 
 .PHONY: test-tls
 test-tls:

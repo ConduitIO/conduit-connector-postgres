@@ -1,0 +1,1 @@
+{"version":6,"type":2,"last_lsn":"0/1A2B3CC0","schema_history":{"public.orders":[{"hash":"9030bb5658bd4779"}],"public.users":[{"hash":"7b9a3feba87f1417"}]},"tx_commit_lsn":"0/1A2B3D00","tx_seq":2,"slot_identity":"conduitslot0231:7000000000000000001:1"}

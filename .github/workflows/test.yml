@@ -51,6 +51,25 @@ jobs:
       - name: Test in other host time zones
         run: make test-timezones GOTEST_FLAGS="-v"
 
+  # A position version 6 resumed by the last release that writes version 5 must
+  # halt on schema drift, once per table, not silently lose drift detection
+  # (docs/design-documents/20261130-compact-schema-history.md). Needs the tag,
+  # so the full history is fetched. No database.
+  downgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Version 6 position on the v0.23.1 build
+        run: make test-downgrade
+
   # `make test` (the job above) never passes -tags conduitchaos, so it never
   # compiles internal/chaospoint's real (parking) implementation or, once
   # B0-2 lands, test/chaos itself. Without this job a rename anywhere the

@@ -120,7 +120,7 @@ func Test_Drift335_ReplayedPreAlterShapeIsNotDrift(t *testing.T) {
 			is.Equal(len(recs), 1)
 			is.Equal(len(markersIn(recs)), 0)
 			is.True(!h.driftMarkerPending())
-			is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 2) // unchanged
+			is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 1) // normalized to the last entry on resume
 		})
 	}
 }
@@ -243,7 +243,7 @@ func Test_Drift335_DriftWhileDown(t *testing.T) {
 				is.Equal(len(recs), 3) // every change delivered
 				last, ok := h.basePosition.LastSchemaVersion("public.users")
 				is.True(ok)
-				is.Equal(last.ColumnSetHash, position.HashColumnSet(columnIdentities(relMsg(tt.current...))))
+				is.Equal(last.ColumnSetHash, position.ShortHashColumnSet(columnIdentities(relMsg(tt.current...))))
 				return
 			}
 			is.Equal(len(recs), 1) // the marker, then nothing (D4)

@@ -32,43 +32,41 @@ import (
 // while the connector was down is invisible, and the first RelationMessage
 // after the restart is accepted as ground truth with nothing to compare it to.
 //
-// This carries a small, bounded record of observed shapes in the position
-// itself, so continuity survives restarts the same way snapshot and CDC
-// positions do. It deliberately introduces NO new storage backend: invariant 5
+// This carries a small record of each table's last observed shape in the
+// position itself, so continuity survives restarts the same way snapshot and
+// CDC positions do. It deliberately introduces NO new storage backend: invariant 5
 // (state and checkpoint writes are atomic) is satisfied by riding in the
 // existing position payload rather than by inventing a second thing to keep
 // crash-consistent.
 
-// DefaultSchemaHistoryVersions bounds how many distinct shapes are retained per
-// table.
-//
-// Positions are checkpointed with every batch, so an unbounded history would
-// grow the payload without limit — invariant 2 says positions are monotonic and
-// crash-safe, not that they may grow forever. Ten is enough to answer "what did
-// this table look like recently" while keeping the payload small; older entries
-// are pruned oldest-first.
-//
-// A var, not a const, so tests can lower it. Production code must not reassign.
-var DefaultSchemaHistoryVersions = 10
-
 // SchemaVersion is one observed shape of one table.
 //
 // It stores a hash rather than the full column set on purpose: the position is
-// checkpointed constantly, and carrying every column name and type for every
-// historical shape would bloat it. The hash answers the only question this
-// needs to answer across a restart — "is the shape I am seeing now the same one
-// I last saw?" — and FirstSeenLSN says when that shape first appeared, which is
-// what an operator needs to correlate drift with their own DDL.
+// checkpointed constantly, and carrying every column name and type would bloat
+// it. The hash answers the only question this needs to answer across a restart:
+// "is the shape I am seeing now the same one I last saw?"
+//
+// Position version 6 and later write the short form (ShortHashColumnSet) and
+// never FirstSeenLSN. Versions 1 to 5 wrote the long form and, usually, the LSN
+// where the shape was first seen; both are still read (see Matches and
+// NormalizeSchemaHistory).
 type SchemaVersion struct {
-	// ColumnSetHash identifies the shape. See HashColumnSet.
+	// ColumnSetHash identifies the shape: ShortHashColumnSet when written by
+	// position version 6 or later, HashColumnSet (or the pre-#408 legacy form)
+	// when written by an older build. Compare with Matches, never with ==.
 	ColumnSetHash string `json:"hash"`
-	// FirstSeenLSN is the LSN at which this shape was first observed. Empty if
-	// the shape was recorded outside CDC (e.g. during snapshot).
+	// FirstSeenLSN is the LSN at which this shape was first observed. It is
+	// read from positions written by versions 1 to 5 and never written by
+	// version 6: the writer guarantees it is empty (RecordSchemaVersion,
+	// NormalizeSchemaHistory), so it costs no bytes per position. The handler
+	// keeps the value in memory for the drift-halt message.
 	FirstSeenLSN string `json:"first_seen_lsn,omitempty"`
 }
 
-// SchemaHistories maps a table identity to its retained shapes, oldest first.
-// The last element is the most recently observed shape.
+// SchemaHistories maps a table identity to its recorded shapes, oldest first.
+// The last element is the most recently observed shape. A version 6 writer keeps
+// exactly one element per table; positions written by versions 1 to 5 can hold
+// up to ten, and only the last is ever read.
 type SchemaHistories map[string][]SchemaVersion
 
 // HashColumnSet produces a stable identifier for a set of columns.
@@ -116,6 +114,31 @@ func HashColumnSet(cols []ColumnIdentity) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// zeroLSN is the "first seen" placeholder builds before #335 wrote: the LSN of
+// a RelationMessage, which is always 0. It is no LSN at all.
+const zeroLSN = "0/0"
+
+// ShortHashLen is the length in hex characters of the hash a version 6 position
+// stores: the first 64 bits of HashColumnSet's SHA-256.
+const ShortHashLen = 16
+
+// longHashLen is the length of HashColumnSet's hex output (SHA-256).
+const longHashLen = 64
+
+// ShortHashColumnSet is the form of the shape hash a version 6 position
+// stores: the first ShortHashLen characters of HashColumnSet. The hash input,
+// canonical order and injective encoding are HashColumnSet's; only the stored
+// form is shorter.
+//
+// 64 bits detects accidental change (a chance of about 2^-64 per DDL that a
+// different shape shares the prefix). Producing a collision on purpose takes
+// DDL rights on the source table, and a role with them can already change the
+// data the connector reads
+// (docs/design-documents/20261130-compact-schema-history.md, "Truncation").
+func ShortHashColumnSet(cols []ColumnIdentity) string {
+	return HashColumnSet(cols)[:ShortHashLen]
+}
+
 // legacyHashColumnSet is the hash input HashColumnSet used before #408: records
 // "name US type US typmod" sorted as strings and joined with RS. It is ambiguous
 // when a name contains US or RS, so it exists ONLY to verify hashes already
@@ -146,8 +169,16 @@ func legacyHashColumnSet(cols []ColumnIdentity) string {
 // contain those bytes and imitated cols (the very collision #408 fixes) cannot
 // be told apart. That needs such a name to have existed in a main-build
 // position, and applies once, at the first restart after upgrading.
+//
+// It refuses names that contain a separator byte and then compares by
+// equality. Only the refusal is a guard: without it an ambiguous legacy input
+// could vouch for a shape it does not identify.
 func MatchesLegacyHash(cols []ColumnIdentity, hash string) bool {
 	for _, c := range cols {
+		// Invariant 6: a name holding an old separator byte makes the legacy
+		// hash ambiguous, so it must read as "no match" (and so as drift), never
+		// as an unchanged shape.
+		// guard: position-legacy-hash-refuses-separator-names tests=^Test_MatchesLegacyHash$
 		if strings.ContainsAny(c.Name, "\x1f\x1e") {
 			return false
 		}
@@ -155,16 +186,38 @@ func MatchesLegacyHash(cols []ColumnIdentity, hash string) bool {
 	return legacyHashColumnSet(cols) == hash
 }
 
-// ReplaceLastSchemaHash swaps the hash of the most recently recorded shape of a
-// table, keeping its FirstSeenLSN. It is used to re-record a verified legacy
-// hash in the current encoding without adding a version to the history.
-func (p *Position) ReplaceLastSchemaHash(table, hash string) bool {
-	versions := p.SchemaHistory[table]
-	if len(versions) == 0 {
+// Matches reports whether v records the shape cols, whichever position version
+// wrote it. It routes on the length of the stored hash:
+//
+//   - ShortHashLen characters (version 6): equal to ShortHashColumnSet(cols).
+//   - 64 characters (versions 1 to 5): equal to HashColumnSet(cols), or the
+//     pre-#408 form MatchesLegacyHash verifies.
+//   - anything else: no match.
+//
+// Invariant 6 holds by construction: every route compares by exact string
+// equality (or MatchesLegacyHash, which does) and returns false otherwise.
+// There is no prefix, case-insensitive or partial comparison, so a stored value
+// that is not exactly the hash of cols in one of the three forms cannot match.
+// That includes the 16-character prefix of cols' long hash sitting in a
+// 64-character slot, and a long hash where a short one is expected. A false
+// result is read as drift, which halts under every policy, so a wrong "no" is
+// safe and a wrong "yes" is not; the property test
+// TestProperty_SchemaVersionMatches pins that no input makes it say "yes"
+// wrongly. There is no refusal branch here to mark as a guard.
+func (v SchemaVersion) Matches(cols []ColumnIdentity) bool {
+	switch len(v.ColumnSetHash) {
+	case ShortHashLen:
+		return v.ColumnSetHash == ShortHashColumnSet(cols)
+	case longHashLen:
+		return v.ColumnSetHash == HashColumnSet(cols) || MatchesLegacyHash(cols, v.ColumnSetHash)
+	default:
 		return false
 	}
-	versions[len(versions)-1].ColumnSetHash = hash
-	return true
+}
+
+// IsShort reports whether v is stored in the version 6 short form.
+func (v SchemaVersion) IsShort() bool {
+	return len(v.ColumnSetHash) == ShortHashLen
 }
 
 // ColumnIdentity is the subset of a column that defines a table's shape.
@@ -187,94 +240,64 @@ func (p *Position) LastSchemaVersion(table string) (SchemaVersion, bool) {
 	return versions[len(versions)-1], true
 }
 
-// SetFirstSeenLSN replaces the placeholder FirstSeenLSN of the most recently
-// recorded shape for a table with the LSN of the first DML that actually used
-// that shape, and reports whether it updated.
+// RecordSchemaVersion records hash as the current shape of a table, replacing
+// whatever was recorded before: a version 6 position keeps one entry per table.
+// hash must be ShortHashColumnSet of the shape.
 //
-// Builds before #335 recorded shapes when the RelationMessage arrived, which
-// carries a WALStart of 0, so their positions can hold a FirstSeenLSN of
-// "0/0" — a meaningless value in the drift-halt message ("last durable shape
-// first seen at LSN 0/0" told an operator nothing). The connector now records
-// a shape at the LSN of the first delivered change that uses it, and the DML
-// handlers still backfill here so a placeholder carried in from an older
-// position is repaired. A shape that already carries a real LSN is left
-// untouched: the first DML backfills, later ones must not clobber it with a
-// later LSN.
-func (p *Position) SetFirstSeenLSN(table, lsn string) bool {
-	return p.SchemaHistory.SetFirstSeenLSN(table, lsn)
-}
-
-// NeedsFirstSeenLSN is SchemaHistories.NeedsFirstSeenLSN for a Position. It is
-// the cheap pre-check a hot-path caller runs before paying to format an LSN
-// string for SetFirstSeenLSN; see that method's godoc.
-func (p *Position) NeedsFirstSeenLSN(table string) bool {
-	return p.SchemaHistory.NeedsFirstSeenLSN(table)
-}
-
-// SetFirstSeenLSN is Position.SetFirstSeenLSN's standalone form for a
-// SchemaHistories value.
-func (h SchemaHistories) SetFirstSeenLSN(table, lsn string) bool {
-	versions := h[table]
-	if len(versions) == 0 {
-		return false
-	}
-	last := &versions[len(versions)-1]
-	if last.FirstSeenLSN != "" && last.FirstSeenLSN != "0/0" {
-		return false
-	}
-	last.FirstSeenLSN = lsn
-	return true
-}
-
-// NeedsFirstSeenLSN reports whether SetFirstSeenLSN would mutate the table's
-// most recent shape — i.e. its FirstSeenLSN is a "0/0" placeholder (or empty)
-// waiting to be backfilled with a real LSN.
+// The entry is replaced whole, so a FirstSeenLSN carried in from a version 5
+// position does not survive. Re-observing the current shape in its current form
+// is a no-op: a RelationMessage is re-sent for reasons other than DDL (after a
+// reconnect, or when a new subscriber attaches), and rewriting on every sighting
+// would be wasted work on the hot path.
 //
-// It is the cheap half of SetFirstSeenLSN, split out so a hot-path caller (the
-// CDC handler) can skip formatting an LSN string on every record when no
-// backfill is due: in the steady state every shape already records a real
-// first-seen LSN, so the string argument to SetFirstSeenLSN would be built and
-// discarded. The caller checks this first and only then pays for the string.
-func (h SchemaHistories) NeedsFirstSeenLSN(table string) bool {
-	versions := h[table]
-	if len(versions) == 0 {
-		return false
-	}
-	last := &versions[len(versions)-1]
-	return last.FirstSeenLSN == "" || last.FirstSeenLSN == "0/0"
-}
-
-// RecordSchemaVersion appends a newly observed shape for a table and prunes the
-// history to DefaultSchemaHistoryVersions, oldest first.
-//
-// Re-observing the CURRENT shape is a no-op. This matters: a RelationMessage is
-// re-sent for reasons other than DDL — after a reconnect, or when a new
-// subscriber attaches — and appending on every sighting would fill the history
-// with duplicates of one shape and prune away the genuinely older ones that
-// carry the drift signal.
-//
-// It returns true if a new version was recorded.
-func (p *Position) RecordSchemaVersion(table, hash, lsn string) bool {
+// It returns true if the table's entry changed.
+func (p *Position) RecordSchemaVersion(table, hash string) bool {
 	if p.SchemaHistory == nil {
 		p.SchemaHistory = make(SchemaHistories)
 	}
 
-	if last, ok := p.LastSchemaVersion(table); ok && last.ColumnSetHash == hash {
+	if versions := p.SchemaHistory[table]; len(versions) == 1 &&
+		versions[0].ColumnSetHash == hash && versions[0].FirstSeenLSN == "" {
 		return false
 	}
 
-	versions := p.SchemaHistory[table]
-	versions = append(versions, SchemaVersion{
-		ColumnSetHash: hash,
-		FirstSeenLSN:  lsn,
-	})
-
-	// Prune oldest-first: the newest shapes are the ones a drift decision is
-	// made against.
-	if n := DefaultSchemaHistoryVersions; n > 0 && len(versions) > n {
-		versions = versions[len(versions)-n:]
-	}
-	p.SchemaHistory[table] = versions
+	p.SchemaHistory[table] = []SchemaVersion{{ColumnSetHash: hash}}
 
 	return true
+}
+
+// NormalizeSchemaHistory returns a copy of h for a version 6 writer to resume
+// from, and the first-seen LSNs the copy dropped. h itself is not modified.
+//
+// Each table is trimmed to its LAST entry, the only one anything reads, and that
+// entry's FirstSeenLSN is cleared and returned in firstSeen. It must keep the
+// last entry: keeping any other would let a table reverted to an older shape
+// while the connector was down match that entry and pass as unchanged, a silent
+// accept (invariant 6). The hash form is not touched; a long hash stays long
+// until the table's shape is seen again, because the short form needs the
+// column set.
+//
+// A "0/0" LSN, which builds before #335 wrote, is no LSN at all and is not
+// returned, so no message says "first seen at LSN 0/0". Entries with an empty
+// list are dropped. trimmed counts the entries removed, for the debug log.
+func NormalizeSchemaHistory(h SchemaHistories) (normalized SchemaHistories, firstSeen map[string]string, trimmed int) {
+	if len(h) == 0 {
+		return h, nil, 0
+	}
+
+	normalized = make(SchemaHistories, len(h))
+	firstSeen = make(map[string]string)
+	for table, versions := range h {
+		if len(versions) == 0 {
+			continue
+		}
+		last := versions[len(versions)-1]
+		trimmed += len(versions) - 1
+		if last.FirstSeenLSN != "" && last.FirstSeenLSN != zeroLSN {
+			firstSeen[table] = last.FirstSeenLSN
+		}
+		normalized[table] = []SchemaVersion{{ColumnSetHash: last.ColumnSetHash}}
+	}
+
+	return normalized, firstSeen, trimmed
 }

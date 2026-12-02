@@ -165,9 +165,10 @@ func Test_LegacyHash_Matching_IsAcceptedAndRerecorded(t *testing.T) {
 	is.True(!marker)
 
 	hist := h.basePosition.SchemaHistory["public.users"]
-	is.Equal(len(hist), 1) // replaced in place, not appended
-	is.Equal(hist[0].ColumnSetHash, position.HashColumnSet(columnIdentities(relMsg(shapeV1...))))
-	is.Equal(hist[0].FirstSeenLSN, "0/64")
+	is.Equal(len(hist), 1) // replaced, not appended
+	is.Equal(hist[0].ColumnSetHash, position.ShortHashColumnSet(columnIdentities(relMsg(shapeV1...))))
+	is.Equal(hist[0].FirstSeenLSN, "")               // never written by version 6
+	is.Equal(h.firstSeenLSN["public.users"], "0/64") // but kept in memory for the halt message
 
 	resumed, err := position.ParseSDKPosition(h.buildPosition(250))
 	is.NoErr(err)

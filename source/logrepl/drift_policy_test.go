@@ -144,8 +144,9 @@ func Test_HandleRelation_HaltEmitsMarker(t *testing.T) {
 	is.Equal(lsn, pglogrepl.LSN(210))
 	v, ok := p.LastSchemaVersion("public.users")
 	is.True(ok)
-	is.Equal(v.ColumnSetHash, position.HashColumnSet(columnIdentities(relMsg(shapeV2...))))
-	is.Equal(v.FirstSeenLSN, pglogrepl.LSN(210).String())
+	is.Equal(v.ColumnSetHash, position.ShortHashColumnSet(columnIdentities(relMsg(shapeV2...))))
+	is.Equal(v.FirstSeenLSN, "")                                          // version 6 never writes it
+	is.Equal(h.firstSeenLSN["public.users"], pglogrepl.LSN(210).String()) // it lives in memory
 
 	// D3: acked-gated — the error is stored, but not surfaced until the ack.
 	is.True(!h.driftHaltArmed.Load())
@@ -173,7 +174,7 @@ func Test_HandleRelation_EvolveAcceptsAdditive(t *testing.T) {
 	is.True(!marker)
 	is.True(!h.driftMarkerPending())
 	expectNoBatch(t, out)
-	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 2)
+	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 1) // replaced by the new shape, not appended
 }
 
 // Test_HandleRelation_EvolveHaltsOnNarrowing pins that evolve still halts on an
@@ -250,7 +251,10 @@ func Test_HaltError_AcrossRestartMessage(t *testing.T) {
 	is.True(strings.HasPrefix(msg, ErrorCodeSchemaDriftHalt+": "))
 	is.True(strings.Contains(msg, "public.users"))
 	is.True(strings.Contains(msg, "schema hash "))
-	is.True(strings.Contains(msg, "0/64")) // prev.FirstSeenLSN
+	// A version 6 position carries no first-seen LSN, so after this restart there
+	// is none to name (an in-run or version 5 resume names it: see
+	// Test_Upgrade_V0231).
+	is.True(!strings.Contains(msg, "first seen at LSN"))
 	is.True(strings.Contains(msg, haltRevertTrap))
 	is.True(!strings.Contains(msg, "not delivered")) // #338: no dropped boundary record to disclose
 	is.True(!strings.Contains(msg, "age"))           // AC7: never fabricates a column diff
@@ -289,16 +293,16 @@ func Test_HandleRelation_StackedDDL_OneMarker(t *testing.T) {
 
 	// The second shape was not committed: a position serialized now cannot
 	// checkpoint it and dedupe the drift away on a restart.
-	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 2) // [v1, v2]
+	is.Equal(len(h.basePosition.SchemaHistory["public.users"]), 1) // [v2]
 
 	// Review Blocker 1: the marker's position carries [v1, v2], never v3.
 	p, err := position.ParseSDKPosition(marker.Position)
 	is.NoErr(err)
 	v, ok := p.LastSchemaVersion("public.users")
 	is.True(ok)
-	is.Equal(v.ColumnSetHash, position.HashColumnSet(columnIdentities(relMsg(shapeV2...))))
-	is.Equal(len(p.SchemaHistory["public.users"]), 2)
-	is.Equal(v.FirstSeenLSN, pglogrepl.LSN(210).String())
+	is.Equal(v.ColumnSetHash, position.ShortHashColumnSet(columnIdentities(relMsg(shapeV2...))))
+	is.Equal(len(p.SchemaHistory["public.users"]), 1)
+	is.Equal(v.FirstSeenLSN, "")
 
 	// Restart from the marker position: v3 is NOT in it, so the restart
 	// re-derives the second DDL as drift and halts again — FM8's "no silent
@@ -440,7 +444,7 @@ func Test_HandleRelation_DriftDecidedOnlyByOwnRelation(t *testing.T) {
 	markerLSN, err := p.LSN()
 	is.NoErr(err)
 	is.Equal(markerLSN, pglogrepl.LSN(400))
-	is.Equal(len(p.SchemaHistory["public.users"]), 2)
+	is.Equal(len(p.SchemaHistory["public.users"]), 1)
 }
 
 // Test_MaybeArmDriftHalt_AckGating pins the D3 boundary on the handler: acks

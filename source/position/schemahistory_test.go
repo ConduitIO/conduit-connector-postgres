@@ -16,7 +16,7 @@ package position
 
 import (
 	"encoding/json"
-	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matryer/is"
@@ -74,102 +74,119 @@ func Test_HashColumnSet_SeparatorCannotCollide(t *testing.T) {
 }
 
 // Test_RecordSchemaVersion_DedupesCurrentShape pins that re-observing the
-// current shape is a no-op.
+// current shape is a no-op, and that a different shape REPLACES the entry: a
+// version 6 position keeps one entry per table.
 //
-// A RelationMessage is re-sent for reasons other than DDL — a reconnect, a new
-// subscriber attaching. Appending on every sighting would fill the bounded
-// history with duplicates of one shape and prune away the genuinely older ones
-// that carry the drift signal, so the mechanism would quietly destroy its own
-// evidence.
+// A RelationMessage is re-sent for reasons other than DDL (a reconnect, a new
+// subscriber attaching), so the repeat must not rewrite the entry.
 func Test_RecordSchemaVersion_DedupesCurrentShape(t *testing.T) {
 	is := is.New(t)
 
 	p := Position{}
-	h := HashColumnSet(cols(ci("id", 23, -1)))
+	h := ShortHashColumnSet(cols(ci("id", 23, -1)))
 
-	is.True(p.RecordSchemaVersion("public.t", h, "0/1"))  // first: recorded
-	is.True(!p.RecordSchemaVersion("public.t", h, "0/2")) // same shape: not recorded
-	is.True(!p.RecordSchemaVersion("public.t", h, "0/3"))
+	is.True(p.RecordSchemaVersion("public.t", h))  // first: recorded
+	is.True(!p.RecordSchemaVersion("public.t", h)) // same shape: not recorded
+	is.True(!p.RecordSchemaVersion("public.t", h))
 	is.Equal(len(p.SchemaHistory["public.t"]), 1)
 
-	// A genuinely different shape IS recorded.
-	h2 := HashColumnSet(cols(ci("id", 23, -1), ci("new", 25, -1)))
-	is.True(p.RecordSchemaVersion("public.t", h2, "0/4"))
-	is.Equal(len(p.SchemaHistory["public.t"]), 2)
+	h2 := ShortHashColumnSet(cols(ci("id", 23, -1), ci("new", 25, -1)))
+	is.True(p.RecordSchemaVersion("public.t", h2))
+	is.Equal(p.SchemaHistory["public.t"], []SchemaVersion{{ColumnSetHash: h2}})
 }
 
-// Test_SetFirstSeenLSN pins the 0/0 backfill: handleRelation records every
-// version with the RelationMessage's WALStart 0, so FirstSeenLSN is a
-// meaningless "0/0" until the first DML using the shape replaces it with its
-// own LSN. The drift-halt message reports this value ("last durable shape
-// first seen at LSN ..."), so a version whose first-seen stays "0/0" lies to
-// the operator.
-func Test_SetFirstSeenLSN(t *testing.T) {
+// Test_RecordSchemaVersion_ReplacesWhole pins that a rewrite drops what the old
+// entry carried: the older entries of a version 5 history and its
+// FirstSeenLSN. Without it the LSN would ride in every position again.
+func Test_RecordSchemaVersion_ReplacesWhole(t *testing.T) {
 	is := is.New(t)
 
-	p := Position{}
-	h := HashColumnSet(cols(ci("id", 23, -1)))
+	h := ShortHashColumnSet(cols(ci("id", 23, -1)))
+	p := Position{SchemaHistory: SchemaHistories{"public.t": {
+		{ColumnSetHash: "old", FirstSeenLSN: "0/1"},
+		{ColumnSetHash: h, FirstSeenLSN: "0/2"},
+	}}}
 
-	// No history: nothing to backfill.
-	is.True(!p.SetFirstSeenLSN("public.t", "0/42"))
-
-	// The relation-message record carries the 0/0 placeholder.
-	is.True(p.RecordSchemaVersion("public.t", h, "0/0"))
-	last, ok := p.LastSchemaVersion("public.t")
-	is.True(ok)
-	is.Equal(last.FirstSeenLSN, "0/0")
-
-	// First DML backfills it with its real LSN.
-	is.True(p.SetFirstSeenLSN("public.t", "0/42"))
-	last, ok = p.LastSchemaVersion("public.t")
-	is.True(ok)
-	is.Equal(last.FirstSeenLSN, "0/42")
-
-	// A later DML must not clobber the real first-seen with a later LSN.
-	is.True(!p.SetFirstSeenLSN("public.t", "0/99"))
-	last, ok = p.LastSchemaVersion("public.t")
-	is.True(ok)
-	is.Equal(last.FirstSeenLSN, "0/42")
-
-	// Only the LAST version is touched: the previous shape keeps its own LSN.
-	h2 := HashColumnSet(cols(ci("id", 23, -1), ci("new", 25, -1)))
-	is.True(p.RecordSchemaVersion("public.t", h2, "0/0"))
-	is.True(p.SetFirstSeenLSN("public.t", "0/100"))
-	versions := p.SchemaHistory["public.t"]
-	is.Equal(versions[0].FirstSeenLSN, "0/42")
-	is.Equal(versions[1].FirstSeenLSN, "0/100")
+	// The same hash, but the entry is not the version 6 form: it is rewritten.
+	is.True(p.RecordSchemaVersion("public.t", h))
+	is.Equal(p.SchemaHistory["public.t"], []SchemaVersion{{ColumnSetHash: h}})
+	is.True(!p.RecordSchemaVersion("public.t", h))
 }
 
-// Test_RecordSchemaVersion_PrunesOldestFirst pins that the bound keeps the
-// NEWEST versions. Pruning newest-first would retain ancient history and
-// discard the shape a drift decision is actually made against.
-func Test_RecordSchemaVersion_PrunesOldestFirst(t *testing.T) {
+// Test_NormalizeSchemaHistory pins the resume normalization: the last entry per
+// table, no LSN in the entry, the LSN returned for memory, "0/0" treated as
+// absent, and the input left alone.
+func Test_NormalizeSchemaHistory(t *testing.T) {
 	is := is.New(t)
 
-	old := DefaultSchemaHistoryVersions
-	DefaultSchemaHistoryVersions = 3
-	defer func() { DefaultSchemaHistoryVersions = old }()
-
-	p := Position{}
-	var lastHash string
-	for i := range 6 {
-		h := HashColumnSet(cols(ci(fmt.Sprintf("c%d", i), 23, -1)))
-		lastHash = h
-		p.RecordSchemaVersion("public.t", h, fmt.Sprintf("0/%d", i))
+	in := SchemaHistories{
+		"public.a": {{ColumnSetHash: "a1", FirstSeenLSN: "0/1"}, {ColumnSetHash: "a2", FirstSeenLSN: "0/2"}, {ColumnSetHash: "a3", FirstSeenLSN: "0/3"}},
+		"public.b": {{ColumnSetHash: "b1"}},
+		"public.c": {{ColumnSetHash: "c1", FirstSeenLSN: "0/0"}},
+		"public.d": {},
 	}
 
-	versions := p.SchemaHistory["public.t"]
-	is.Equal(len(versions), 3)
+	out, firstSeen, trimmed := NormalizeSchemaHistory(in)
 
-	// The most recent shape must be retained and be last.
-	is.Equal(versions[len(versions)-1].ColumnSetHash, lastHash)
-	last, ok := p.LastSchemaVersion("public.t")
-	is.True(ok)
-	is.Equal(last.ColumnSetHash, lastHash)
+	is.Equal(out, SchemaHistories{
+		"public.a": {{ColumnSetHash: "a3"}},
+		"public.b": {{ColumnSetHash: "b1"}},
+		"public.c": {{ColumnSetHash: "c1"}},
+	})
+	is.Equal(firstSeen, map[string]string{"public.a": "0/3"}) // 0/0 and empty are not LSNs
+	is.Equal(trimmed, 2)
 
-	// The retained window is the newest three: LSNs 3,4,5.
-	is.Equal(versions[0].FirstSeenLSN, "0/3")
-	is.Equal(versions[2].FirstSeenLSN, "0/5")
+	// The caller's map is untouched.
+	is.Equal(len(in["public.a"]), 3)
+	is.Equal(in["public.a"][2].FirstSeenLSN, "0/3")
+
+	empty, none, n := NormalizeSchemaHistory(nil)
+	is.Equal(len(empty), 0)
+	is.Equal(len(none), 0)
+	is.Equal(n, 0)
+}
+
+func Test_ShortHashColumnSet(t *testing.T) {
+	is := is.New(t)
+	shape := cols(ci("id", 23, -1), ci("email", 25, -1), ci("age", 23, -1))
+	is.Equal(ShortHashColumnSet(shape), goldenHashIDEmailAge[:16])
+	is.Equal(len(ShortHashColumnSet(shape)), ShortHashLen)
+}
+
+func Test_SchemaVersion_Matches(t *testing.T) {
+	shape := cols(ci("id", 23, -1), ci("email", 25, -1), ci("age", 23, -1))
+	other := cols(ci("id", 23, -1))
+	long := HashColumnSet(shape)
+
+	tests := []struct {
+		name string
+		hash string
+		cols []ColumnIdentity
+		want bool
+	}{
+		{"short, same shape", ShortHashColumnSet(shape), shape, true},
+		{"short, other shape", ShortHashColumnSet(other), shape, false},
+		{"long, same shape", long, shape, true},
+		{"long, other shape", HashColumnSet(other), shape, false},
+		{"legacy, same shape", legacyGolden, shape, true},
+		{"legacy, other shape", legacyGolden, other, false},
+		{"empty", "", shape, false},
+		{"short prefix of the long hash in a long slot", long[:16] + long[16:32], shape, false},
+		{"long hash with its first 16 replaced", strings.Repeat("0", 16) + long[16:], shape, false},
+		{"short hash padded to 64", ShortHashColumnSet(shape) + strings.Repeat("0", 48), shape, false},
+		{"upper-case short", strings.ToUpper(ShortHashColumnSet(shape)), shape, false},
+		{"upper-case long", strings.ToUpper(long), shape, false},
+		{"truncated long", long[:63], shape, false},
+		{"longer than long", long + "0", shape, false},
+		{"15 characters", long[:15], shape, false},
+		{"17 characters", long[:17], shape, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			is := is.New(t)
+			is.Equal(SchemaVersion{ColumnSetHash: tt.hash}.Matches(tt.cols), tt.want)
+		})
+	}
 }
 
 // Test_SchemaHistory_SurvivesPositionRoundTrip is the point of the whole slice:
@@ -179,8 +196,8 @@ func Test_SchemaHistory_SurvivesPositionRoundTrip(t *testing.T) {
 	is := is.New(t)
 
 	p := Position{Type: TypeCDC, LastLSN: "0/ABC"}
-	h := HashColumnSet(cols(ci("id", 23, -1), ci("email", 25, -1)))
-	p.RecordSchemaVersion("public.users", h, "0/AAA")
+	h := ShortHashColumnSet(cols(ci("id", 23, -1), ci("email", 25, -1)))
+	p.RecordSchemaVersion("public.users", h)
 
 	parsed, err := ParseSDKPosition(p.ToSDKPosition())
 	is.NoErr(err)
@@ -188,7 +205,7 @@ func Test_SchemaHistory_SurvivesPositionRoundTrip(t *testing.T) {
 	got, ok := parsed.LastSchemaVersion("public.users")
 	is.True(ok)
 	is.Equal(got.ColumnSetHash, h)
-	is.Equal(got.FirstSeenLSN, "0/AAA")
+	is.Equal(got.FirstSeenLSN, "")
 }
 
 // Test_SchemaHistory_AbsentOnLegacyPosition pins the compatibility contract: a
@@ -208,7 +225,7 @@ func Test_SchemaHistory_AbsentOnLegacyPosition(t *testing.T) {
 	is.True(!ok)
 
 	// Recording against a legacy position must work, not panic on a nil map.
-	is.True(p.RecordSchemaVersion("public.users", "abc", "0/1"))
+	is.True(p.RecordSchemaVersion("public.users", "abc"))
 }
 
 // legacyPosition mirrors the Position struct as it existed BEFORE SchemaHistory
@@ -235,7 +252,7 @@ func Test_SchemaHistory_DowngradeIsSafe(t *testing.T) {
 	is := is.New(t)
 
 	p := Position{Type: TypeCDC, LastLSN: "0/ABC", SnapshotLowWatermarkLSN: "0/100"}
-	p.RecordSchemaVersion("public.users", "somehash", "0/AAA")
+	p.RecordSchemaVersion("public.users", "somehash")
 	encoded := p.ToSDKPosition()
 
 	var old legacyPosition
@@ -323,13 +340,4 @@ func Test_MatchesLegacyHash(t *testing.T) {
 	weird := cols(ci("id", 23, -1), ci("a\x1f25\x1f-1\x1eb", 25, -1))
 	is.True(!MatchesLegacyHash(weird, legacyHashColumnSet(weird)))
 	is.True(MatchesLegacyHash(cols(ci("a", 25, -1)), legacyHashColumnSet(cols(ci("a", 25, -1)))))
-}
-
-func Test_ReplaceLastSchemaHash(t *testing.T) {
-	is := is.New(t)
-	p := Position{SchemaHistory: SchemaHistories{"public.t": {{ColumnSetHash: "old1", FirstSeenLSN: "0/1"}, {ColumnSetHash: "old2", FirstSeenLSN: "0/2"}}}}
-	is.True(p.ReplaceLastSchemaHash("public.t", "new"))
-	is.Equal(p.SchemaHistory["public.t"][1], SchemaVersion{ColumnSetHash: "new", FirstSeenLSN: "0/2"})
-	is.Equal(p.SchemaHistory["public.t"][0].ColumnSetHash, "old1")
-	is.True(!p.ReplaceLastSchemaHash("public.none", "x"))
 }
