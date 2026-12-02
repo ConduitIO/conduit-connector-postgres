@@ -78,7 +78,11 @@ type CDCHandler struct {
 	recordBatchLock sync.Mutex
 
 	// out is a sending channel with batches of records.
-	out            chan<- []opencdc.Record
+	out chan<- []opencdc.Record
+	// stopCh is closed by Stop. It releases a flush that is blocked sending on
+	// out and ends the flush timer goroutine.
+	stopCh         chan struct{}
+	stopOnce       sync.Once
 	lastTXLSN      pglogrepl.LSN
 	withAvroSchema bool
 	keySchemas     map[string]cschema.Schema
@@ -297,6 +301,7 @@ func NewCDCHandler(
 		relationSet:       rs,
 		recordBatch:       make([]opencdc.Record, 0, batchSize),
 		out:               out,
+		stopCh:            make(chan struct{}),
 		withAvroSchema:    withAvroSchema,
 		keySchemas:        make(map[string]cschema.Schema),
 		payloadSchemas:    make(map[string]cschema.Schema),
@@ -331,10 +336,20 @@ func (h *CDCHandler) scheduleFlushing(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.stopCh:
+			return
 		case <-ticker.C:
 			h.flush(ctx)
 		}
 	}
+}
+
+// Stop releases every flush that is blocked sending on the output channel and
+// stops the flush timer. Records not yet handed to the consumer are not sent,
+// and nothing is acked, so they are redelivered from the slot after a restart
+// (at-least-once). Safe to call more than once and from any goroutine.
+func (h *CDCHandler) Stop() {
+	h.stopOnce.Do(func() { close(h.stopCh) })
 }
 
 func (h *CDCHandler) flush(ctx context.Context) {
@@ -351,6 +366,10 @@ func (h *CDCHandler) flush(ctx context.Context) {
 			Err(ctx.Err()).
 			Int("records", len(h.recordBatch)).
 			Msg("CDCHandler flushing records cancelled")
+	case <-h.stopCh:
+		// Teardown began and nobody reads out any more. The batch stays in
+		// recordBatch, never sent and never acked, so its records are
+		// redelivered from the last acked position after a restart.
 	case h.out <- h.recordBatch:
 		sdk.Logger(ctx).Debug().
 			Int("records", len(h.recordBatch)).

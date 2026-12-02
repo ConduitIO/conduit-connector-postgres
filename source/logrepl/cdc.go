@@ -882,6 +882,14 @@ func (i *CDCIterator) Ack(ctx context.Context, sdkPos opencdc.Position) error {
 func (i *CDCIterator) Teardown(ctx context.Context) error {
 	if i.handler != nil {
 		i.handler.stopMarkerWarning()
+		// Invariant 7: graceful shutdown must not wait on a consumer that
+		// stopped reading. A flush blocked sending on the batch channel holds
+		// recordBatchLock, which the subscription goroutine (Handle) needs, so
+		// sub.Teardown below would wait for Run until ctx expired. Records
+		// still in the handler were never delivered or acked (invariant 1),
+		// so they replay from the slot (invariant 3).
+		// guard: logrepl-teardown-releases-flush tests=^TestCDCIterator_Teardown_ReleasesBlockedFlush$
+		i.handler.Stop()
 	}
 	if i.sub != nil {
 		return i.sub.Teardown(ctx)
