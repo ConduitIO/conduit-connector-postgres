@@ -83,7 +83,7 @@ DeVaris decided on 2026-11-30:
 - After a downgrade, every policy halts once per table, at its first insert, update or delete (even with no DDL), and
   each halt needs an approving restart.
   That cost is accepted: it is the fail-closed outcome. Alternatives 4 and 5 are not taken. The release notes carry it
-  as a one-way upgrade note naming the affected range: a downgrade to any release from v0.15.0 to v0.22.0 halts this
+  as a one-way upgrade note naming the affected range: a downgrade to any release from v0.15.0 to v0.23.1 halts this
   way. v0.14.x has no schema history and behaves as it does today.
 - Entries for tables removed from `tables` are not pruned in this change. Pruning is a separate change with its own
   drift argument for a table that is removed and then added back.
@@ -191,8 +191,8 @@ because `haltsOnDrift` always halts on `driftAcrossRestart`. A test pins this (s
 | anything else | unknown | no match, so `classifyDrift` returns `driftAcrossRestart`, which halts under every policy |
 
 `Matches` fails closed by construction, not by a refusal branch. It routes on length and then compares with exact
-string equality only: `==` against `ShortHashColumnSet` or `HashColumnSet`, or `MatchesLegacyHash`, which is also
-equality. Every route that does not match returns false, and there is no prefix, case-insensitive or partial
+string equality only: `==` against `ShortHashColumnSet` or `HashColumnSet`, or `MatchesLegacyHash`, unchanged, which
+refuses a column name holding the old separator bytes (0x1f, 0x1e) and then compares by equality. Every route that does not match returns false, and there is no prefix, case-insensitive or partial
 comparison. A stored value that is not the exact hash in one of the three forms can never match. That includes the
 16-character prefix of a column set's long hash stored in a 64-character slot, and a 64-character hash stored where
 a 16-character one is expected. Because there is no refusal branch to remove, `Matches` carries no `// guard:`
@@ -231,8 +231,9 @@ it from the in-memory map. The error code, `postgres.schema_drift.halt`, does no
 The light ack parser skips the `schema_history` value without decoding it, so a shorter value is just fewer bytes to
 skip. Its scanner already accepts an entry with `hash` and no `first_seen_lsn`, and it reads `version` as a plain
 number, so a version 6 position takes the light path today. No parser change is needed. The differential fuzz target
-gets version 6 seeds as regression seeds, so a later parser change cannot drop the shape unnoticed. #483 is on `main`
-only and in no release tag yet, so there is no released build that has #483 without version 6.
+gets version 6 seeds as regression seeds, so a later parser change cannot drop the shape unnoticed. #483 shipped in
+v0.23.0 and v0.23.1. Those builds write version 5 and have the light parser, whose scanner accepts the version 6 shape,
+so a downgrade to them stays on the light path and halts on drift as described above.
 
 ## Predicted sizes
 
@@ -345,9 +346,8 @@ Written first, each shown to fail without the change:
 - **Marker.** A drift decided right after a long-to-short replacement emits a marker whose ack arms the halt.
 - **Upgrade test.** Positions written by the last version 5 release are resumed by the version 6 build:
   - with no DDL: no drift, and the next position is version 6;
-  - with DDL while down: drift detected and the connector halts (under every policy), and the message gives the previous
-  shape's exact
-    first-seen LSN, not the new shape's;
+  - with DDL while down: drift detected and the connector halts (under every policy), and the message gives the
+    previous shape's exact first-seen LSN, not the new shape's;
   - with a `0/0` first-seen LSN in the input: the message omits the LSN clause;
   - with the shape reverted while down to an older entry of the history (stored `[A, B]`, live shape `A`): drift
     detected, under `halt` and `evolve`. It pins that normalization keeps the last entry;
@@ -356,24 +356,29 @@ Written first, each shown to fail without the change:
 - **Downgrade test.** A version 6 position resumed by the last version 5 release stops with
   `postgres.schema_drift.halt` at each table's first insert, with no DDL, under `halt` and under `evolve`. It is not
   silently accepted.
-  With two tables, it takes two approving restarts to resume.
+  With two tables, it takes two approving restarts to resume. It runs a version 6 position (`test/downgrade/`) on a
+  checkout of the `v0.23.1` tag: `make test-downgrade`, and the `downgrade` job in `test.yml`.
 - **#483 (regression, not fail-first).** The differential fuzz target `FuzzParseAckPosition` gets version 6 seeds, and
   a unit test asserts a version 6 position parses on the light path. Both pass on `main` today; they exist so a later
   parser change cannot drop the shape.
 - **ConduitIO/conduit `TestSource_AckBacklogPostgresPositionGrowth`.** It builds entries by hand in the version 5
   shape and asserts only growth today. It changes to build version 6 entries and to pin the version 6 sizes. It still
   asserts growth with the table count, because the history is still per table.
-- **guardmut.** This change adds no `// guard:` markers, and says why. guardmut mutates a guard by turning an `if`
-  condition into `false && (...)` or by skipping a call (`tools/guardmut`, `docs/guard-markers.md`). Neither shape
-  exists here:
-  - `Matches` is fail-closed by construction (exact equality on every route), so there is no refusal branch to
-    remove. The property test pins it.
-  - Removing the resume trim leaves the full history, which `classifyDrift` still reads correctly (it uses the last
-    entry). The risk is keeping the wrong entry, which the revert-while-down upgrade test catches.
+- **guardmut.** The new code adds no `// guard:` marker. A marker is for a refusal whose removal lets a record
+  through, and guardmut can only turn an `if` condition into `false && (...)` or skip a call
+  (`tools/guardmut`, `docs/guard-markers.md`). None of the new code is a refusal of that kind:
+  - `Matches` routes on length and compares by exact equality, so every route that does not match returns false. A
+    mutant can only make it stricter, which halts. The property test pins it.
+  - The resume trim is a wrong-value risk, not a missing refusal: removing it leaves the full history, which
+    `classifyDrift` still reads correctly (it uses the last entry). The risk is keeping the wrong entry, which the
+    revert-while-down upgrade test catches.
   - Clearing `FirstSeenLSN` is a size property. The Normalization test checks it.
 
-  The one existing guard on this path, `logrepl-ack-parses-history-for-pending-marker` (#483), keeps its marker and
-  named test, and the implementation PR must keep it killed by guardmut.
+  The follow-up the design review asked for is marked: `MatchesLegacyHash`'s refusal of names that hold an old separator
+  byte (`position-legacy-hash-refuses-separator-names`). It sits in `source/position`, so the implementation PR adds that
+  directory to `make guardmut`'s `-dirs` and the name to `.github/guardmut-guards.txt`.
+  The existing guard `logrepl-ack-parses-history-for-pending-marker` (#483) keeps its marker and named test, and
+  stays killed by guardmut.
 
 ## Acceptance gate
 

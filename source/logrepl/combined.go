@@ -135,18 +135,23 @@ type Config struct {
 // (docs/design-documents/20261129-funnel-flush-on-idle-and-the-ack-floor.md).
 //
 // Memory bound: a full batch is 8192 opencdc.Records. The position dominates
-// on multi-table sources, because every CDC position carries the SchemaHistory
-// of every captured table (ConduitIO/conduit-connector-postgres#482). The
-// position alone is 7,566 B at 50 tables (ConduitIO/conduit's
-// TestSource_AckBacklogPostgresPositionGrowth); with the rest of the record it
-// is about 2KB per record at one table and about 9.5KB at 50 tables. One batch
-// is therefore ~16MB at one table and ~78MB at 50 tables, against ~2MB and
-// ~10MB at 1000. While flush blocks on h.out it holds a full batch, the output
-// channel holds one more and the engine holds the one it is reading: up to
-// ~48MB per pipeline at one table, ~230MB at 50 tables and ~750MB at 200
-// tables (~28MB at 50 tables at 1000).
-// #482 (design in #484) removes the per-position SchemaHistory and brings the
-// multi-table figure back to the one-table one.
+// on multi-table sources, because every CDC position carries one entry per
+// captured table in its SchemaHistory (ConduitIO/conduit-connector-postgres#482).
+// Since position version 6 that entry is a 16-character hash with no
+// first_seen_lsn, so the position is 137 B at one table and 3,616 B at 50
+// tables with the 38-character names of ConduitIO/conduit's
+// TestSource_AckBacklogPostgresPositionGrowth (7,566 B before), pinned by
+// position.Test_ToSDKPosition_V6Format. It still grows with the table count.
+// With the rest of the record (about 1.9KB) that is about 2KB per record at one
+// table and about 5.5KB at 50 tables. One batch is therefore ~16MB at one table
+// and ~45MB at 50 tables, against ~2MB and ~5.5MB at 1000. While flush blocks on
+// h.out it holds a full batch, the output channel holds one more and the engine
+// holds the one it is reading: up to ~48MB per pipeline at one table, ~135MB at
+// 50 tables and ~400MB at 200 tables (~16MB at 50 tables at 1000). The 50-table
+// and 200-table figures are computed from the pinned position sizes, not
+// measured; the benchi multi-table arms (ConduitIO/conduit#3449) measure them.
+// A position resumed from an earlier release keeps its long entries until each
+// table's shape is seen again, so the first run after an upgrade can hold more.
 // Latency bound: a partial batch is flushed by the handler's 1s flush timer
 // (CDCHandler.flushInterval), so a sparse stream is delayed at most ~1s, as at
 // 1000. What changes is the band between: a stream of 1,000 to 8,192 records/s
