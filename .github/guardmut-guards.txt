@@ -29,3 +29,4 @@ logrepl-teardown-releases-flush
 logrepl-transient-check-refused
 logrepl-verifyheld-limit
 position-legacy-hash-refuses-separator-names
+position-lsn-noncanonical-falls-back

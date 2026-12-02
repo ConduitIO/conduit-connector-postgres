@@ -303,7 +303,7 @@ func (p Position) LSN() (pglogrepl.LSN, error) {
 		return 0, nil
 	}
 
-	lsn, err := pglogrepl.ParseLSN(p.LastLSN)
+	lsn, err := ParseLSN(p.LastLSN)
 	if err != nil {
 		return 0, err
 	}
@@ -318,7 +318,7 @@ func (p Position) TxCommit() (pglogrepl.LSN, error) {
 	if p.TxCommitLSN == "" {
 		return 0, nil
 	}
-	lsn, err := pglogrepl.ParseLSN(p.TxCommitLSN)
+	lsn, err := ParseLSN(p.TxCommitLSN)
 	if err != nil {
 		return 0, fmt.Errorf("failed to parse tx commit LSN: %w", err)
 	}
