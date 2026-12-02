@@ -125,7 +125,8 @@ for no gain. It has two costs:
   table and about 3.6 KB at 50 tables with 38-character table names (less
   with shorter names). A record is about 2 KB at 1 table and about 5.5 KB at
   50 tables. A pipeline can hold three full batches at once: about 48 MB at 1
-  table, 135 MB at 50 tables and 400 MB at 200 tables. Positions written by
+  table, 135 MB at 50 tables and 400 MB at 200 tables. These figures are
+  computed from the pinned version 6 position sizes, not measured. Positions written by
   earlier releases carry a longer history until each table has been seen
   again, so the first run after an upgrade can be larger.
 

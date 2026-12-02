@@ -290,6 +290,29 @@ func Test_CompactHistory_OneHashForm_Replayed(t *testing.T) {
 	}
 }
 
+// Test_SeenShape_LongStoredHash: the first run after an upgrade holds the long
+// hash of a version 5 position. The resumed stream sends Relation(A), then
+// Relation(A plus a column), before the table's first change. seenShape must
+// find A by matching the long hash against the shapes seen, so evolve gets the
+// exact diff and accepts the additive change. If the long-hash match is removed
+// the lookup misses and the change reads as driftAcrossRestart, which halts.
+func Test_SeenShape_LongStoredHash(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	h, out := newTwoTableHandler(t, goldenPosition(t, "v0.23.1-cdc-two-tables.json"), SchemaDriftPolicyEvolve)
+
+	_, err := h.Handle(ctx, ordersRel(ordersShape), 0)
+	is.NoErr(err)
+	added := append(ordersShape[:3:3], relCol("note", 25, -1))
+	_, err = h.Handle(ctx, ordersRel(added), 0)
+	is.NoErr(err)
+	_, err = h.Handle(ctx, &pglogrepl.InsertMessage{RelationID: ordersID, Tuple: tuple(txt("1"), txt("c"), txt("12.50"), txt("n"))}, 6000)
+	is.NoErr(err)
+
+	is.Equal(len(markersIn(drainBatches(out))), 0)
+	is.True(!h.driftMarkerPending())
+}
+
 // Test_Upgrade_V0231 resumes the positions the v0.23.1 release wrote. Every
 // case runs under halt and evolve: a drift across a restart halts under both.
 func Test_Upgrade_V0231(t *testing.T) {
