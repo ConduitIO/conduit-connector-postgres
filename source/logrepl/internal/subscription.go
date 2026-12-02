@@ -472,6 +472,10 @@ func (s *Subscription) listen(ctx context.Context) error {
 	close(s.ready)
 	nextStatusUpdateAt := time.Now().Add(s.StatusTimeout)
 
+	// One deadline context per status interval, released on every way out.
+	wd := newDeadlineCtx(ctx)
+	defer wd.close()
+
 	for {
 		if time.Now().After(nextStatusUpdateAt) {
 			err := s.sendStandbyStatusUpdate(ctx)
@@ -482,7 +486,7 @@ func (s *Subscription) listen(ctx context.Context) error {
 			nextStatusUpdateAt = time.Now().Add(s.StatusTimeout)
 		}
 
-		msg, err := s.receiveMessage(ctx, nextStatusUpdateAt)
+		msg, err := s.receiveMessage(ctx, wd, nextStatusUpdateAt)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				if ctx.Err() != nil {
@@ -1104,9 +1108,15 @@ func maxLSN(first pglogrepl.LSN, rest ...pglogrepl.LSN) pglogrepl.LSN {
 // receiveMessage tries to receive a message from the replication stream. If the
 // deadline is reached before a message is received it returns
 // context.DeadlineExceeded.
-func (s *Subscription) receiveMessage(ctx context.Context, deadline time.Time) (pgproto3.BackendMessage, error) {
-	wctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
+//
+// wd carries the deadline context from one call to the next. pgconn needs a
+// context with a deadline to time a receive out, and building one per message
+// (context.WithDeadline arms a timer and registers with the parent; cancelling
+// it stops the timer) cost about a tenth of the read loop's time in the
+// parity profile. listen moves the deadline only once per status interval,
+// so one context serves every receive of the interval.
+func (s *Subscription) receiveMessage(ctx context.Context, wd *deadlineCtx, deadline time.Time) (pgproto3.BackendMessage, error) {
+	wctx := wd.get(deadline)
 
 	sdk.Logger(ctx).Trace().Msg("receiving message")
 	pgConn, err := s.pgConn()
@@ -1119,6 +1129,53 @@ func (s *Subscription) receiveMessage(ctx context.Context, deadline time.Time) (
 	}
 	return msg, nil
 }
+
+// deadlineCtx hands out one context per deadline, derived from one parent, so a
+// loop that receives many messages against the same deadline builds the
+// context once. It is not safe for concurrent use; the receive loop owns it.
+//
+// get never returns a context that is already done: a context that expired
+// or was cancelled is replaced by a fresh one, which is exactly what a
+// per-call context.WithDeadline would have been. When the parent is done or
+// the deadline has passed, that fresh context is done as well, and the
+// receive fails at once with the parent's error or context.DeadlineExceeded,
+// as it always did; reuse changes the cost of a receive, not its outcome.
+type deadlineCtx struct {
+	parent   context.Context //nolint:containedctx // the one parent every cached context derives from
+	deadline time.Time
+	ctx      context.Context //nolint:containedctx // reused across receives, see get
+	cancel   context.CancelFunc
+}
+
+// newDeadlineCtx returns a deadlineCtx whose contexts derive from parent.
+// Call close when done with it.
+func newDeadlineCtx(parent context.Context) *deadlineCtx {
+	return &deadlineCtx{parent: parent}
+}
+
+// get returns a context derived from the parent that is done at deadline.
+func (d *deadlineCtx) get(deadline time.Time) context.Context {
+	// A done context is never handed out for reuse: it is replaced, so the
+	// receive that follows starts from the same state a per-call context gave.
+	if d.ctx != nil && d.deadline.Equal(deadline) && d.ctx.Err() == nil {
+		return d.ctx
+	}
+	d.release()
+	d.deadline = deadline
+	d.ctx, d.cancel = context.WithDeadline(d.parent, deadline)
+	return d.ctx
+}
+
+// release cancels the cached context, which stops its timer.
+func (d *deadlineCtx) release() {
+	if d.cancel != nil {
+		d.cancel()
+	}
+	d.ctx, d.cancel = nil, nil
+}
+
+// close releases the cached context. Safe to call more than once.
+func (d *deadlineCtx) close() { d.release() }
 
 // doneReplication performs the replication closing tasks on completition and
 // closes the done channel. If any errors are encountered, will be available through Err().
