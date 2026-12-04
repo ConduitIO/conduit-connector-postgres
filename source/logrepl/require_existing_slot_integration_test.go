@@ -153,3 +153,62 @@ func TestRequireExistingSlot_AllowWALGapDoesNotOverride(t *testing.T) {
 	slots, _ := countSlotAndPublication(ctx, t, pool, table)
 	is.Equal(slots, 0)
 }
+
+// slotMismatchOpen opens the iterator on the name of a slot that is not this
+// connector's, with and without logrepl.requireExistingSlot, and checks the
+// refusal and that it created nothing.
+func slotMismatchOpen(ctx context.Context, t *testing.T, pool *pgxpool.Pool, table string) {
+	t.Helper()
+	for _, require := range []bool{false, true} {
+		c := slotGapConfig(table, nil, false)
+		c.RequireExistingSlot = require
+		it, err := NewCombinedIterator(ctx, pool, c)
+		if err == nil {
+			_ = it.Teardown(ctx)
+			t.Fatalf("SILENT START on a slot that is not a pgoutput slot of this database (requireExistingSlot=%v)", require)
+		}
+		if got := CodeOf(err); got != CodeSlotMismatch {
+			t.Fatalf("requireExistingSlot=%v: code %q, want %q: %v", require, got, CodeSlotMismatch, err)
+		}
+		_, pubs := countSlotAndPublication(ctx, t, pool, table)
+		if pubs != 0 {
+			t.Fatalf("the refusal created a publication")
+		}
+	}
+}
+
+func dropSlotLater(t *testing.T, pool *pgxpool.Pool, name string) {
+	t.Helper()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name=$1", name)
+	})
+}
+
+// A logical slot of another plugin has the configured name.
+func TestSlotMismatch_WrongPlugin(t *testing.T) {
+	ctx, pool, table := requireExistingSetup(t)
+	_, err := pool.Exec(ctx, "SELECT pg_create_logical_replication_slot($1, 'test_decoding')", table)
+	is.New(t).NoErr(err)
+	dropSlotLater(t, pool, table)
+	slotMismatchOpen(ctx, t, pool, table)
+}
+
+// A pgoutput slot of another database has the configured name. The other
+// database is meroxadb_sqlascii, which the test stack already has.
+func TestSlotMismatch_OtherDatabase(t *testing.T) {
+	ctx, pool, table := requireExistingSetup(t)
+	other := test.ConnectPool(ctx, t, test.SQLASCIIRepmgrConnString)
+	_, err := other.Exec(ctx, "SELECT pg_create_logical_replication_slot($1, 'pgoutput')", table)
+	is.New(t).NoErr(err)
+	dropSlotLater(t, other, table)
+	slotMismatchOpen(ctx, t, pool, table)
+}
+
+// A physical slot has the configured name.
+func TestSlotMismatch_PhysicalSlot(t *testing.T) {
+	ctx, pool, table := requireExistingSetup(t)
+	_, err := pool.Exec(ctx, "SELECT pg_create_physical_replication_slot($1)", table)
+	is.New(t).NoErr(err)
+	dropSlotLater(t, pool, table)
+	slotMismatchOpen(ctx, t, pool, table)
+}

@@ -207,6 +207,9 @@ There is no saved position yet, so the checks above do not apply. Set
 `logrepl.requireExistingSlot: true` and the connector refuses to create either:
 a missing slot stops the start with `postgres.source.slot_missing`, a missing
 publication with `postgres.source.publication_missing`, and nothing is created.
+A slot of that name that is not a logical pgoutput slot of this database (another
+plugin, another database, or a physical slot) is refused with
+`postgres.source.slot_mismatch` on every start, with or without the setting.
 It cannot be combined with `logrepl.allowWALGap` (the pair is rejected at
 validation). A connector version that does not know the setting rejects it as
 an unrecognized parameter (v0.24.1 does), so a downgraded pipeline fails to start

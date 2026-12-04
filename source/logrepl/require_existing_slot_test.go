@@ -75,3 +75,35 @@ func TestSlotMissingAndPublicationMissing_Messages(t *testing.T) {
 	}
 	is.Equal(CodeOf(pub), CodePublicationMissing)
 }
+
+// Every way an existing slot can be the wrong one is refused with
+// postgres.source.slot_mismatch, and the right one is not.
+func TestSlotMismatch_Table(t *testing.T) {
+	for name, tc := range map[string]struct {
+		h    internal.SlotHealth
+		want string // substring of the message, "" for no refusal
+	}{
+		"logical pgoutput, same database": {internal.SlotHealth{SlotType: "logical", Plugin: "pgoutput", Database: "db", CurrentDatabase: "db"}, ""},
+		"other plugin":                    {internal.SlotHealth{SlotType: "logical", Plugin: "test_decoding", Database: "db", CurrentDatabase: "db"}, `plugin "test_decoding"`},
+		"other database":                  {internal.SlotHealth{SlotType: "logical", Plugin: "pgoutput", Database: "other", CurrentDatabase: "db"}, `database "other"`},
+		"physical":                        {internal.SlotHealth{SlotType: "physical", CurrentDatabase: "db"}, "a physical slot"},
+		"plugin and database both wrong":  {internal.SlotHealth{SlotType: "logical", Plugin: "wal2json", Database: "other", CurrentDatabase: "db"}, `plugin "wal2json"`},
+		"empty type is not logical":       {internal.SlotHealth{CurrentDatabase: "db"}, "slot"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			err := slotMismatch("myslot", tc.h)
+			if tc.want == "" {
+				is.True(err == nil)
+				return
+			}
+			is.True(err != nil)
+			is.Equal(err.Code, CodeSlotMismatch)
+			msg := err.Error()
+			is.True(strings.HasPrefix(msg, "postgres.source.slot_mismatch: "))
+			for _, want := range []string{tc.want, `"myslot"`, "(logrepl.slotName)", "Fix:", "pgoutput"} {
+				is.True(strings.Contains(msg, want))
+			}
+		})
+	}
+}
