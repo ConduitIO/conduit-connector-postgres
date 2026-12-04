@@ -58,6 +58,16 @@ type SlotHealth struct {
 	// InvalidationReason is invalidation_reason (Postgres 17+), "" when unset
 	// or not available on this server.
 	InvalidationReason string
+	// Plugin is the slot's output plugin ("" for a physical slot).
+	Plugin string
+	// SlotType is "logical" or "physical".
+	SlotType string
+	// Database is the database a logical slot belongs to ("" for a physical
+	// slot).
+	Database string
+	// CurrentDatabase is current_database() of the connection that read the
+	// slot, the database this connector streams from.
+	CurrentDatabase string
 }
 
 // Invalidated reports whether the slot can no longer be streamed from.
@@ -83,9 +93,10 @@ func ReadSlotHealth(ctx context.Context, conn *pgxpool.Pool, name string) (SlotH
 		reason = "invalidation_reason"
 	}
 	var h SlotHealth
-	var ws, ir *string
+	var ws, ir, plugin, database *string
 	err := conn.QueryRow(ctx,
-		"SELECT "+walStatus+", "+reason+" FROM pg_replication_slots WHERE slot_name=$1", name).Scan(&ws, &ir)
+		"SELECT "+walStatus+", "+reason+", plugin, slot_type, database, current_database() FROM pg_replication_slots WHERE slot_name=$1", name).
+		Scan(&ws, &ir, &plugin, &h.SlotType, &database, &h.CurrentDatabase)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SlotHealth{}, fmt.Errorf("%s: %w", name, ErrMissingSlot)
 	}
@@ -97,6 +108,12 @@ func ReadSlotHealth(ctx context.Context, conn *pgxpool.Pool, name string) (SlotH
 	}
 	if ir != nil {
 		h.InvalidationReason = *ir
+	}
+	if plugin != nil {
+		h.Plugin = *plugin
+	}
+	if database != nil {
+		h.Database = *database
 	}
 	return h, nil
 }

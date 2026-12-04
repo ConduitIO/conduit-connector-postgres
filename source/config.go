@@ -103,6 +103,21 @@ type Config struct {
 	// pipeline has resumed.
 	LogreplAllowWALGap bool `json:"logrepl.allowWALGap" default:"false"`
 
+	// LogreplRequireExistingSlot makes the connector refuse to create the
+	// replication slot or the publication: both must already exist when it
+	// starts, and a missing one stops the start with
+	// `postgres.source.slot_missing` or `postgres.source.publication_missing`
+	// instead of being created at the current WAL. Without it, a pipeline that
+	// has no saved position creates both on its first start, which is what
+	// you want for a new pipeline and a silent loss for a pipeline whose slot
+	// and publication were created for it by something else (for example
+	// `conduit migrate kafka-connect --cutover`) and have since gone. A
+	// pipeline with a saved position already refuses a missing slot
+	// (`postgres.source.slot_wal_gap`); this setting adds the refusal for the
+	// one state that has no position yet. It cannot be combined with
+	// `logrepl.allowWALGap`, which asks for the opposite.
+	LogreplRequireExistingSlot bool `json:"logrepl.requireExistingSlot" default:"false"`
+
 	// LogreplSlotIdentityCheckTimeout bounds the replication slot identity
 	// check at start (#442), which reads the slot without consuming it to
 	// find the connector's identity beacon. It decodes from the slot's
@@ -203,6 +218,26 @@ func (c *Config) ValidateImport() error {
 	return nil
 }
 
+// CodeRequireExistingSlotConflict is the stable code of the refusal to start
+// with both logrepl.requireExistingSlot and logrepl.allowWALGap set.
+const CodeRequireExistingSlotConflict = "postgres.source.require_existing_slot_conflict"
+
+// ValidateRequireExistingSlot refuses a configuration in which two settings
+// ask for opposite things. allowWALGap accepts a slot created again at the
+// current WAL; requireExistingSlot refuses to create one. Taking either
+// silently would be a guess about which one the operator meant (invariant 3),
+// so it is an error. The check is in Validate, so a pipeline never starts
+// with it.
+func (c *Config) ValidateRequireExistingSlot() error {
+	if c.LogreplRequireExistingSlot && c.LogreplAllowWALGap {
+		return fmt.Errorf("%s: logrepl.requireExistingSlot and logrepl.allowWALGap are both true "+
+			"(logrepl.requireExistingSlot). Fix: remove one. requireExistingSlot refuses to create a replication slot, "+
+			"allowWALGap accepts a slot created again at the current WAL, so no start can satisfy both",
+			CodeRequireExistingSlotConflict)
+	}
+	return nil
+}
+
 // Validate validates the provided config values.
 func (c *Config) Validate(ctx context.Context) error {
 	var errs []error
@@ -223,6 +258,10 @@ func (c *Config) Validate(ctx context.Context) error {
 	}
 
 	if err := c.ValidateImport(); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := c.ValidateRequireExistingSlot(); err != nil {
 		errs = append(errs, err)
 	}
 

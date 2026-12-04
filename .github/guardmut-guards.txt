@@ -25,7 +25,11 @@ logrepl-json-halt-old-row
 logrepl-json-no-before-unnamed
 logrepl-json-raw-named
 logrepl-newcdc-stops-handler
+logrepl-require-existing-publication
+logrepl-require-existing-slot-refuses
 logrepl-slot-invalidated-refused
+logrepl-slot-kind-refused
+logrepl-slot-mismatch-refused
 logrepl-teardown-releases-flush
 logrepl-transient-check-refused
 logrepl-verifyheld-limit

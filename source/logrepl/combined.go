@@ -90,6 +90,9 @@ type Config struct {
 	// AllowWALGap accepts the data loss of resuming from a saved position on a
 	// replication slot that no longer exists (see checkSlotCoversPosition).
 	AllowWALGap bool
+	// RequireExistingSlot refuses to create the replication slot or the
+	// publication (see CDCConfig.RequireExistingSlot).
+	RequireExistingSlot bool
 	// IdentityCheckTimeout and BeaconFailureTimeout tune the slot identity
 	// (#442); zero means the default. See CDCConfig.
 	IdentityCheckTimeout time.Duration
@@ -375,6 +378,7 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		SchemaDriftPolicy:    c.conf.SchemaDriftPolicy,
 		Import:               c.conf.Import,
 		AllowWALGap:          c.conf.AllowWALGap,
+		RequireExistingSlot:  c.conf.RequireExistingSlot,
 		IdentityCheckTimeout: c.conf.IdentityCheckTimeout,
 		BeaconFailureTimeout: c.conf.BeaconFailureTimeout,
 		JSON:                 c.conf.JSON,

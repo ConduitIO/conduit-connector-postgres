@@ -38,6 +38,31 @@ const (
 	// because it applies to a fresh start too; logrepl.allowWALGap does not
 	// apply.
 	CodeSlotInvalidated Code = "postgres.source.slot_invalidated"
+	// CodeSlotMismatch: a slot with the configured name exists, but it is not a
+	// logical pgoutput slot of the database this connector reads. Postgres
+	// would reject the stream with an uncoded error (or a wrong-database one);
+	// the code says which setting to change.
+	CodeSlotMismatch Code = "postgres.source.slot_mismatch"
+	// CodeSlotMissing: logrepl.requireExistingSlot is set and the pipeline has
+	// no saved position (with one, the refusal is CodeSlotWALGap), but the
+	// replication slot does not exist. Starting would create it at the
+	// current WAL, silently skipping every change since the one it was meant
+	// to cover.
+	CodeSlotMissing Code = "postgres.source.slot_missing"
+	// CodePublicationMissing: logrepl.requireExistingSlot is set and the
+	// publication does not exist. Creating it after the slot would make
+	// pgoutput skip its tables' earlier WAL.
+	CodePublicationMissing Code = "postgres.source.publication_missing"
+)
+
+// publicationNamePath is the config path of the publication setting.
+const publicationNamePath = "logrepl.publicationName"
+
+// pgoutputPlugin is the only output plugin this connector streams from.
+const (
+	pgoutputPlugin = "pgoutput"
+	// slotTypeLogical is pg_replication_slots.slot_type of a logical slot.
+	slotTypeLogical = "logical"
 )
 
 // slotNamePath is the config path of the slot setting, which slot errors point at.
@@ -95,6 +120,63 @@ func newSlotGapError(slot string, p slotGapPositions) *SlotError {
 	}
 }
 
+func newSlotMismatchError(slot, found, want string) *SlotError {
+	return &SlotError{
+		Code: CodeSlotMismatch,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q exists but is %s, and this connector needs %s. "+
+			"A slot of another plugin or another database cannot be streamed from, and it is not the slot a position of this pipeline was taken from", slot, found, want),
+		Fix: "Set logrepl.slotName to the slot created for this pipeline. If the slot belongs to something else, leave it alone: " +
+			"choose another name and let the connector create its own slot. Drop the slot only if you are sure nothing uses it " +
+			"(`SELECT pg_drop_replication_slot('" + slot + "')`)",
+	}
+}
+
+// slotMismatch returns the refusal for an existing slot that is not a logical
+// pgoutput slot of the connector's database, or nil. A pure function of what
+// pg_replication_slots says, so the table test pins every case.
+func slotMismatch(slot string, h internal.SlotHealth) *SlotError {
+	want := fmt.Sprintf("a %s %s slot of database %q", slotTypeLogical, pgoutputPlugin, h.CurrentDatabase)
+	// Invariant 3: a slot of another kind is never taken for this pipeline's.
+	// guard: logrepl-slot-kind-refused tests=^TestSlotMismatch_Table$
+	if h.SlotType != slotTypeLogical {
+		return newSlotMismatchError(slot, fmt.Sprintf("a %s slot", h.SlotType), want)
+	}
+	if h.Plugin != pgoutputPlugin {
+		return newSlotMismatchError(slot, fmt.Sprintf("a %s slot of plugin %q", slotTypeLogical, h.Plugin), want)
+	}
+	if h.Database != h.CurrentDatabase {
+		return newSlotMismatchError(slot, fmt.Sprintf("a slot of database %q", h.Database), want)
+	}
+	return nil
+}
+
+func newSlotMissingError(slot string, start string) *SlotError {
+	return &SlotError{
+		Code: CodeSlotMissing,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q does not exist and logrepl.requireExistingSlot is true, so the connector will not create it. "+
+			"A new slot would start at WAL %s and every change before that would be skipped. "+
+			"Common causes: the slot was dropped by hand or by logrepl.autoCleanup, the pipeline points at a different database "+
+			"than the one the slot was created on, or logrepl.slotName was changed", slot, start),
+		Fix: "If you changed logrepl.slotName, set it back. If the slot was created for this pipeline by `conduit migrate kafka-connect --cutover`, " +
+			"the cutover has to be redone, because the changes since its start are no longer held. If this is a new pipeline " +
+			"that should create its own slot, remove logrepl.requireExistingSlot",
+	}
+}
+
+func newPublicationMissingError(publication string) *SlotError {
+	return &SlotError{
+		Code: CodePublicationMissing,
+		Path: publicationNamePath,
+		Message: fmt.Sprintf("publication %q does not exist and logrepl.requireExistingSlot is true, so the connector will not create it. "+
+			"A publication created after the slot makes pgoutput skip the earlier WAL of its tables", publication),
+		Fix: "If you changed logrepl.publicationName, set it back. If the publication was created for this pipeline by " +
+			"`conduit migrate kafka-connect --cutover`, the cutover has to be redone. If this is a new pipeline that should create " +
+			"its own publication, remove logrepl.requireExistingSlot",
+	}
+}
+
 func newSlotInvalidatedError(slot string, h internal.SlotHealth) *SlotError {
 	detail := "wal_status=" + h.WALStatus
 	if h.InvalidationReason != "" {
@@ -117,6 +199,47 @@ func newSlotInvalidatedError(slot string, h internal.SlotHealth) *SlotError {
 // which implies a slot that still covers it.
 func hasSavedPosition(c CDCConfig) bool {
 	return c.StartPosition.ImpliesSlot() || c.LSN != 0 || c.TxCommitLSN != 0
+}
+
+// missingSlotDecision is what a start does when the replication slot does not
+// exist.
+type missingSlotDecision int
+
+const (
+	// missingSlotCreate: a new slot is wanted. A fresh start, or a start that
+	// accepted the gap with logrepl.allowWALGap.
+	missingSlotCreate missingSlotDecision = iota
+	// missingSlotRefuseGap: the pipeline has a saved position the slot should
+	// cover (CodeSlotWALGap).
+	missingSlotRefuseGap
+	// missingSlotRefuseRequired: no saved position, but logrepl.requireExistingSlot
+	// says the slot had to exist already (CodeSlotMissing).
+	missingSlotRefuseRequired
+)
+
+// decideMissingSlot is the one place that says whether a start may create a
+// missing slot. checkSlot (the friendly refusal before anything is created),
+// subscriptionOpener (whether CREATE_REPLICATION_SLOT can be issued at all)
+// and subscriptionError (the code for a slot that vanished after the check)
+// all read it, so they cannot disagree.
+func decideMissingSlot(c CDCConfig) missingSlotDecision {
+	saved := hasSavedPosition(c)
+	// Invariant 3: a pipeline whose slot was created for it by something else
+	// has no position until its first ack, and a fresh start creates the slot
+	// at the current WAL, so a slot that went missing in between would skip
+	// everything since. logrepl.allowWALGap does not override this; the two
+	// settings are refused together in source.Config.Validate.
+	// guard: logrepl-require-existing-slot-refuses tests=^TestDecideMissingSlot_
+	if c.RequireExistingSlot {
+		if saved {
+			return missingSlotRefuseGap
+		}
+		return missingSlotRefuseRequired
+	}
+	if saved && !c.AllowWALGap {
+		return missingSlotRefuseGap
+	}
+	return missingSlotCreate
 }
 
 // checkSlot refuses to start on a slot that cannot be used.
@@ -146,6 +269,13 @@ func checkSlot(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
 	health, err := internal.ReadSlotHealth(ctx, pool, c.SlotName)
 	switch {
 	case err == nil:
+		// A slot of the wrong plugin, kind or database is refused before its
+		// health is looked at: its wal_status says nothing about whether this
+		// connector can use it.
+		// guard: logrepl-slot-mismatch-refused tests=^TestSlotMismatch_(WrongPlugin|OtherDatabase|PhysicalSlot)$
+		if mm := slotMismatch(c.SlotName, health); mm != nil {
+			return mm
+		}
 		// guard: logrepl-slot-invalidated-refused tests=InvalidatedSlot env=CONDUIT_PG_SLOT_INVALIDATION=1
 		if health.Invalidated() {
 			return newSlotInvalidatedError(c.SlotName, health)
@@ -155,17 +285,19 @@ func checkSlot(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
 		return fmt.Errorf("failed to check replication slot %q: %w", c.SlotName, err)
 	}
 
-	if !hasSavedPosition(c) {
-		return nil // fresh start: a new slot is exactly what is wanted
-	}
-	if c.AllowWALGap {
-		// The DATA LOSS warning is logged by warnGapAccepted once the slot
-		// has actually been created (NewCDCIterator), not here: a slot that
-		// reappears between this read and the create loses nothing, and one
-		// that vanishes after this read is created without passing here.
+	switch decideMissingSlot(c) {
+	case missingSlotCreate:
+		// A fresh start (a new slot is exactly what is wanted) or an accepted
+		// gap. The DATA LOSS warning is logged by warnGapAccepted once the
+		// slot has actually been created (NewCDCIterator), not here: a slot
+		// that reappears between this read and the create loses nothing, and
+		// one that vanishes after this read is created without passing here.
 		return nil
+	case missingSlotRefuseRequired:
+		return newSlotMissingError(c.SlotName, currentWAL(ctx, pool))
+	default:
+		return newSlotGapError(c.SlotName, slotGapPositions{saved: describeSavedPosition(c), newSlotStart: currentWAL(ctx, pool)})
 	}
-	return newSlotGapError(c.SlotName, slotGapPositions{saved: describeSavedPosition(c), newSlotStart: currentWAL(ctx, pool)})
 }
 
 // warnGapAccepted logs the accepted data loss of logrepl.allowWALGap. It is
