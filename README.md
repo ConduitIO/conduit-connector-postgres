@@ -196,6 +196,22 @@ loss: the skipped changes are never delivered, and the connector logs a warning
 when it takes the setting. Remove it after the pipeline has resumed, or the next
 lost slot is accepted with a warning only.
 
+#### A pipeline whose slot was created for it
+
+A pipeline with no saved position creates its slot and publication on its first
+start, which is right for a new pipeline. It is wrong when something else created
+them for it, such as `conduit migrate kafka-connect --cutover`: the slot holds the
+changes since the cutover began, and if it is dropped before the pipeline has
+acked a record, a start would create a new one at the current WAL and skip them.
+There is no saved position yet, so the checks above do not apply. Set
+`logrepl.requireExistingSlot: true` and the connector refuses to create either:
+a missing slot stops the start with `postgres.source.slot_missing`, a missing
+publication with `postgres.source.publication_missing`, and nothing is created.
+It cannot be combined with `logrepl.allowWALGap` (the pair is rejected at
+validation). A connector version that does not know the setting rejects it as
+an unrecognized parameter (v0.24.1 does), so a downgraded pipeline fails to start
+rather than creating the slot.
+
 #### Resuming on a replication slot that was replaced
 
 A slot dropped and created again under the same name exists and is healthy, but it
@@ -1271,6 +1287,23 @@ pipelines:
           # Type: string
           # Required: no
           logrepl.publicationName: "conduitpub"
+          # LogreplRequireExistingSlot makes the connector refuse to create the
+          # replication slot or the publication: both must already exist when it
+          # starts, and a missing one stops the start with
+          # `postgres.source.slot_missing` or
+          # `postgres.source.publication_missing` instead of being created at
+          # the current WAL. Without it, a pipeline that has no saved position
+          # creates both on its first start, which is what you want for a new
+          # pipeline and a silent loss for a pipeline whose slot and publication
+          # were created for it by something else (for example `conduit migrate
+          # kafka-connect --cutover`) and have since gone. A pipeline with a
+          # saved position already refuses a missing slot
+          # (`postgres.source.slot_wal_gap`); this setting adds the refusal for
+          # the one state that has no position yet. It cannot be combined with
+          # `logrepl.allowWALGap`, which asks for the opposite.
+          # Type: bool
+          # Required: no
+          logrepl.requireExistingSlot: "false"
           # LogreplSchemaDriftPolicy determines how the connector handles schema
           # drift (a DDL that changes a table's shape during CDC; DBZ-3 B1): -
           # "halt" (default): emit a drift marker record, checkpoint before it,

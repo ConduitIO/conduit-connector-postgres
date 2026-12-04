@@ -68,6 +68,12 @@ type CDCConfig struct {
 	// AllowWALGap accepts the data loss of resuming from a saved position on
 	// a replication slot that had to be created again (see checkSlotCoversPosition).
 	AllowWALGap bool
+	// RequireExistingSlot refuses to create the replication slot or the
+	// publication: a missing one is a coded error (CodeSlotMissing,
+	// CodePublicationMissing), whether or not the pipeline has a saved
+	// position, and AllowWALGap does not override it. Set for pipelines whose
+	// slot and publication were created for them by something else.
+	RequireExistingSlot bool
 	// IdentityCheckTimeout bounds the slot identity check's peek (#442);
 	// zero means defaultIdentityCheckTimeout.
 	IdentityCheckTimeout time.Duration
@@ -264,10 +270,10 @@ func subscriptionOpener(c CDCConfig) func(context.Context, *pgxpool.Pool, string
 		// Import mode never creates the slot: a slot created now would start
 		// at the current WAL and miss everything since Debezium's offset.
 		newSub = internal.OpenSubscription
-	case hasSavedPosition(c) && !c.AllowWALGap:
-		// Invariant 3: a saved position never creates a slot. checkSlot
-		// already looked, but a slot dropped after that read must not be
-		// recreated at the current WAL either.
+	case decideMissingSlot(c) != missingSlotCreate:
+		// Invariant 3: a saved position, or logrepl.requireExistingSlot,
+		// never creates a slot. checkSlot already looked, but a slot dropped
+		// after that read must not be recreated at the current WAL either.
 		newSub = internal.OpenSubscription
 	}
 	return newSub
@@ -311,6 +317,10 @@ func subscriptionError(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, err
 			Message: fmt.Sprintf("replication slot %q does not exist (it was dropped after the preflight)", c.SlotName),
 			Fix:     "Go back to Debezium with the manual runbook, gated by `conduit migrate kafka-connect --check-rollback`, then redo the cutover. Import mode never creates a slot.",
 		}
+	}
+	if decideMissingSlot(c) == missingSlotRefuseRequired {
+		// The slot went away after checkSlot looked.
+		return newSlotMissingError(c.SlotName, currentWAL(ctx, pool))
 	}
 	return newSlotGapError(c.SlotName, slotGapPositions{saved: describeSavedPosition(c), newSlotStart: currentWAL(ctx, pool)})
 }
@@ -1002,6 +1012,19 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	return handler, nil
 }
 
+// requirePublication fails with CodePublicationMissing unless the publication
+// exists. It never creates it.
+func requirePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
+	var exists bool
+	if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", c.PublicationName).Scan(&exists); err != nil {
+		return fmt.Errorf("failed to check publication %q: %w", c.PublicationName, err)
+	}
+	if !exists {
+		return newPublicationMissingError(c.PublicationName)
+	}
+	return nil
+}
+
 // ensurePublication creates the publication for c.Tables unless it exists.
 // Import mode never creates the publication (#341 S16): one created after the
 // slot's start makes pgoutput skip the earlier WAL of its tables. The
@@ -1011,6 +1034,13 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
 	if c.Import != nil {
 		return nil
+	}
+	// Invariant 3: a publication created after the slot makes pgoutput skip
+	// its tables' earlier WAL, so with logrepl.requireExistingSlot a missing
+	// one is refused, never created.
+	// guard: logrepl-require-existing-publication tests=^TestRequireExistingSlot_PublicationMissing
+	if c.RequireExistingSlot {
+		return requirePublication(ctx, pool, c)
 	}
 	err := internal.CreatePublication(
 		ctx,
