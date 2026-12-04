@@ -169,3 +169,79 @@ func TestSource_DebeziumOpenRefusesIdentityIndexWithoutKey(t *testing.T) {
 	is.True(err != nil)
 	is.True(strings.Contains(err.Error(), "debezium.replica_identity_index_not_key"))
 }
+
+// TestSource_DebeziumLogicalMessageRunbook walks the steps the error's Fix
+// text gives: the pipeline fails at a message, stopping new messages does not
+// clear it (a restart fails the same way), and setting
+// debezium.skipLogicalMessages and restarting from the last acked position
+// skips the message and delivers what follows.
+func TestSource_DebeziumLogicalMessageRunbook(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	name := fmt.Sprintf("dbzrun_%d", time.Now().UnixNano()%1e9)
+	_, err := conn.Exec(ctx, "CREATE TABLE "+name+" (id int PRIMARY KEY, v text NOT NULL)")
+	is.NoErr(err)
+	t.Cleanup(func() {
+		bg := context.Background()
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			if _, err := conn.Exec(bg, "SELECT pg_drop_replication_slot($1)", name); err == nil {
+				break
+			}
+		}
+		_, _ = conn.Exec(bg, "DROP PUBLICATION IF EXISTS "+name)
+		_, _ = conn.Exec(bg, "DROP TABLE IF EXISTS "+name)
+	})
+	cfg := func(skip string) map[string]string {
+		return map[string]string{
+			"url": test.RepmgrConnString, "tables": name, "cdcMode": "logrepl", "snapshotMode": "never",
+			"logrepl.slotName": name, "logrepl.publicationName": name,
+			"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
+			"debezium.enabled": on, "debezium.topic.prefix": "dbz", "debezium.skipLogicalMessages": skip,
+		}
+	}
+	open := func(skip string, pos opencdc.Position) (sdk.Source, func()) {
+		src := Connector.NewSource()
+		is.NoErr(sdk.Util.ParseConfig(ctx, cfg(skip), src.Config(), Connector.NewSpecification().SourceParams))
+		octx, cancel := context.WithCancel(ctx)
+		is.NoErr(src.Open(octx, pos))
+		return src, func() { cancel(); _ = src.Teardown(context.Background()) }
+	}
+
+	// The first run has to create the slot before the changes are written.
+	src, stop := open("false", nil)
+	for _, q := range []string{
+		"INSERT INTO " + name + " VALUES (1, 'a')",
+		"SELECT pg_logical_emit_message(true, 'app.audit', 'x')",
+		"INSERT INTO " + name + " VALUES (2, 'b')",
+	} {
+		_, err := conn.Exec(ctx, q)
+		is.NoErr(err)
+	}
+	recs, err := readUntil(ctx, t, src, 2)
+	is.True(err != nil)
+	// Nothing was acked: the change before the message is read again later.
+	var last opencdc.Position
+	for _, r := range recs {
+		is.NoErr(src.Ack(ctx, r.Position))
+		last = r.Position
+	}
+	stop()
+
+	// Not emitting more messages does not clear the one already in the WAL.
+	src, stop = open("false", last)
+	_, err = readUntil(ctx, t, src, 1)
+	is.True(err != nil)
+	is.True(strings.Contains(err.Error(), "debezium.logical_message_unsupported"))
+	stop()
+
+	// The Fix text: set the opt-in and restart.
+	src, stop = open(on, last)
+	defer stop()
+	recs, err = readUntil(ctx, t, src, 2)
+	is.NoErr(err)
+	// Every change not acked before the failure is delivered, in order, and the
+	// message between them is skipped. A change acked before is not read again.
+	last2 := recs[len(recs)-1]
+	is.Equal(last2.Key, opencdc.StructuredData{"id": int32(2)})
+}

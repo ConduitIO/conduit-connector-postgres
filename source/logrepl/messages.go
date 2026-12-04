@@ -49,7 +49,7 @@ func (p *messagePolicy) handle(ctx context.Context, m *pglogrepl.LogicalDecoding
 		return &debezium.Error{Code: debezium.CodeLogicalMessageUnsupported,
 			Message: fmt.Sprintf("the database emitted a logical decoding message with prefix %q at LSN %s; Debezium writes it to its message topic and the Debezium mode of this connector cannot yet",
 				m.Prefix, m.LSN),
-			Fix: "Support for logical decoding messages arrives in a later release. Until then, stop emitting them (pg_logical_emit_message) while this pipeline runs, or set debezium.skipLogicalMessages: true to skip them, which loses them."}
+			Fix: "The message is already in the WAL, so restarting reads it again and fails the same way; stopping new messages does not clear it. To continue, set debezium.skipLogicalMessages: true on the source and restart: the message is skipped, logged with its prefix and LSN, and not delivered anywhere (it is lost). Writing these messages to the message topic comes in a later release."}
 	}
 	n := p.skipped.Add(1)
 	sdk.Logger(ctx).Warn().

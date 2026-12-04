@@ -969,9 +969,10 @@ What this version does:
   `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
   yet (planned for a later release). When the database emits one, the source
   stops with `debezium.logical_message_unsupported`, which names the message
-  prefix and its LSN, and a restart stops at the same message. Stop emitting
-  messages while the pipeline runs, or set `debezium.skipLogicalMessages: true`
-  to skip them. The opt-in loses them: each skipped message is logged at warn
+  prefix and its LSN. The message is already in the WAL, so a restart reads it
+  again and fails the same way, and stopping new messages does not clear it. To
+  continue, set `debezium.skipLogicalMessages: true` on the source and restart:
+  the message is skipped and lost. The opt-in loses them: each skipped message is logged at warn
   level with its prefix and LSN and counted (`skipped_total` in the log line),
   and nothing is delivered. Before Postgres 14 pgoutput sends no messages, so
   nothing is refused there. The slot identity beacons the connector writes
