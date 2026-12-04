@@ -99,7 +99,9 @@ func TestSource_DebeziumRestartMidTransaction(t *testing.T) {
 	}
 	is.NoErr(tx.Commit(ctx))
 
-	first := read(src, 3)
+	// ReadN may return the whole handler batch (more than asked: the CDC
+	// iterator returns its first batch unclamped), so keep the first three.
+	first := read(src, 3)[:3]
 	wantTotal := []string{"1", "2", "4", "5", "6"}
 	for i, r := range first {
 		is.Equal(r.Metadata[debezium.MetaTxTotal], wantTotal[i])

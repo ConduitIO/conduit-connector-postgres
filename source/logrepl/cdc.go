@@ -243,10 +243,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 			return nil, err
 		}
 	}
-	if c.Debezium != nil {
-		sub.SessionParams = debezium.ReplicationSessionParams()
-		sub.OnSkip = handler.dbz.Skipped
-	}
+	armDebezium(c, sub, handler)
 	// The handler stamps each record's position with the subscription's
 	// current change key. Set before the subscription goroutine starts.
 	handler.changeKey = sub.CurrentChange
@@ -261,6 +258,16 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 		slotIdentity: ident.identity,
 		walHistory:   history,
 	}, nil
+}
+
+// armDebezium pins the replication session settings the Debezium mode decodes
+// under and routes skipped changes to its builder. A no-op in the default mode.
+func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler) {
+	if c.Debezium == nil {
+		return
+	}
+	sub.SessionParams = debezium.ReplicationSessionParams()
+	sub.OnSkip = handler.dbz.Skipped
 }
 
 // subscriptionOpener picks how NewCDCIterator gets its subscription: creating

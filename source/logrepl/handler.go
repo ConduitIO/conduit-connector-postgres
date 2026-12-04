@@ -611,11 +611,7 @@ func (h *CDCHandler) handleInsert(
 
 	if h.dbz != nil {
 		rec, err := h.dbz.Insert(ctx, msg, lsn)
-		if err != nil {
-			return err
-		}
-		h.addDebeziumRecord(ctx, rec, lsn)
-		return nil
+		return h.emitDebezium(ctx, rec, err, lsn)
 	}
 
 	newValues, rawJSON, err := h.relationSet.Values(msg.RelationID, msg.Tuple)
@@ -668,11 +664,7 @@ func (h *CDCHandler) handleUpdate(
 
 	if h.dbz != nil {
 		rec, err := h.dbz.Update(ctx, msg, lsn)
-		if err != nil {
-			return err
-		}
-		h.addDebeziumRecord(ctx, rec, lsn)
-		return nil
+		return h.emitDebezium(ctx, rec, err, lsn)
 	}
 
 	newValues, rawJSON, err := h.relationSet.Values(msg.RelationID, msg.NewTuple)
@@ -794,11 +786,7 @@ func (h *CDCHandler) handleDelete(
 		// carry the key (debezium.delete_key_unavailable), as requireDeleteKey
 		// does in the default mode.
 		rec, err := h.dbz.Delete(ctx, msg, lsn)
-		if err != nil {
-			return err
-		}
-		h.addDebeziumRecord(ctx, rec, lsn)
-		return nil
+		return h.emitDebezium(ctx, rec, err, lsn)
 	}
 
 	oldValues, rawJSONBefore, err := h.relationSet.Values(msg.RelationID, msg.OldTuple)
@@ -854,6 +842,16 @@ func (h *CDCHandler) handleDelete(
 // and resume are therefore the default mode's: one record per WAL change,
 // at that change's LSN and change key (invariants 1 and 2 hold unchanged).
 // No Avro schema is attached; the row schema is in debezium.descriptor.
+// emitDebezium adds the record a Debezium builder returned to the batch, or
+// returns the builder's error (a refusal halts the source; nothing is added).
+func (h *CDCHandler) emitDebezium(ctx context.Context, rec opencdc.Record, err error, lsn pglogrepl.LSN) error {
+	if err != nil {
+		return err
+	}
+	h.addDebeziumRecord(ctx, rec, lsn)
+	return nil
+}
+
 func (h *CDCHandler) addDebeziumRecord(ctx context.Context, rec opencdc.Record, lsn pglogrepl.LSN) {
 	rec.Position = h.buildPosition(lsn)
 	rec.Metadata.SetReadAt(time.Now())
