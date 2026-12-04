@@ -1,7 +1,18 @@
-# Every `// guard:` marker in source/logrepl and source/position. tools/guardmut fails when a name
+# Every `// guard:` marker in source, source.go and source/position. tools/guardmut fails when a name
 # here has no marker (deleted or renamed) and when a marker is missing here. The
 # workflow also fails a PR that removes a line unless its body has
 # `guardmut-removed: <reason>`. Sorted; one name per line.
+dbz-catalog-type-skew
+dbz-checkidentity-index-not-key
+dbz-checktable-at-open
+dbz-checktable-index-not-key
+dbz-delete-key-unavailable
+dbz-key-column-skew
+dbz-old-key-tuple-shape-skew
+dbz-schema-extract-refused
+dbz-snapshot-mode-refused
+dbz-standalone-refused
+dbz-tuple-shape-skew
 logrepl-ack-parses-history-for-pending-marker
 logrepl-ack-refuses-non-cdc
 logrepl-ack-refuses-zero-lsn
@@ -15,6 +26,8 @@ logrepl-cleanup-waits-for-inactive-slot
 logrepl-configured-table-ambiguous
 logrepl-covered-transaction-checked
 logrepl-covered-transient-refused
+logrepl-dbz-combined-no-snapshot
+logrepl-dbz-logical-message-refused
 logrepl-delete-null-key-refused
 logrepl-gap-accepted-warning
 logrepl-idle-advance-beacon-cap
@@ -24,6 +37,7 @@ logrepl-json-delete-key-named
 logrepl-json-halt-old-row
 logrepl-json-no-before-unnamed
 logrepl-json-raw-named
+logrepl-message-hook-error
 logrepl-newcdc-stops-handler
 logrepl-slot-invalidated-refused
 logrepl-teardown-releases-flush

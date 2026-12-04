@@ -31,6 +31,7 @@ import (
 	cschema "github.com/conduitio/conduit-commons/schema"
 	pginternal "github.com/conduitio/conduit-connector-postgres/internal"
 	"github.com/conduitio/conduit-connector-postgres/internal/chaospoint"
+	"github.com/conduitio/conduit-connector-postgres/source/debezium"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/schema"
@@ -267,6 +268,11 @@ type CDCHandler struct {
 	// the flush timer and the batch-size flush both hand the marker over
 	// without any further involvement of the subscription goroutine.
 	afterMarkerQueued func()
+
+	// dbz builds the records in the Debezium mode; nil in the default mode,
+	// where every record is built from pgx values as before. Set before the
+	// subscription starts and used only on the subscription goroutine.
+	dbz *debezium.Builder
 }
 
 func NewCDCHandler(
@@ -396,6 +402,9 @@ func (h *CDCHandler) Handle(ctx context.Context, m pglogrepl.Message, lsn pglogr
 		// D4 then skips (see the invariant at the emitted assignment in
 		// internal/subscription.go).
 		h.handleRelation(m)
+		if h.dbz != nil {
+			h.dbz.Relation(m)
+		}
 		return 0, nil
 	case *pglogrepl.InsertMessage:
 		if err := h.handleInsert(ctx, m, lsn); err != nil {
@@ -419,9 +428,15 @@ func (h *CDCHandler) Handle(ctx context.Context, m pglogrepl.Message, lsn pglogr
 		return 0, nil
 	case *pglogrepl.BeginMessage:
 		h.lastTXLSN = m.FinalLSN
+		if h.dbz != nil {
+			h.dbz.Begin(m)
+		}
 	case *pglogrepl.CommitMessage:
 		if h.lastTXLSN != 0 && h.lastTXLSN != m.CommitLSN {
 			return 0, fmt.Errorf("out of order commit %s, expected %s", m.CommitLSN, h.lastTXLSN)
+		}
+		if h.dbz != nil {
+			h.dbz.Commit(m)
 		}
 	}
 
@@ -594,6 +609,11 @@ func (h *CDCHandler) handleInsert(
 		return err
 	}
 
+	if h.dbz != nil {
+		rec, err := h.dbz.Insert(ctx, msg, lsn)
+		return h.emitDebezium(ctx, rec, err, lsn)
+	}
+
 	newValues, rawJSON, err := h.relationSet.Values(msg.RelationID, msg.Tuple)
 	if err != nil {
 		return fmt.Errorf("failed to decode new values: %w", err)
@@ -640,6 +660,11 @@ func (h *CDCHandler) handleUpdate(
 	}
 	if err := h.checkTable(ctx, rel); err != nil {
 		return err
+	}
+
+	if h.dbz != nil {
+		rec, err := h.dbz.Update(ctx, msg, lsn)
+		return h.emitDebezium(ctx, rec, err, lsn)
 	}
 
 	newValues, rawJSON, err := h.relationSet.Values(msg.RelationID, msg.NewTuple)
@@ -756,6 +781,14 @@ func (h *CDCHandler) handleDelete(
 		return err
 	}
 
+	if h.dbz != nil {
+		// Invariant 3: the builder refuses a delete whose old tuple does not
+		// carry the key (debezium.delete_key_unavailable), as requireDeleteKey
+		// does in the default mode.
+		rec, err := h.dbz.Delete(ctx, msg, lsn)
+		return h.emitDebezium(ctx, rec, err, lsn)
+	}
+
 	oldValues, rawJSONBefore, err := h.relationSet.Values(msg.RelationID, msg.OldTuple)
 	if err != nil {
 		return fmt.Errorf("failed to decode old values: %w", err)
@@ -802,6 +835,27 @@ func (h *CDCHandler) handleDelete(
 	h.addToBatch(ctx, rec)
 
 	return nil
+}
+
+// addDebeziumRecord stamps a Debezium-mode record with the position the
+// default mode would give the same change, then queues it. Positions, acks
+// and resume are therefore the default mode's: one record per WAL change,
+// at that change's LSN and change key (invariants 1 and 2 hold unchanged).
+// No Avro schema is attached; the row schema is in debezium.descriptor.
+// emitDebezium adds the record a Debezium builder returned to the batch, or
+// returns the builder's error (a refusal halts the source; nothing is added).
+func (h *CDCHandler) emitDebezium(ctx context.Context, rec opencdc.Record, err error, lsn pglogrepl.LSN) error {
+	if err != nil {
+		return err
+	}
+	h.addDebeziumRecord(ctx, rec, lsn)
+	return nil
+}
+
+func (h *CDCHandler) addDebeziumRecord(ctx context.Context, rec opencdc.Record, lsn pglogrepl.LSN) {
+	rec.Position = h.buildPosition(lsn)
+	rec.Metadata.SetReadAt(time.Now())
+	h.addToBatch(ctx, rec)
 }
 
 // addToBatch the record to the output channel or detect the cancellation of the
