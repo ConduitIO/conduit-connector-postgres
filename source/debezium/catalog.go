@@ -222,6 +222,8 @@ func CheckTable(ctx context.Context, q RowQuerier, table string) error {
 		have[c] = true
 	}
 	for _, k := range pk {
+		// Invariant 3: refuse an identity that cannot key deletes; never guess a key.
+		// guard: dbz-checktable-index-not-key tests=^TestCheckTable_IndexWithoutTheKey$
 		if !have[k] {
 			return &Error{Code: CodeReplicaIdentityIndexNotKey,
 				Message: fmt.Sprintf("table %s.%s: REPLICA IDENTITY USING INDEX does not contain primary key column %q (or the index was dropped), so its old rows cannot carry the record key",

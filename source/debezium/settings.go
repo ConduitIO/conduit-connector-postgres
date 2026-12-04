@@ -64,6 +64,9 @@ type Settings struct {
 	MessagePrefixIncludeList    string
 	MessagePrefixExcludeList    string
 	SchemaDrift                 string
+	// SkipLogicalMessages: skip logical decoding messages instead of stopping
+	// on the first one (CodeLogicalMessageUnsupported). They are lost.
+	SkipLogicalMessages bool
 }
 
 // standalone is set by MarkStandalone in a standalone build of the
@@ -122,6 +125,7 @@ func (s Settings) Validate() error {
 		}
 		return nil
 	}
+	// guard: dbz-standalone-refused tests=^TestSettings_StandaloneRefused$
 	if IsStandalone() {
 		return configErr("debezium.enabled is true in a standalone build of the connector; the Debezium mode requires "+
 			"the built-in connector (builtin:postgres), because records crossing the plugin boundary lose int64 "+

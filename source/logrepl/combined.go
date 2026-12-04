@@ -185,6 +185,8 @@ func (c Config) Validate() error {
 			errs = append(errs, fmt.Errorf("missing key for table %q", tableName))
 		}
 	}
+	// Invariant 3: no snapshot in the Debezium mode yet; refuse instead of snapshotting in the default shape.
+	// guard: logrepl-dbz-combined-no-snapshot tests=^TestConfig_Validate_DebeziumCannotSnapshot$
 	if c.Debezium != nil && c.WithSnapshot {
 		errs = append(errs, errors.New("the Debezium mode cannot snapshot in this version"))
 	}

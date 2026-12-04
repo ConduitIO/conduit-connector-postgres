@@ -117,6 +117,8 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 			// The Debezium mode keys on each relation's primary key from the
 			// catalog (composite and absent keys included), and refuses an
 			// identity that cannot carry it.
+			// Invariant 3: a table whose old rows cannot carry the key is refused before any change is read.
+			// guard: dbz-checktable-at-open tests=^TestSource_DebeziumOpenRefusesIdentityIndexWithoutKey$
 			if err := debezium.CheckTable(ctx, s.pool, tableName); err != nil {
 				return err
 			}

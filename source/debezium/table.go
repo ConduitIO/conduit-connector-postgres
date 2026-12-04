@@ -69,6 +69,8 @@ func newTable(rel *pglogrepl.RelationMessage, cat catalogTable, types map[uint32
 	value := &Schema{Type: typeStruct, Optional: true, Name: t.topic + ".Value"}
 	for _, rc := range rel.Columns {
 		cc, inCatalog := byName[rc.Name]
+		// Invariant 6: a column whose type changed under the read is never encoded with the old type.
+		// guard: dbz-catalog-type-skew tests=^TestNewTable_CatalogSkewIsRefused$
 		if inCatalog && cc.typeOID != rc.DataType {
 			return nil, &Error{Code: CodeCatalogSkew,
 				Message: fmt.Sprintf("table %s.%s column %q: the catalog has type %d, the change stream %d",
@@ -106,6 +108,7 @@ func newTable(rel *pglogrepl.RelationMessage, cat catalogTable, types map[uint32
 		key := &Schema{Type: typeStruct, Name: t.topic + ".Key"}
 		for _, k := range cat.keyColumns {
 			i, ok := idx[k]
+			// guard: dbz-key-column-skew tests=^TestNewTable_CatalogSkewIsRefused$
 			if !ok {
 				return nil, &Error{Code: CodeCatalogSkew,
 					Message: fmt.Sprintf("table %s.%s: key column %q is not in the change stream's shape", rel.Namespace, rel.RelationName, k),

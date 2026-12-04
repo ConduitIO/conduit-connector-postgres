@@ -43,6 +43,8 @@ func (t *table) row(tup *pglogrepl.TupleData, full map[string]any, placeholder s
 	if tup == nil {
 		return nil, fmt.Errorf("debezium mode: table %s.%s: change without a tuple", t.schemaName, t.tableName)
 	}
+	// Invariant 6: a tuple that does not match the relation shape is never decoded by position.
+	// guard: dbz-tuple-shape-skew tests=^TestBuilder_TupleShapeMismatchIsCatalogSkew$
 	if len(tup.Columns) != len(t.columns) {
 		return nil, t.columnCountSkew(len(tup.Columns))
 	}
@@ -86,6 +88,8 @@ func (t *table) oldRow(tup *pglogrepl.TupleData, kind uint8, placeholder string)
 	if kind != pglogrepl.UpdateMessageTupleTypeKey {
 		return t.row(tup, nil, placeholder)
 	}
+	// Invariant 6: a tuple that does not match the relation shape is never decoded by position.
+	// guard: dbz-old-key-tuple-shape-skew tests=^TestBuilder_OldKeyTupleShapeMismatchIsCatalogSkew$
 	if len(tup.Columns) != len(t.columns) {
 		return nil, t.columnCountSkew(len(tup.Columns))
 	}
@@ -164,6 +168,8 @@ func (t *table) requireKey(key opencdc.Data, lsn pglogrepl.LSN, what string) err
 	}
 	sd, _ := key.(opencdc.StructuredData)
 	for _, i := range t.keyIdx {
+		// Invariant 3: a delete or update without its old key is never emitted for a null key.
+		// guard: dbz-delete-key-unavailable tests=^TestBuilder_DeleteNeedsTheOldKey$
 		if v, ok := sd[t.columns[i].name]; !ok || v == nil {
 			return t.keyUnavailable(lsn, what)
 		}
@@ -207,6 +213,8 @@ func (t *table) checkIdentity(rel *pglogrepl.RelationMessage, cat catalogTable) 
 		}
 	}
 	for _, k := range cat.keyColumns {
+		// Invariant 3: the same refusal for DDL after the start.
+		// guard: dbz-checkidentity-index-not-key tests=^TestCheckIdentity_IndexWithoutTheKey$
 		if !flagged[k] {
 			return &Error{Code: CodeReplicaIdentityIndexNotKey,
 				Message: fmt.Sprintf("table %s.%s: REPLICA IDENTITY USING INDEX does not contain primary key column %q, so its old rows cannot carry the record key",

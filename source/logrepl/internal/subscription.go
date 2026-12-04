@@ -91,6 +91,17 @@ type Subscription struct {
 	// idle slot is never advanced past what the last beacon received
 	// certifies (Beacons.Cap, see reportedPositions). Set before Run.
 	Beacons *Beacons
+	// OnMessage, when set, receives every logical decoding message that is
+	// not one of our own slot identity beacons, and a non-nil error stops the
+	// stream. Setting it also makes the stream ask pgoutput for messages
+	// (RequestMessages decides, because only Postgres 14 and later sends
+	// them). Without it, such messages are not requested and any that arrive
+	// are ignored: they are not changes and carry no key. Set before Run.
+	OnMessage func(ctx context.Context, m *pglogrepl.LogicalDecodingMessage) error
+	// RequestMessages asks pgoutput to send logical decoding messages even
+	// when there are no beacons. Set by the caller only for a server that can
+	// send them. Set before Run.
+	RequestMessages bool
 	// VerifyHeld, when set, checks the slot once START_REPLICATION holds it,
 	// before anything is sent on the stream (#442): a slot dropped and
 	// created again after the identity check and before the stream took it
@@ -597,6 +608,19 @@ func (s *Subscription) handleXLogData(ctx context.Context, copyDataMsg *pgproto3
 		if s.Beacons != nil {
 			s.Beacons.observe(ctx, m, s.reportedFlush)
 		}
+		if m.Prefix == BeaconPrefix {
+			// Ours (this run's or an earlier run's): never a user message.
+			return nil
+		}
+		if s.OnMessage != nil {
+			// Invariant 3: a message the caller must not lose is handed over
+			// before anything after it is read; its error stops the stream
+			// without acknowledging past it.
+			// guard: logrepl-message-hook-error tests=^TestSubscription_ForeignMessageStopsTheStream$
+			if err := s.OnMessage(ctx, m); err != nil {
+				return err
+			}
+		}
 		return nil
 	case *pglogrepl.BeginMessage:
 		s.change = ChangeKey{CommitLSN: m.FinalLSN}
@@ -841,8 +865,9 @@ func (s *Subscription) startReplication(ctx context.Context) error {
 		`"proto_version" '1'`,
 		fmt.Sprintf(`"publication_names" '%s'`, s.Publication),
 	}
-	if s.Beacons != nil {
-		// The slot identity beacons are logical decoding messages (#442).
+	if s.Beacons != nil || s.RequestMessages {
+		// The slot identity beacons are logical decoding messages (#442),
+		// and the Debezium mode must see every message to refuse it.
 		pluginArgs = append(pluginArgs, `"messages" 'true'`)
 	}
 

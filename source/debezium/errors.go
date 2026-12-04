@@ -41,6 +41,11 @@ const (
 	// CodeDeleteKeyUnavailable: a delete or primary-key change arrived
 	// without the old key (the replica identity does not carry it).
 	CodeDeleteKeyUnavailable Code = "debezium.delete_key_unavailable"
+	// CodeLogicalMessageUnsupported: the database emitted a logical decoding
+	// message (pg_logical_emit_message). Debezium writes it to its message
+	// topic; this version cannot, so the source stops instead of dropping it,
+	// unless debezium.skipLogicalMessages opts in.
+	CodeLogicalMessageUnsupported Code = "debezium.logical_message_unsupported"
 	// CodeReplicaIdentityIndexNotKey: the table's REPLICA IDENTITY USING
 	// INDEX does not contain the record key, so old rows cannot carry it
 	// (design D19).

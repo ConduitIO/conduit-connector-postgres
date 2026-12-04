@@ -25,7 +25,7 @@ test:
 GUARDMUT_PG_PORT ?= 56170
 GUARDMUT_BOUNCER_PORT ?= 56171
 GUARDMUT_RUN = env -u CONDUIT_PG_SLOT_INVALIDATION CONDUIT_PG_TEST_PORT=$(GUARDMUT_PG_PORT) \
-	CONDUIT_PG_TEST_BOUNCER_PORT=$(GUARDMUT_BOUNCER_PORT) go run ./guardmut -root .. -dirs source/logrepl,source/position \
+	CONDUIT_PG_TEST_BOUNCER_PORT=$(GUARDMUT_BOUNCER_PORT) go run ./guardmut -root .. -dirs source,source.go \
 	-baseline ../.github/guardmut-baseline.txt -guards ../.github/guardmut-guards.txt -timeout 15m $(GUARDMUT_FLAGS)
 .PHONY: guardmut
 guardmut:

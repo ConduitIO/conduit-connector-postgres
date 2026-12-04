@@ -152,6 +152,11 @@ func runGoldenWorkload(t *testing.T, compat string) []opencdc.Record {
 		"debezium.compat":                       compat,
 		"debezium.topic.prefix":                 "dbz",
 		"debezium.provide.transaction.metadata": on,
+		// The golden workload emits two logical decoding messages, which the
+		// source cannot write yet and refuses by default
+		// (debezium.logical_message_unsupported). The golden compares the
+		// change events only, so the test opts in to losing the messages.
+		"debezium.skipLogicalMessages": on,
 	}, src.Config(), Connector.NewSpecification().SourceParams))
 	is.NoErr(src.Config().Validate(ctx))
 

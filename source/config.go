@@ -226,6 +226,15 @@ type DebeziumConfig struct {
 	// narrowing ones halt) is supported in this version; "halt" is refused
 	// until the debezium.encode processor passes drift markers through.
 	SchemaDrift string `json:"schema.drift" default:"evolve"`
+	// SkipLogicalMessages skips Postgres logical decoding messages
+	// (pg_logical_emit_message) instead of stopping on the first one.
+	// Debezium writes every message to <prefix>.message; this version cannot
+	// yet, so by default the source stops with the error
+	// `debezium.logical_message_unsupported`, naming the message prefix and
+	// LSN. With this on, each skipped message is logged (prefix, LSN) and
+	// counted, and is NOT delivered: THAT IS DATA LOSS for any consumer of
+	// <prefix>.message. Use it only when nothing depends on those messages.
+	SkipLogicalMessages bool `json:"skipLogicalMessages" default:"false"`
 }
 
 // Settings returns the settings in the form the debezium package uses. The
@@ -253,6 +262,7 @@ func (d DebeziumConfig) Settings() debezium.Settings {
 	s.IntervalHandlingMode = d.IntervalHandlingMode
 	s.HstoreHandlingMode = d.HstoreHandlingMode
 	s.SchemaDrift = d.SchemaDrift
+	s.SkipLogicalMessages = d.SkipLogicalMessages
 	return s
 }
 
@@ -267,11 +277,14 @@ func (c *Config) ValidateDebezium() error {
 	if !s.Enabled {
 		return nil
 	}
+	// Invariant 3: the mode has no snapshot yet, so a snapshot is refused rather than skipped.
+	// guard: dbz-snapshot-mode-refused tests=^TestConfig_ValidateDebezium$
 	if c.SnapshotMode != SnapshotModeNever {
 		return &debezium.Error{Code: debezium.CodeConfigInvalid,
 			Message: fmt.Sprintf("snapshotMode is %q; the Debezium mode does not snapshot in this version", c.SnapshotMode),
 			Fix:     "Set `snapshotMode: never` (the snapshot arrives in a later version), or resume from a Debezium offset with logrepl.import.debeziumOffset."}
 	}
+	// guard: dbz-schema-extract-refused tests=^TestConfig_ValidateDebezium$
 	if extract := c.SourceWithSchemaExtraction; (extract.PayloadEnabled != nil && *extract.PayloadEnabled) ||
 		(extract.KeyEnabled != nil && *extract.KeyEnabled) {
 		return &debezium.Error{Code: debezium.CodeConfigInvalid,

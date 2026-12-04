@@ -963,8 +963,19 @@ What this version does:
   into float64 and bytes into base64.
 - **Change data capture only.** Set `snapshotMode: never`, or resume from a
   Debezium offset with `logrepl.import.debeziumOffset`. The snapshot (`op: r`)
-  comes in a later version. Logical decoding messages are not emitted, and
-  truncates are skipped (Debezium's default, `skipped.operations=t`).
+  comes in a later version. Truncates are skipped (Debezium's default,
+  `skipped.operations=t`).
+- **Logical decoding messages stop the pipeline.** Debezium writes every
+  `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
+  yet (planned for a later release). When the database emits one, the source
+  stops with `debezium.logical_message_unsupported`, which names the message
+  prefix and its LSN, and a restart stops at the same message. Stop emitting
+  messages while the pipeline runs, or set `debezium.skipLogicalMessages: true`
+  to skip them. The opt-in loses them: each skipped message is logged at warn
+  level with its prefix and LSN and counted (`skipped_total` in the log line),
+  and nothing is delivered. Before Postgres 14 pgoutput sends no messages, so
+  nothing is refused there. The slot identity beacons the connector writes
+  itself are never refused.
 - **Debezium's default handling modes only** (`decimal.handling.mode=precise`,
   `time.precision.mode=adaptive`, `binary.handling.mode=bytes`,
   `interval.handling.mode=numeric`, `hstore.handling.mode=json`). Any other
@@ -1339,6 +1350,18 @@ pipelines:
           # Type: string
           # Required: no
           debezium.schema.drift: "evolve"
+          # SkipLogicalMessages skips Postgres logical decoding messages
+          # (pg_logical_emit_message) instead of stopping on the first one.
+          # Debezium writes every message to <prefix>.message; this version
+          # cannot yet, so by default the source stops with the error
+          # `debezium.logical_message_unsupported`, naming the message prefix
+          # and LSN. With this on, each skipped message is logged (prefix, LSN)
+          # and counted, and is NOT delivered: THAT IS DATA LOSS for any
+          # consumer of <prefix>.message. Use it only when nothing depends on
+          # those messages.
+          # Type: bool
+          # Required: no
+          debezium.skipLogicalMessages: "false"
           # SkippedOperations is Debezium's skipped.operations. Only "t" (skip
           # truncates, Debezium's default) is supported in this version.
           # Type: string

@@ -243,7 +243,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 			return nil, err
 		}
 	}
-	armDebezium(c, sub, handler)
+	armDebezium(c, sub, handler, server)
 	// The handler stamps each record's position with the subscription's
 	// current change key. Set before the subscription goroutine starts.
 	handler.changeKey = sub.CurrentChange
@@ -262,12 +262,18 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 
 // armDebezium pins the replication session settings the Debezium mode decodes
 // under and routes skipped changes to its builder. A no-op in the default mode.
-func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler) {
+func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler, server internal.ServerInfo) {
 	if c.Debezium == nil {
 		return
 	}
 	sub.SessionParams = debezium.ReplicationSessionParams()
 	sub.OnSkip = handler.dbz.Skipped
+	// Debezium emits every pg_logical_emit_message to <prefix>.message; this
+	// version cannot (planned 6b), so the mode must see each one to refuse it
+	// or, on explicit opt-in, count it as skipped. Before Postgres 14 pgoutput
+	// sends none, to Debezium either.
+	sub.RequestMessages = server.Version >= internal.MinBeaconServerVersion
+	sub.OnMessage = newMessagePolicy(c.Debezium.SkipLogicalMessages).handle
 }
 
 // subscriptionOpener picks how NewCDCIterator gets its subscription: creating

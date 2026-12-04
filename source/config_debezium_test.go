@@ -55,6 +55,8 @@ func TestConfig_ValidateDebezium(t *testing.T) {
 		}, ""},
 		{"compat 2.6", func(c *Config) { c.Debezium.Compat = "2.6" }, ""},
 		{"compat unknown", func(c *Config) { c.Debezium.Compat = "1.9" }, debezium.CodeConfigInvalid},
+		{"skip logical messages", func(c *Config) { c.Debezium.SkipLogicalMessages = true }, ""},
+		{"skip logical messages while disabled", func(c *Config) { c.Debezium.Enabled = false; c.Debezium.SkipLogicalMessages = true }, debezium.CodeConfigInvalid},
 		{"drift halt", func(c *Config) { c.Debezium.SchemaDrift = "halt" }, debezium.CodeConfigInvalid},
 	}
 	for _, tc := range cases {
