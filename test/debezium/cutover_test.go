@@ -597,8 +597,13 @@ func (co *cutover) openSource(setting string) sdk.Source {
 		"cdcMode": "logrepl", "snapshotMode": "never",
 		"logrepl.slotName": co.conduitSlot, "logrepl.publicationName": co.conduitPub,
 		"logrepl.autoCleanup": "false", "logrepl.withAvroSchema": "false",
-		"logrepl.import.debeziumOffset":  setting,
-		"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
+		"logrepl.import.debeziumOffset": setting,
+		// #501: this stack's worker and connector set none of
+		// errors.tolerance, event.processing.failure.handling.mode or the
+		// producer acks, so they run with errors.tolerance=none,
+		// event.processing.failure.handling.mode=fail and acks=all.
+		"logrepl.import.debeziumOffset.confirmNoSkippedRecords": "true",
+		"sdk.schema.extract.key.enabled":                        "false", "sdk.schema.extract.payload.enabled": "false",
 	}, src.Config(), postgres.Connector.NewSpecification().SourceParams)
 	if err != nil {
 		co.fatalf("parse source config: %v", err)

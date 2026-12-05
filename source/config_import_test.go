@@ -37,6 +37,8 @@ func TestConfig_ValidateImport(t *testing.T) {
 			SnapshotMode:                SnapshotModeNever,
 			LogreplSlotName:             "conduitslot",
 			LogreplImportDebeziumOffset: importSetting,
+
+			LogreplImportDebeziumOffsetConfirmNoSkippedRecords: true,
 		}
 	}
 	cases := []struct {
@@ -50,6 +52,16 @@ func TestConfig_ValidateImport(t *testing.T) {
 		{"cdc auto", func(c *Config) { c.CDCMode = CDCModeAuto }, dbzoffset.CodeCDCModeConflict},
 		{"reuse debezium slot", func(c *Config) { c.LogreplSlotName = "debezium" }, dbzoffset.CodeSlotReuseUnsupported},
 		{"malformed", func(c *Config) { c.LogreplImportDebeziumOffset = "{" }, dbzoffset.CodeOffsetInvalid},
+		// #501: without the confirmation the import is refused, because a
+		// Debezium offset committed under errors.tolerance=all, a non-fail
+		// event.processing.failure.handling.mode or producer acks 0/1 can be
+		// past records that never reached Kafka.
+		{"delivery unconfirmed", func(c *Config) { c.LogreplImportDebeziumOffsetConfirmNoSkippedRecords = false }, dbzoffset.CodeDeliveryUnconfirmed},
+		{"no import, unconfirmed", func(c *Config) {
+			c.LogreplImportDebeziumOffset = ""
+			c.LogreplImportDebeziumOffsetConfirmNoSkippedRecords = false
+			c.SnapshotMode = SnapshotModeInitial
+		}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

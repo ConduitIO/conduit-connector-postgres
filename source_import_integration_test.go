@@ -19,11 +19,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-postgres/source"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/test"
@@ -191,17 +193,33 @@ func (f *importFixture) setting(t *testing.T, offset map[string]any, modify func
 
 func (f *importFixture) open(t *testing.T, setting string, pos opencdc.Position) (sdk.Source, error) {
 	t.Helper()
+	return f.openConfig(t, setting, pos, true, true)
+}
+
+// openConfig opens a source with the import setting. confirm sets
+// logrepl.import.debeziumOffset.confirmNoSkippedRecords (#501). With validate
+// the config goes through sdk.Util.ParseConfig, which runs Validate, as
+// Conduit does; without it the confirmation is cleared after parsing, so Open
+// sees a config that never passed Validate (a host that skips it).
+func (f *importFixture) openConfig(t *testing.T, setting string, pos opencdc.Position, confirm, validate bool) (sdk.Source, error) {
+	t.Helper()
 	src := Connector.NewSource()
 	if err := sdk.Util.ParseConfig(f.ctx, map[string]string{
 		"url": test.RepmgrConnString, "tables": f.table, "cdcMode": "logrepl",
 		"snapshotMode": "never", "logrepl.slotName": f.slot, "logrepl.publicationName": f.pub,
 		"logrepl.autoCleanup": "false", "logrepl.withAvroSchema": "false",
-		"logrepl.import.debeziumOffset":  setting,
-		"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
+		"logrepl.import.debeziumOffset":                         setting,
+		"logrepl.import.debeziumOffset.confirmNoSkippedRecords": strconv.FormatBool(confirm || !validate),
+		"sdk.schema.extract.key.enabled":                        "false", "sdk.schema.extract.payload.enabled": "false",
 	}, src.Config(), Connector.NewSpecification().SourceParams); err != nil {
+		if validate {
+			return nil, err
+		}
 		t.Fatal(err)
 	}
-	if err := src.Config().Validate(f.ctx); err != nil {
+	if !validate {
+		src.Config().(*source.Config).LogreplImportDebeziumOffsetConfirmNoSkippedRecords = confirm
+	} else if err := src.Config().Validate(f.ctx); err != nil {
 		return nil, err
 	}
 	if err := src.Open(f.ctx, pos); err != nil {
@@ -435,6 +453,39 @@ func TestImport_Refusals(t *testing.T) {
 			is.Equal(f.slotFlush(t, f.slot), before)
 		})
 	}
+}
+
+// #501: an import without logrepl.import.debeziumOffset.confirmNoSkippedRecords
+// is refused by Validate and, for a host that skips Validate, by Open, before
+// the preflight and before anything reads or moves Conduit's slot. With the
+// confirmation the same setting imports (TestImport_ResumesMidTransaction and
+// the rest of this file open with it).
+func TestImport_UnconfirmedDeliveryIsRefused(t *testing.T) {
+	f := newImportFixture(t)
+	commits, _ := f.workload(t)
+	setting := f.setting(t, map[string]any{
+		"lsn_commit": uint64(commits[0].end), "lsn": uint64(commits[0].end), "messageType": "COMMIT",
+	}, nil)
+	before := f.slotFlush(t, f.slot)
+
+	for _, validate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("validate=%v", validate), func(t *testing.T) {
+			is := is.New(t)
+			src, err := f.openConfig(t, setting, nil, false, validate)
+			if src != nil {
+				_ = src.Teardown(context.Background())
+			}
+			is.Equal(dbzoffset.CodeOf(err), dbzoffset.CodeDeliveryUnconfirmed)
+			is.Equal(f.slotFlush(t, f.slot), before)
+		})
+	}
+
+	is := is.New(t)
+	src, err := f.openConfig(t, setting, nil, true, true)
+	is.NoErr(err)
+	ids, _ := readIDs(f.ctx, t, src, 5)
+	is.Equal(ids, []string{"10", "11", "12", "13", "20"})
+	is.NoErr(src.Teardown(context.Background()))
 }
 
 // slot_ahead: something consumed Conduit's slot past Debezium's offset.
