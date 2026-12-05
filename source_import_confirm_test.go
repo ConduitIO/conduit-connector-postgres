@@ -79,3 +79,22 @@ func TestSource_ImportConfirmation_ParsedFromConfig(t *testing.T) {
 		is.New(t).NoErr(parse(t, map[string]string{dbzoffset.ConfirmPath: "true"}))
 	})
 }
+
+// TestSource_LifecycleOnDeleted_ImportUnconfirmed: Conduit deletes a connector
+// by calling LifecycleOnDeleted with the config it last started with. For a
+// pipeline that imported before #501 that config has the import setting and
+// no confirmation. The import refusal is for starting a pipeline; it must not
+// refuse the delete, or the connector cannot be deleted without force, which
+// skips the cleanup of its slot and publication (#502 review). With
+// autoCleanup false the hook does not connect, so this needs no database;
+// TestImport_RecreatedConnectorSnapshotsSkippedRows covers autoCleanup true.
+func TestSource_LifecycleOnDeleted_ImportUnconfirmed(t *testing.T) {
+	is := is.New(t)
+	err := Connector.NewSource().LifecycleOnDeleted(context.Background(), map[string]string{
+		"url": "postgresql://127.0.0.1:5432/db", "tables": "orders",
+		"cdcMode": "logrepl", "snapshotMode": "never", "logrepl.slotName": "conduitslot",
+		"logrepl.autoCleanup":           "false",
+		"logrepl.import.debeziumOffset": confirmTestSetting,
+	})
+	is.NoErr(err)
+}

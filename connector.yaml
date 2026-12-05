@@ -396,7 +396,9 @@ specification:
     replication slot was lost"). Setting `snapshotMode: initial` on the existing pipeline does
     nothing, because a pipeline with a position never snapshots. Stop the pipeline, delete the
     source connector and create it again without `logrepl.import.debeziumOffset`, so it has
-    no position, with `snapshotMode: initial`. Every row is delivered again, so the
+    no position, with `snapshotMode: initial`. In a pipeline config file, editing the
+    connector's settings is an update that keeps the position: remove the connector from the
+    file, or give it a new `id`. Every row is delivered again, so the
     destination must tolerate duplicates (an upsert or keyed destination does). With
     `logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
     slot and publication and the new connector creates them. With `false` they stay, and the

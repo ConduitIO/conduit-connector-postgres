@@ -551,9 +551,18 @@ func TestImport_RecreatedConnectorSnapshotsSkippedRows(t *testing.T) {
 			is := is.New(t)
 			cfg := baseCfg(autoCleanup)
 			// Deleting the source connector: Conduit calls LifecycleOnDeleted
-			// with the deleted connector's config.
-			is.NoErr(Connector.NewSource().LifecycleOnDeleted(f.ctx, cfg))
+			// with the config the connector last started with
+			// (LastActiveConfig). For a pipeline that imported before #501
+			// that is the import config with no confirmation; the delete must
+			// not be refused for it (#502 review).
+			deleted := baseCfg(autoCleanup)
+			deleted["snapshotMode"] = "never"
+			deleted["logrepl.import.debeziumOffset"] = setting
+			is.NoErr(Connector.NewSource().LifecycleOnDeleted(f.ctx, deleted))
 			is.Equal(slotExists(), !autoCleanup)
+			var pubExists bool
+			is.NoErr(f.conn.QueryRow(f.ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", f.pub).Scan(&pubExists))
+			is.Equal(pubExists, !autoCleanup)
 
 			// Creating it again: no position, snapshotMode initial, no import.
 			src := Connector.NewSource()

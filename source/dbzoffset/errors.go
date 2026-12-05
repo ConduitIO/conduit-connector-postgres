@@ -139,7 +139,9 @@ const (
 		"`; nothing more can be skipped once the pipeline has a position. If any did not, the pipeline may be " +
 		"missing records, and `snapshotMode: initial` on this pipeline does nothing, because a pipeline with a " +
 		"position never snapshots. Stop the pipeline, delete the source connector and create it again without `" +
-		SettingPath + "`, so it has no position, with `snapshotMode: initial`. Every row is delivered again, so " +
+		SettingPath + "`, so it has no position, with `snapshotMode: initial`. In a pipeline config file, editing " +
+		"the connector's settings is an update that keeps the position: remove the connector from the file, or " +
+		"give it a new `id`. Every row is delivered again, so " +
 		"the destination must tolerate duplicates. With `logrepl.autoCleanup: true` (the default) the delete " +
 		"drops the replication slot and publication and the new connector creates them; with `false` they stay " +
 		"and the new connector reuses them."
