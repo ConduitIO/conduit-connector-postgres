@@ -135,9 +135,14 @@ const (
 		": true`. If any of it did not, Debezium's offset can be past records that never reached Kafka: do not " +
 		"import it, re-snapshot (`snapshotMode: initial`) instead. A false confirmation loses records. If the " +
 		"import already completed (the pipeline has a position), it ran with no such check: check the same " +
-		"settings for the time Debezium ran before that import, and if any of them did not hold, the pipeline may " +
-		"already be missing records and needs a re-snapshot. Only then remove `" + SettingPath + "`; nothing more " +
-		"can be skipped once the pipeline has a position."
+		"settings for the time Debezium ran before that import. If all of them held, remove `" + SettingPath +
+		"`; nothing more can be skipped once the pipeline has a position. If any did not, the pipeline may be " +
+		"missing records, and `snapshotMode: initial` on this pipeline does nothing, because a pipeline with a " +
+		"position never snapshots. Stop the pipeline, delete the source connector and create it again without `" +
+		SettingPath + "`, so it has no position, with `snapshotMode: initial`. Every row is delivered again, so " +
+		"the destination must tolerate duplicates. With `logrepl.autoCleanup: true` (the default) the delete " +
+		"drops the replication slot and publication and the new connector creates them; with `false` they stay " +
+		"and the new connector reuses them."
 )
 
 // Error is an import refusal. Its message starts with the code, as every

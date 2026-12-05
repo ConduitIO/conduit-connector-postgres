@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -486,6 +487,88 @@ func TestImport_UnconfirmedDeliveryIsRefused(t *testing.T) {
 	ids, _ := readIDs(f.ctx, t, src, 5)
 	is.Equal(ids, []string{"10", "11", "12", "13", "20"})
 	is.NoErr(src.Teardown(context.Background()))
+}
+
+// #502 review: the recovery FixDeliveryUnconfirmed gives a pipeline that
+// imported an offset which may have skipped records. Setting snapshotMode:
+// initial on the existing pipeline does nothing (a CDC position never
+// snapshots, combined.go willSnapshot), so the fix says to delete the source
+// connector and create it again with no position. This checks both slot
+// outcomes of that: with logrepl.autoCleanup false the slot the import used
+// survives the delete and the new connector reuses it; with true (the
+// default) the delete drops the slot and publication and the new connector
+// creates them. Either way the new connector snapshots every row, including
+// the ones the import skipped (ids 1 and 2 are before lsn_commit here, which
+// stands in for records Debezium never delivered).
+func TestImport_RecreatedConnectorSnapshotsSkippedRows(t *testing.T) {
+	is := is.New(t)
+	f := newImportFixture(t)
+	commits, _ := f.workload(t)
+	setting := f.setting(t, map[string]any{
+		"lsn_commit": uint64(commits[0].end), "lsn": uint64(commits[0].end), "messageType": "COMMIT",
+	}, nil)
+
+	src, err := f.open(t, setting, nil)
+	is.NoErr(err)
+	ids, recs := readIDs(f.ctx, t, src, 5)
+	is.Equal(ids, []string{"10", "11", "12", "13", "20"}) // 1 and 2 were "skipped"
+	for _, r := range recs {
+		is.NoErr(src.Ack(f.ctx, r.Position))
+	}
+	eventually(t, "the slot to pass lsn_commit after the acks", func() bool {
+		return f.slotFlush(t, f.slot) > commits[0].end
+	})
+	is.NoErr(src.Teardown(context.Background()))
+
+	slotExists := func() bool {
+		var exists bool
+		is.NoErr(f.conn.QueryRow(f.ctx, "SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)", f.slot).Scan(&exists))
+		return exists
+	}
+	all := []string{"1", "10", "11", "12", "13", "2", "20"}
+	baseCfg := func(autoCleanup bool) map[string]string {
+		return map[string]string{
+			"url": test.RepmgrConnString, "tables": f.table, "cdcMode": "logrepl",
+			"snapshotMode": "initial", "logrepl.slotName": f.slot, "logrepl.publicationName": f.pub,
+			"logrepl.autoCleanup": strconv.FormatBool(autoCleanup), "logrepl.withAvroSchema": "false",
+			"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
+		}
+	}
+
+	// The wrong recovery: the same connector, keeping its position, with
+	// snapshotMode: initial and the import setting removed. It resumes CDC
+	// and snapshots nothing, so 1 and 2 stay missing.
+	{
+		src := Connector.NewSource()
+		is.NoErr(sdk.Util.ParseConfig(f.ctx, baseCfg(false), src.Config(), Connector.NewSpecification().SourceParams))
+		is.NoErr(src.Open(f.ctx, recs[len(recs)-1].Position))
+		noMoreRecords(f.ctx, t, src)
+		is.NoErr(src.Teardown(context.Background()))
+	}
+
+	for _, autoCleanup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("autoCleanup=%v", autoCleanup), func(t *testing.T) {
+			is := is.New(t)
+			cfg := baseCfg(autoCleanup)
+			// Deleting the source connector: Conduit calls LifecycleOnDeleted
+			// with the deleted connector's config.
+			is.NoErr(Connector.NewSource().LifecycleOnDeleted(f.ctx, cfg))
+			is.Equal(slotExists(), !autoCleanup)
+
+			// Creating it again: no position, snapshotMode initial, no import.
+			src := Connector.NewSource()
+			is.NoErr(sdk.Util.ParseConfig(f.ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+			is.NoErr(src.Open(f.ctx, nil))
+			defer func() { is.NoErr(src.Teardown(context.Background())) }()
+			ids, recs := readIDs(f.ctx, t, src, len(all))
+			sort.Strings(ids)
+			is.Equal(ids, all) // every row, including the skipped 1 and 2
+			for _, r := range recs {
+				is.Equal(r.Operation, opencdc.OperationSnapshot)
+			}
+			is.True(slotExists())
+		})
+	}
 }
 
 // slot_ahead: something consumed Conduit's slot past Debezium's offset.

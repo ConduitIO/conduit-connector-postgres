@@ -389,10 +389,19 @@ Upgrading: a pipeline that already imported an offset and still carries
 `logrepl.import.debeziumOffset` is refused too, even though the setting is ignored once
 the pipeline has a position. Releases v0.15.0 to v0.24.1 imported with no such check, so
 such a pipeline may already be missing records. First check the same Debezium and Kafka
-settings for the time Debezium ran before that import. If any of them did not hold,
-re-snapshot the pipeline (`snapshotMode: initial`). Only then remove
+settings for the time Debezium ran before that import. If all of them held, remove
 `logrepl.import.debeziumOffset`: once the pipeline has a position, nothing more can be
 skipped.
+
+If any of them did not hold, re-snapshot as for a lost slot (see "Resuming after the
+replication slot was lost"). Setting `snapshotMode: initial` on the existing pipeline does
+nothing, because a pipeline with a position never snapshots. Stop the pipeline, delete the
+source connector and create it again without `logrepl.import.debeziumOffset`, so it has
+no position, with `snapshotMode: initial`. Every row is delivered again, so the
+destination must tolerate duplicates (an upsert or keyed destination does). With
+`logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
+slot and publication and the new connector creates them. With `false` they stay, and the
+new connector reuses them.
 
 ### Table Names and `opencdc.collection`
 
