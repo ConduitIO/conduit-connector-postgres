@@ -146,7 +146,7 @@ func runRealChild() {
 		cfg["logrepl.import.debeziumOffset"] = imp
 		// #501: the harness's offsets are written by the harness, not by a
 		// Debezium that could have skipped records.
-		cfg["logrepl.import.debeziumOffset.confirmNoSkippedRecords"] = "true"
+		cfg["logrepl.import.debeziumOffset.confirmNoSkippedRecords"] = strconv.FormatBool(true)
 	}
 	if batchSize > 0 {
 		// Required whenever sdk.batch.size > 0 - see

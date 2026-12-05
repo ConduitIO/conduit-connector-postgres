@@ -129,12 +129,15 @@ const (
 	// FixDeliveryUnconfirmed names all three Debezium settings (#501).
 	FixDeliveryUnconfirmed = "Check the Debezium connector's Kafka Connect config for the whole time it ran up to the " +
 		"exported offset: `errors.tolerance` must be `none`, `event.processing.failure.handling.mode` must be `fail`, " +
-		"and the producer acks must be `all` (the connector's `producer.override.acks`, or the worker's " +
-		"`producer.acks` when the connector does not override it), with the topics' `min.insync.replicas` above 1 " +
-		"and unclean leader election off. If all of that held, set `" + ConfirmPath + ": true`. If any of it did " +
-		"not, Debezium's offset can be past records that never reached Kafka: do not import it, re-snapshot " +
-		"(`snapshotMode: initial`) instead. A false confirmation loses records. If the import already completed " +
-		"(the pipeline has a position), remove `" + SettingPath + "` instead."
+		"and the producer acks must be `all` (or `-1`, the same setting) in the connector's `producer.override.acks`, " +
+		"or the worker's `producer.acks` when the connector does not override it, with the topics' " +
+		"`min.insync.replicas` above 1 and unclean leader election off. If all of that held, set `" + ConfirmPath +
+		": true`. If any of it did not, Debezium's offset can be past records that never reached Kafka: do not " +
+		"import it, re-snapshot (`snapshotMode: initial`) instead. A false confirmation loses records. If the " +
+		"import already completed (the pipeline has a position), it ran with no such check: check the same " +
+		"settings for the time Debezium ran before that import, and if any of them did not hold, the pipeline may " +
+		"already be missing records and needs a re-snapshot. Only then remove `" + SettingPath + "`; nothing more " +
+		"can be skipped once the pipeline has a position."
 )
 
 // Error is an import refusal. Its message starts with the code, as every

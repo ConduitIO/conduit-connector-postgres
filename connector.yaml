@@ -374,20 +374,24 @@ specification:
     (`producer.override.acks` on the connector, or `producer.acks` on the worker, set to
     `0` or `1`). That record is in no Kafka topic, and an import of the offset resumes after
     it, so it never reaches Conduit either. The connector cannot read the Kafka Connect
-    config, so you have to state it: since v0.25.0 the import is refused with
+    config, so you have to state it: from the release after v0.24.1, the import is refused with
     `postgres.import.delivery_unconfirmed` unless
     `logrepl.import.debeziumOffset.confirmNoSkippedRecords` is `true`.
 
     Set it only if, for the whole time Debezium ran up to the exported offset, the connector
     had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail` and producer
-    acks `all`, the topics had `min.insync.replicas` above 1 and unclean leader election was
+    acks `all` (or `-1`, the same setting), the topics had `min.insync.replicas` above 1 and unclean leader election was
     off. **A false confirmation loses records, silently.** If any of these did not hold, do
     not import the offset: re-snapshot with `snapshotMode: initial` instead.
 
     Upgrading: a pipeline that already imported an offset and still carries
     `logrepl.import.debeziumOffset` is refused too, even though the setting is ignored once
-    the pipeline has a position. Remove the setting; that is what the connector has logged
-    since the import completed.
+    the pipeline has a position. Releases v0.15.0 to v0.24.1 imported with no such check, so
+    such a pipeline may already be missing records. First check the same Debezium and Kafka
+    settings for the time Debezium ran before that import. If any of them did not hold,
+    re-snapshot the pipeline (`snapshotMode: initial`). Only then remove
+    `logrepl.import.debeziumOffset`: once the pipeline has a position, nothing more can be
+    skipped.
 
     ### Table Names and `opencdc.collection`
 
@@ -1306,8 +1310,8 @@ specification:
           whole time Debezium ran up to the exported offset, its Kafka Connect
           config had `errors.tolerance=none`,
           `event.processing.failure.handling.mode=fail`, and producer acks `all`
-          (the connector's `producer.override.acks`, or the worker's
-          `producer.acks`), with the topics' `min.insync.replicas` above 1 and
+          (or `-1`, the same setting) in the connector's `producer.override.acks`,
+          or the worker's `producer.acks`, with the topics' `min.insync.replicas` above 1 and
           unclean leader election off. Under any other setting Debezium can commit
           an offset past a record that never reached Kafka, and the import skips
           that record: A FALSE CONFIRMATION LOSES RECORDS. The connector cannot

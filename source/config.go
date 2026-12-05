@@ -171,8 +171,8 @@ type Config struct {
 	// whole time Debezium ran up to the exported offset, its Kafka Connect
 	// config had `errors.tolerance=none`,
 	// `event.processing.failure.handling.mode=fail`, and producer acks `all`
-	// (the connector's `producer.override.acks`, or the worker's
-	// `producer.acks`), with the topics' `min.insync.replicas` above 1 and
+	// (or `-1`, the same setting) in the connector's `producer.override.acks`,
+	// or the worker's `producer.acks`, with the topics' `min.insync.replicas` above 1 and
 	// unclean leader election off. Under any other setting Debezium can commit
 	// an offset past a record that never reached Kafka, and the import skips
 	// that record: A FALSE CONFIRMATION LOSES RECORDS. The connector cannot

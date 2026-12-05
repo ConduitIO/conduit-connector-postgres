@@ -598,10 +598,12 @@ func (co *cutover) openSource(setting string) sdk.Source {
 		"logrepl.slotName": co.conduitSlot, "logrepl.publicationName": co.conduitPub,
 		"logrepl.autoCleanup": "false", "logrepl.withAvroSchema": "false",
 		"logrepl.import.debeziumOffset": setting,
-		// #501: this stack's worker and connector set none of
-		// errors.tolerance, event.processing.failure.handling.mode or the
-		// producer acks, so they run with errors.tolerance=none,
-		// event.processing.failure.handling.mode=fail and acks=all.
+		// #501: the confirmation here is a test fixture. This test exercises
+		// the import mechanics, not a stack that qualifies for it: the
+		// worker and connector leave errors.tolerance,
+		// event.processing.failure.handling.mode and the producer acks at
+		// their defaults, but the stack is a single Kafka broker with
+		// min.insync.replicas=1, which does not meet the documented bar.
 		"logrepl.import.debeziumOffset.confirmNoSkippedRecords": "true",
 		"sdk.schema.extract.key.enabled":                        "false", "sdk.schema.extract.payload.enabled": "false",
 	}, src.Config(), postgres.Connector.NewSpecification().SourceParams)
