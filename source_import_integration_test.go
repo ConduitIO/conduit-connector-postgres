@@ -19,11 +19,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-postgres/source"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/test"
@@ -191,17 +194,33 @@ func (f *importFixture) setting(t *testing.T, offset map[string]any, modify func
 
 func (f *importFixture) open(t *testing.T, setting string, pos opencdc.Position) (sdk.Source, error) {
 	t.Helper()
+	return f.openConfig(t, setting, pos, true, true)
+}
+
+// openConfig opens a source with the import setting. confirm sets
+// logrepl.import.debeziumOffset.confirmNoSkippedRecords (#501). With validate
+// the config goes through sdk.Util.ParseConfig, which runs Validate, as
+// Conduit does; without it the confirmation is cleared after parsing, so Open
+// sees a config that never passed Validate (a host that skips it).
+func (f *importFixture) openConfig(t *testing.T, setting string, pos opencdc.Position, confirm, validate bool) (sdk.Source, error) {
+	t.Helper()
 	src := Connector.NewSource()
 	if err := sdk.Util.ParseConfig(f.ctx, map[string]string{
 		"url": test.RepmgrConnString, "tables": f.table, "cdcMode": "logrepl",
 		"snapshotMode": "never", "logrepl.slotName": f.slot, "logrepl.publicationName": f.pub,
 		"logrepl.autoCleanup": "false", "logrepl.withAvroSchema": "false",
-		"logrepl.import.debeziumOffset":  setting,
-		"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
+		"logrepl.import.debeziumOffset":                         setting,
+		"logrepl.import.debeziumOffset.confirmNoSkippedRecords": strconv.FormatBool(confirm || !validate),
+		"sdk.schema.extract.key.enabled":                        "false", "sdk.schema.extract.payload.enabled": "false",
 	}, src.Config(), Connector.NewSpecification().SourceParams); err != nil {
+		if validate {
+			return nil, err
+		}
 		t.Fatal(err)
 	}
-	if err := src.Config().Validate(f.ctx); err != nil {
+	if !validate {
+		src.Config().(*source.Config).LogreplImportDebeziumOffsetConfirmNoSkippedRecords = confirm
+	} else if err := src.Config().Validate(f.ctx); err != nil {
 		return nil, err
 	}
 	if err := src.Open(f.ctx, pos); err != nil {
@@ -433,6 +452,130 @@ func TestImport_Refusals(t *testing.T) {
 			is.True(err != nil)
 			is.Equal(dbzoffset.CodeOf(err), tc.want)
 			is.Equal(f.slotFlush(t, f.slot), before)
+		})
+	}
+}
+
+// #501: an import without logrepl.import.debeziumOffset.confirmNoSkippedRecords
+// is refused by Validate and, for a host that skips Validate, by Open, before
+// the preflight and before anything reads or moves Conduit's slot. With the
+// confirmation the same setting imports (TestImport_ResumesMidTransaction and
+// the rest of this file open with it).
+func TestImport_UnconfirmedDeliveryIsRefused(t *testing.T) {
+	f := newImportFixture(t)
+	commits, _ := f.workload(t)
+	setting := f.setting(t, map[string]any{
+		"lsn_commit": uint64(commits[0].end), "lsn": uint64(commits[0].end), "messageType": "COMMIT",
+	}, nil)
+	before := f.slotFlush(t, f.slot)
+
+	for _, validate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("validate=%v", validate), func(t *testing.T) {
+			is := is.New(t)
+			src, err := f.openConfig(t, setting, nil, false, validate)
+			if src != nil {
+				_ = src.Teardown(context.Background())
+			}
+			is.Equal(dbzoffset.CodeOf(err), dbzoffset.CodeDeliveryUnconfirmed)
+			is.Equal(f.slotFlush(t, f.slot), before)
+		})
+	}
+
+	is := is.New(t)
+	src, err := f.openConfig(t, setting, nil, true, true)
+	is.NoErr(err)
+	ids, _ := readIDs(f.ctx, t, src, 5)
+	is.Equal(ids, []string{"10", "11", "12", "13", "20"})
+	is.NoErr(src.Teardown(context.Background()))
+}
+
+// #502 review: the recovery FixDeliveryUnconfirmed gives a pipeline that
+// imported an offset which may have skipped records. Setting snapshotMode:
+// initial on the existing pipeline does nothing (a CDC position never
+// snapshots, combined.go willSnapshot), so the fix says to delete the source
+// connector and create it again with no position. This checks both slot
+// outcomes of that: with logrepl.autoCleanup false the slot the import used
+// survives the delete and the new connector reuses it; with true (the
+// default) the delete drops the slot and publication and the new connector
+// creates them. Either way the new connector snapshots every row, including
+// the ones the import skipped (ids 1 and 2 are before lsn_commit here, which
+// stands in for records Debezium never delivered).
+func TestImport_RecreatedConnectorSnapshotsSkippedRows(t *testing.T) {
+	is := is.New(t)
+	f := newImportFixture(t)
+	commits, _ := f.workload(t)
+	setting := f.setting(t, map[string]any{
+		"lsn_commit": uint64(commits[0].end), "lsn": uint64(commits[0].end), "messageType": "COMMIT",
+	}, nil)
+
+	src, err := f.open(t, setting, nil)
+	is.NoErr(err)
+	ids, recs := readIDs(f.ctx, t, src, 5)
+	is.Equal(ids, []string{"10", "11", "12", "13", "20"}) // 1 and 2 were "skipped"
+	for _, r := range recs {
+		is.NoErr(src.Ack(f.ctx, r.Position))
+	}
+	eventually(t, "the slot to pass lsn_commit after the acks", func() bool {
+		return f.slotFlush(t, f.slot) > commits[0].end
+	})
+	is.NoErr(src.Teardown(context.Background()))
+
+	slotExists := func() bool {
+		var exists bool
+		is.NoErr(f.conn.QueryRow(f.ctx, "SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = $1)", f.slot).Scan(&exists))
+		return exists
+	}
+	all := []string{"1", "10", "11", "12", "13", "2", "20"}
+	baseCfg := func(autoCleanup bool) map[string]string {
+		return map[string]string{
+			"url": test.RepmgrConnString, "tables": f.table, "cdcMode": "logrepl",
+			"snapshotMode": "initial", "logrepl.slotName": f.slot, "logrepl.publicationName": f.pub,
+			"logrepl.autoCleanup": strconv.FormatBool(autoCleanup), "logrepl.withAvroSchema": "false",
+			"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
+		}
+	}
+
+	// The wrong recovery: the same connector, keeping its position, with
+	// snapshotMode: initial and the import setting removed. It resumes CDC
+	// and snapshots nothing, so 1 and 2 stay missing.
+	{
+		src := Connector.NewSource()
+		is.NoErr(sdk.Util.ParseConfig(f.ctx, baseCfg(false), src.Config(), Connector.NewSpecification().SourceParams))
+		is.NoErr(src.Open(f.ctx, recs[len(recs)-1].Position))
+		noMoreRecords(f.ctx, t, src)
+		is.NoErr(src.Teardown(context.Background()))
+	}
+
+	for _, autoCleanup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("autoCleanup=%v", autoCleanup), func(t *testing.T) {
+			is := is.New(t)
+			cfg := baseCfg(autoCleanup)
+			// Deleting the source connector: Conduit calls LifecycleOnDeleted
+			// with the config the connector last started with
+			// (LastActiveConfig). For a pipeline that imported before #501
+			// that is the import config with no confirmation; the delete must
+			// not be refused for it (#502 review).
+			deleted := baseCfg(autoCleanup)
+			deleted["snapshotMode"] = "never"
+			deleted["logrepl.import.debeziumOffset"] = setting
+			is.NoErr(Connector.NewSource().LifecycleOnDeleted(f.ctx, deleted))
+			is.Equal(slotExists(), !autoCleanup)
+			var pubExists bool
+			is.NoErr(f.conn.QueryRow(f.ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", f.pub).Scan(&pubExists))
+			is.Equal(pubExists, !autoCleanup)
+
+			// Creating it again: no position, snapshotMode initial, no import.
+			src := Connector.NewSource()
+			is.NoErr(sdk.Util.ParseConfig(f.ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+			is.NoErr(src.Open(f.ctx, nil))
+			defer func() { is.NoErr(src.Teardown(context.Background())) }()
+			ids, recs := readIDs(f.ctx, t, src, len(all))
+			sort.Strings(ids)
+			is.Equal(ids, all) // every row, including the skipped 1 and 2
+			for _, r := range recs {
+				is.Equal(r.Operation, opencdc.OperationSnapshot)
+			}
+			is.True(slotExists())
 		})
 	}
 }

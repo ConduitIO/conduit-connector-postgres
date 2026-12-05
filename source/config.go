@@ -162,6 +162,22 @@ type Config struct {
 	// never creates. Requires Conduit v0.19.0 or later, which acks a record
 	// only after its position is persisted.
 	LogreplImportDebeziumOffset string `json:"logrepl.import.debeziumOffset"`
+
+	// LogreplImportDebeziumOffsetConfirmNoSkippedRecords states that the
+	// Debezium connector whose offset logrepl.import.debeziumOffset imports
+	// delivered every record up to that offset to Kafka. Without it, a config
+	// that sets logrepl.import.debeziumOffset is refused with
+	// `postgres.import.delivery_unconfirmed`. Set it to true only if, for the
+	// whole time Debezium ran up to the exported offset, its Kafka Connect
+	// config had `errors.tolerance=none`,
+	// `event.processing.failure.handling.mode=fail`, and producer acks `all`
+	// (or `-1`, the same setting) in the connector's `producer.override.acks`,
+	// or the worker's `producer.acks`, with the topics' `min.insync.replicas` above 1 and
+	// unclean leader election off. Under any other setting Debezium can commit
+	// an offset past a record that never reached Kafka, and the import skips
+	// that record: A FALSE CONFIRMATION LOSES RECORDS. The connector cannot
+	// read the Kafka Connect config, so it cannot check this itself.
+	LogreplImportDebeziumOffsetConfirmNoSkippedRecords bool `json:"logrepl.import.debeziumOffset.confirmNoSkippedRecords" default:"false"`
 }
 
 // DebeziumImport parses LogreplImportDebeziumOffset. It returns nil and no
@@ -184,6 +200,19 @@ func (c *Config) ValidateImport() error {
 	imp, err := c.DebeziumImport()
 	if err != nil || imp == nil {
 		return err
+	}
+	// Invariant 3: Debezium can commit an offset past a record it failed to
+	// deliver (errors.tolerance=all, a non-fail
+	// event.processing.failure.handling.mode, producer acks 0 or 1), and
+	// importing that offset skips the record. Only the operator can see the
+	// Kafka Connect config, so the import is refused until they confirm it
+	// (#501).
+	// guard: import-delivery-unconfirmed-refused tests=^TestConfig_ValidateImport$
+	if !c.LogreplImportDebeziumOffsetConfirmNoSkippedRecords {
+		return &dbzoffset.Error{Code: dbzoffset.CodeDeliveryUnconfirmed, Path: dbzoffset.ConfirmPath,
+			Message: dbzoffset.SettingPath + " is set without " + dbzoffset.ConfirmPath + "; the connector cannot " +
+				"tell whether Debezium skipped records before the offset it committed",
+			Fix: dbzoffset.FixDeliveryUnconfirmed}
 	}
 	if c.SnapshotMode != SnapshotModeNever {
 		return &dbzoffset.Error{Code: dbzoffset.CodeSnapshotModeConflict, Path: "snapshotMode",

@@ -1,7 +1,8 @@
-# Every `// guard:` marker in source/logrepl and source/position. tools/guardmut fails when a name
+# Every `// guard:` marker under source/. tools/guardmut fails when a name
 # here has no marker (deleted or renamed) and when a marker is missing here. The
 # workflow also fails a PR that removes a line unless its body has
 # `guardmut-removed: <reason>`. Sorted; one name per line.
+import-delivery-unconfirmed-refused
 logrepl-ack-parses-history-for-pending-marker
 logrepl-ack-refuses-non-cdc
 logrepl-ack-refuses-zero-lsn
