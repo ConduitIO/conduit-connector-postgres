@@ -1053,7 +1053,7 @@ func (s *Subscription) checkImportSlot(ctx context.Context) error {
 			Code: dbzoffset.CodeSlotInvalidated, Path: "logrepl.slotName",
 			Message: fmt.Sprintf("replication slot %q has restart_lsn %s past its confirmed_flush_lsn %s; its confirmed position was moved back",
 				s.SlotName, slot.RestartLSN, slot.ConfirmedFlushLSN),
-			Fix: "The slot cannot prove which changes it still holds. Go back to Debezium with the manual runbook (`conduit migrate kafka-connect --check-rollback`) and cut over again with a new slot, or re-snapshot.",
+			Fix: "The slot cannot prove which changes it still holds. " + dbzoffset.FixBackToDebezium,
 		}
 	}
 	s.ImportFloor = slot.ConfirmedFlushLSN
@@ -1063,7 +1063,7 @@ func (s *Subscription) checkImportSlot(ctx context.Context) error {
 			Code: dbzoffset.CodeSlotAhead, Path: "logrepl.slotName",
 			Message: fmt.Sprintf("replication slot %q moved to confirmed_flush_lsn %s after the preflight, past Debezium's lsn_commit %s",
 				s.SlotName, slot.ConfirmedFlushLSN, s.ImportCeiling),
-			Fix: "Something else consumed Conduit's slot. Stop it, go back to Debezium with the manual runbook (`conduit migrate kafka-connect --check-rollback`), then cut over again.",
+			Fix: "Something else consumed Conduit's slot. Stop it. " + dbzoffset.FixBackToDebezium,
 		}
 	}
 	return nil

@@ -330,7 +330,7 @@ func subscriptionError(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, err
 		return &dbzoffset.Error{
 			Code: dbzoffset.CodeSlotMissing, Path: slotNamePath,
 			Message: fmt.Sprintf("replication slot %q does not exist (it was dropped after the preflight)", c.SlotName),
-			Fix:     "Go back to Debezium with the manual runbook, gated by `conduit migrate kafka-connect --check-rollback`, then redo the cutover. Import mode never creates a slot.",
+			Fix:     "Conduit's slot does not exist, and import mode never creates one. " + dbzoffset.FixBackToDebezium,
 		}
 	}
 	return newSlotGapError(c.SlotName, slotGapPositions{saved: describeSavedPosition(c), newSlotStart: currentWAL(ctx, pool)})
@@ -560,7 +560,7 @@ func applyImport(ctx context.Context, sub *internal.Subscription, imp *dbzoffset
 			Code: dbzoffset.CodeSlotAhead, Path: slotNamePath,
 			Message: fmt.Sprintf("replication slot %q moved to confirmed_flush_lsn %s, past Debezium's lsn_commit %s",
 				sub.SlotName, sub.ConfirmedFlushLSN, plan.SkipCommitsBelow),
-			Fix: "Something else consumed Conduit's slot. Stop it, go back to Debezium with the manual runbook (`conduit migrate kafka-connect --check-rollback`), then cut over again.",
+			Fix: "Something else consumed Conduit's slot. Stop it. " + dbzoffset.FixBackToDebezium,
 		}
 	}
 	commitLSN, seq, _ := plan.ResumeKey() // ParseSetting guarantees Lc != 0

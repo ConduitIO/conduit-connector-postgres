@@ -26,16 +26,17 @@
 // # Core types
 //
 //   - [Setting] is the JSON value of the connector setting
-//     `logrepl.import.debeziumOffset` (D2). `conduit migrate kafka-connect`
-//     writes it; [ParseSetting] reads and validates it.
+//     `logrepl.import.debeziumOffset` (D2). An operator sets it by hand today;
+//     no Conduit command writes it into a pipeline config yet. [ParseSetting]
+//     reads and validates it.
 //   - [Offset] is Debezium's raw offset map, parsed. [ParseOffset] runs the
 //     offset-only checks of S5 (items 1 to 4) in the design's order.
 //   - [Plan] is the resume point computed from an offset (D4): skip every
 //     transaction whose commit LSN is below Debezium's `lsn_commit`, plus, for
 //     an offset taken mid-transaction, the partial rule for that transaction.
 //   - [Filter] applies a Plan to a replication stream. The connector's
-//     subscription and the CLI's `--peek` dry run use the same Filter, so the
-//     dry run predicts exactly what the connector skips.
+//     subscription and any dry run should use the same Filter, so the dry run
+//     predicts exactly what the connector skips.
 //   - [Error] carries a stable code (`postgres.import.*`), the config path and
 //     a suggested fix. The CLI passes the code through unchanged.
 //

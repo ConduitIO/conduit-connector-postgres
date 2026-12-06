@@ -154,21 +154,28 @@ type Config struct {
 	JSONInvalidUTF8 types.JSONInvalidUTF8 `json:"json.invalidUTF8" validate:"inclusion=base64|halt" default:"base64"`
 
 	// LogreplImportDebeziumOffset starts the pipeline from a Debezium Postgres
-	// connector's committed offset instead of a snapshot. It is written by
-	// `conduit migrate kafka-connect --cutover`, not by hand. It applies only
+	// connector's committed offset instead of a snapshot. You set it by hand;
+	// no Conduit command writes it into a pipeline config yet. It applies only
 	// while the pipeline has no position: the first acknowledged record writes
-	// an ordinary position and the setting is ignored from then on (remove it
-	// once the import is complete). Requires snapshotMode "never" and cdcMode
-	// "logrepl", and an existing slot and publication, which import mode
-	// never creates. Requires Conduit v0.19.0 or later, which acks a record
-	// only after its position is persisted.
+	// an ordinary position, and from then on the connector ignores the offset
+	// and logs a warning. Remove the setting once the import is complete.
+	// Configuration is validated before the connector checks for a position,
+	// so a config that still sets this value without
+	// logrepl.import.debeziumOffset.confirmNoSkippedRecords is refused with
+	// `postgres.import.delivery_unconfirmed` even after the import finished;
+	// remove the setting, or confirm it. Requires snapshotMode "never" and
+	// cdcMode "logrepl", and an existing slot and publication, which import
+	// mode never creates. Requires Conduit v0.19.0 or later, which acks a
+	// record only after its position is persisted.
 	LogreplImportDebeziumOffset string `json:"logrepl.import.debeziumOffset"`
 
-	// LogreplImportDebeziumOffsetConfirmNoSkippedRecords states that the
-	// Debezium connector whose offset logrepl.import.debeziumOffset imports
-	// delivered every record up to that offset to Kafka. Without it, a config
-	// that sets logrepl.import.debeziumOffset is refused with
-	// `postgres.import.delivery_unconfirmed`. Set it to true only if, for the
+	// LogreplImportDebeziumOffsetConfirmNoSkippedRecords is the operator's
+	// attestation that the Debezium connector whose offset
+	// logrepl.import.debeziumOffset imports delivered every record up to that
+	// offset to Kafka. Without it, a config that sets
+	// logrepl.import.debeziumOffset is refused with
+	// `postgres.import.delivery_unconfirmed`, on every start, whether or not
+	// the pipeline already has a position. Set it to true only if, for the
 	// whole time Debezium ran up to the exported offset, its Kafka Connect
 	// config had `errors.tolerance=none`,
 	// `event.processing.failure.handling.mode=fail`, and producer acks `all`
@@ -199,8 +206,8 @@ type DebeziumConfig struct {
 	Compat string `json:"compat" default:"3.5"`
 	// Version is the source.version value. Empty means the release the
 	// output was verified against for the compat level (2.7.4.Final for
-	// 2.6, 3.7.0.Final for 3.5). `conduit migrate kafka-connect` sets the
-	// version of the connector it replaces.
+	// 2.6, 3.7.0.Final for 3.5). Set it by hand to the Debezium
+	// version that produced the offset; no Conduit command sets it.
 	Version string `json:"version"`
 	// FormatVersion is the revision of Conduit's emulation; only 1 exists.
 	FormatVersion int `json:"format.version" default:"1"`
@@ -357,7 +364,7 @@ func (c *Config) ValidateImport() error {
 	if c.LogreplSlotName == imp.Setting.DebeziumSlotName {
 		return &dbzoffset.Error{Code: dbzoffset.CodeSlotReuseUnsupported, Path: "logrepl.slotName",
 			Message: fmt.Sprintf("logrepl.slotName %q is Debezium's slot; reusing it is not supported in this version", c.LogreplSlotName),
-			Fix:     "Use the fresh slot `conduit migrate kafka-connect --cutover` created (`--slot-strategy fresh`). Reusing Debezium's slot arrives in a later release."}
+			Fix:     dbzoffset.FixSlotReuse}
 	}
 	return nil
 }

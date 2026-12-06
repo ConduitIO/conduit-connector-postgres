@@ -37,9 +37,8 @@ const (
 )
 
 // Setting is the value of `logrepl.import.debeziumOffset` (D2, S3, S4, S13).
-// `conduit migrate kafka-connect` builds it from the Kafka Connect config,
-// the committed offset and the cutover it ran; people do not normally write
-// it by hand.
+// An operator builds it by hand from the Kafka Connect config and the
+// committed offset; no Conduit command writes it into a pipeline config yet.
 type Setting struct {
 	// Format must be FormatV1.
 	Format string `json:"format"`
@@ -260,7 +259,7 @@ func checkDebeziumVersion(v string, allowUntested bool) (string, error) {
 	}
 	if !allowUntested {
 		return "", newError(CodeDebeziumVersionUntested, path,
-			fmt.Sprintf("Run Debezium %s for the cutover, or, after reviewing the dry run's resume point, re-run the cutover with the explicit override (the setting's allowUntestedDebeziumVersion: true). Otherwise re-snapshot.",
+			fmt.Sprintf("Run Debezium %s, or, after reviewing the resume point, set the explicit override (the setting's allowUntestedDebeziumVersion: true). Otherwise re-snapshot.",
 				strings.Join(VerifiedDebeziumLines, " or ")),
 			"offsets of Debezium %s (the %s line) were not captured and verified for this connector (verified: %s)",
 			v, line, strings.Join(VerifiedDebeziumLines, ", "))
