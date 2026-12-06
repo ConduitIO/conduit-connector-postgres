@@ -100,8 +100,9 @@ type Config struct {
 	// that DATA LOSS. Leave it false (the default) and the connector refuses to
 	// start with the error `postgres.source.slot_wal_gap` or
 	// `postgres.source.slot_replaced` instead. Use it only after deciding that
-	// the destination can be repaired some other way, and remove it once the
-	// pipeline has resumed.
+	// the destination can be repaired some other way, and remove it after a
+	// record has been delivered (until a position with the new slot key is
+	// saved, a restart from the old position is refused again).
 	LogreplAllowWALGap bool `json:"logrepl.allowWALGap" default:"false"`
 
 	// LogreplSlotIdentityCheckTimeout bounds the replication slot identity
