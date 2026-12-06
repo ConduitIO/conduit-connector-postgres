@@ -207,8 +207,8 @@ func (p Plan) ExpectedDuplicates() string {
 // the same Plan only while the position is still empty; after the first ack
 // the version 2 position rules and no Filter is used (D4).
 //
-// The connector's subscription and the CLI's --peek run the same Filter, so
-// the dry run predicts what the connector skips.
+// The connector's subscription and any dry run that wants to predict what the
+// connector skips should use the same Filter.
 type Filter struct {
 	plan Plan
 	// armed is true until the partial rule's transaction has been streamed.
@@ -224,7 +224,7 @@ type Filter struct {
 }
 
 // FilterStats counts what a Filter decided, for the Q5 duplicate logging and
-// for --peek.
+// for dry runs.
 type FilterStats struct {
 	// TransactionsSkipped counts transactions the base rule skipped whole.
 	TransactionsSkipped uint64

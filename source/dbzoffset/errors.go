@@ -108,11 +108,17 @@ const SettingPath = "logrepl.import.debeziumOffset"
 const ConfirmPath = "logrepl.import.debeziumOffset.confirmNoSkippedRecords"
 
 // FixBackToDebezium is the shared recovery step for an import whose slot is
-// missing, moved or unprovable. It names only steps an operator can take by
-// hand today: Debezium keeps its own slot, so restarting it loses nothing.
-const FixBackToDebezium = "Restart the Debezium connector: its own slot still holds everything from its committed " +
-	"offset. Then create a new slot with the `pgoutput` plugin by hand and set the import up again from a fresh " +
-	"export of Debezium's offset."
+// missing, moved or unprovable. Nothing in the connector checks Debezium's
+// slot, so the advice is conditional: restarting Debezium is safe only when
+// its slot still exists with its WAL, and it names only steps an operator can
+// take by hand today.
+const FixBackToDebezium = "Before restarting Debezium, check `pg_replication_slots` on the source database: " +
+	"Debezium's slot must exist, its `wal_status` must not be `lost`, and its `confirmed_flush_lsn` must be at " +
+	"or before the committed offset. Only if all three hold, restart Debezium (its slot still holds everything " +
+	"from that offset), create a new slot with the `pgoutput` plugin by hand, and set the import up again from a " +
+	"fresh export of Debezium's offset. If any of them does not hold (for example `slot.drop.on.stop` dropped the " +
+	"slot, so a restarted Debezium recreates it and skips changes), do not restart Debezium: re-snapshot (a new " +
+	"pipeline with `snapshotMode: initial`)."
 
 // FixSlotReuse is the fix for CodeSlotReuseUnsupported. It names only steps an
 // operator can take by hand today.
@@ -134,7 +140,7 @@ const (
 		"a captured table. Wait for an offset flush (`offset.flush.interval.ms`), then retry."
 	fixIncrementalSnapshot = "Let the incremental snapshot finish, or stop it with Debezium's `stop-snapshot` " +
 		"signal, then retry."
-	fixSlotAheadOffline = "Debezium's committed offset never reached Conduit's slot. " +
+	fixSlotAheadOffline = "Debezium's committed offset never reached Conduit's slot, and the connector has not checked Debezium's slot. " +
 		FixBackToDebezium + " Export the offset again only after Debezium's committed offset has passed the new slot's start."
 	fixPluginUnsupported = "This offset is not importable. Re-snapshot (a new pipeline with " +
 		"`snapshotMode: initial`), or dual-run Debezium and Conduit and cut over without an offset."

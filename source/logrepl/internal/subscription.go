@@ -1053,7 +1053,7 @@ func (s *Subscription) checkImportSlot(ctx context.Context) error {
 			Code: dbzoffset.CodeSlotInvalidated, Path: "logrepl.slotName",
 			Message: fmt.Sprintf("replication slot %q has restart_lsn %s past its confirmed_flush_lsn %s; its confirmed position was moved back",
 				s.SlotName, slot.RestartLSN, slot.ConfirmedFlushLSN),
-			Fix: "The slot cannot prove which changes it still holds. " + dbzoffset.FixBackToDebezium + " Otherwise re-snapshot.",
+			Fix: "The slot cannot prove which changes it still holds. " + dbzoffset.FixBackToDebezium,
 		}
 	}
 	s.ImportFloor = slot.ConfirmedFlushLSN

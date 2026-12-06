@@ -35,8 +35,8 @@
 //     transaction whose commit LSN is below Debezium's `lsn_commit`, plus, for
 //     an offset taken mid-transaction, the partial rule for that transaction.
 //   - [Filter] applies a Plan to a replication stream. The connector's
-//     subscription and the CLI's `--peek` dry run use the same Filter, so the
-//     dry run predicts exactly what the connector skips.
+//     subscription and any dry run should use the same Filter, so the dry run
+//     predicts exactly what the connector skips.
 //   - [Error] carries a stable code (`postgres.import.*`), the config path and
 //     a suggested fix. The CLI passes the code through unchanged.
 //

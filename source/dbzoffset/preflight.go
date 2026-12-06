@@ -77,8 +77,8 @@ const (
 	fixSlotPlugin   = "The slot must use the `pgoutput` plugin. " + FixBackToDebezium
 	fixSlotActive   = "Stop the other consumer of the slot."
 	fixInvalidated  = "The slot lost its WAL. Re-snapshot (a new pipeline with `snapshotMode: initial`)."
-	fixSlotAhead    = "Something consumed Conduit's slot past Debezium's offset. " + FixBackToDebezium + " If Debezium's slot is lost, re-snapshot."
-	fixRetreated    = "The slot cannot prove which changes it still holds. " + FixBackToDebezium + " Otherwise re-snapshot."
+	fixSlotAhead    = "Something consumed Conduit's slot past Debezium's offset. " + FixBackToDebezium
+	fixRetreated    = "The slot cannot prove which changes it still holds. " + FixBackToDebezium
 	fixSlotDatabase = "Fix `url`: the slot belongs to another database."
 	fixPublication  = "Repair the publication, then create a new slot by hand after the repair and set the import up again from a fresh export of the offset. Never add tables to a publication that an existing slot will decode from: pgoutput reads the historic catalog and silently skips their earlier WAL."
 	fixNotCaptured  = "Remove those tables from this pipeline and add them in a separate pipeline with a snapshot."
