@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/internal/chaospoint"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
+	"github.com/conduitio/conduit-connector-postgres/source/debezium"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/snapshot"
 	"github.com/conduitio/conduit-connector-postgres/source/types"
@@ -102,6 +103,10 @@ type Config struct {
 	// UTF-8 (json.invalidUTF8); one policy for both, so a (table, column) is
 	// warned about once. nil is the default, base64.
 	JSON *types.JSONPolicy
+	// Debezium switches the CDC records to the Debezium mode, nil in the
+	// default mode. The source validated it; it is never combined with a
+	// snapshot in this version.
+	Debezium *debezium.Settings
 }
 
 // DefaultCDCBatchSize is the CDC streaming batch size the connector falls back
@@ -172,11 +177,18 @@ func effectiveCDCBatchSize(n int) int {
 // Validate performs validation tasks on the config.
 func (c Config) Validate() error {
 	var errs []error
-	// make sure we have all table keys
+	// make sure we have all table keys; the Debezium mode keys on the
+	// catalog's primary key per relation instead (composite and absent keys
+	// included)
 	for _, tableName := range c.Tables {
-		if c.TableKeys[tableName] == "" {
+		if c.Debezium == nil && c.TableKeys[tableName] == "" {
 			errs = append(errs, fmt.Errorf("missing key for table %q", tableName))
 		}
+	}
+	// Invariant 3: no snapshot in the Debezium mode yet; refuse instead of snapshotting in the default shape.
+	// guard: logrepl-dbz-combined-no-snapshot tests=^TestConfig_Validate_DebeziumCannotSnapshot$
+	if c.Debezium != nil && c.WithSnapshot {
+		errs = append(errs, errors.New("the Debezium mode cannot snapshot in this version"))
 	}
 
 	if _, err := ParseSchemaDriftPolicy(string(c.SchemaDriftPolicy)); err != nil {
@@ -378,6 +390,7 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		IdentityCheckTimeout: c.conf.IdentityCheckTimeout,
 		BeaconFailureTimeout: c.conf.BeaconFailureTimeout,
 		JSON:                 c.conf.JSON,
+		Debezium:             c.conf.Debezium,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create CDC iterator: %w", err)

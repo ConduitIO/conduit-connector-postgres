@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
+	"github.com/conduitio/conduit-connector-postgres/source/debezium"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/schema"
@@ -74,6 +75,9 @@ type CDCConfig struct {
 	// BeaconFailureTimeout is how long failing beacons may hold an idle slot
 	// back (internal.Beacons.Abandoned); zero means the default.
 	BeaconFailureTimeout time.Duration
+	// Debezium switches the handler to Debezium-mode records, nil in the
+	// default mode.
+	Debezium *debezium.Settings
 }
 
 // CDCIterator asynchronously listens for events from the logical replication
@@ -239,6 +243,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 			return nil, err
 		}
 	}
+	armDebezium(c, sub, handler, server)
 	// The handler stamps each record's position with the subscription's
 	// current change key. Set before the subscription goroutine starts.
 	handler.changeKey = sub.CurrentChange
@@ -253,6 +258,22 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 		slotIdentity: ident.identity,
 		walHistory:   history,
 	}, nil
+}
+
+// armDebezium pins the replication session settings the Debezium mode decodes
+// under and routes skipped changes to its builder. A no-op in the default mode.
+func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler, server internal.ServerInfo) {
+	if c.Debezium == nil {
+		return
+	}
+	sub.SessionParams = debezium.ReplicationSessionParams()
+	sub.OnSkip = handler.dbz.Skipped
+	// Debezium emits every pg_logical_emit_message to <prefix>.message; this
+	// version cannot (planned 6b), so the mode must see each one to refuse it
+	// or, on explicit opt-in, count it as skipped. Before Postgres 14 pgoutput
+	// sends none, to Debezium either.
+	sub.RequestMessages = server.Version >= internal.MinBeaconServerVersion
+	sub.OnMessage = newMessagePolicy(c.Debezium.SkipLogicalMessages).handle
 }
 
 // subscriptionOpener picks how NewCDCIterator gets its subscription: creating
@@ -999,6 +1020,11 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	}
 	handler.SetJSONPolicy(c.JSON)
 	handler.SetTableNamespaces(namespaces)
+	if c.Debezium != nil {
+		// Gated: the default mode builds records from pgx values and opens
+		// no catalog connection.
+		handler.dbz = debezium.NewBuilder(*c.Debezium, pool)
+	}
 	return handler, nil
 }
 

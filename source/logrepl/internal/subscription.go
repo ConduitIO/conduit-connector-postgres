@@ -63,6 +63,16 @@ type Subscription struct {
 	// subscription creation (F0 in the offset-import design).
 	ConfirmedFlushLSN pglogrepl.LSN
 
+	// OnSkip, when set, is called for every change the resume point or the
+	// import's partial rule skips, before it is dropped. The Debezium mode
+	// uses it to keep numbering a transaction's events across the skipped
+	// part (provide.transaction.metadata). An error stops the subscription.
+	// Set before Run; called on the subscription goroutine.
+	OnSkip func(ctx context.Context, m pglogrepl.Message, lsn pglogrepl.LSN) error
+	// SessionParams are run-time parameters for the streaming replication
+	// connection, nil outside the Debezium mode, which pins the settings that
+	// change pgoutput's text form of values. Set before Run.
+	SessionParams map[string]string
 	// Import is the Debezium offset import's partial rule (#341 D4), nil
 	// outside import mode. Set before Run; used only on the Run goroutine.
 	Import *dbzoffset.Filter
@@ -81,6 +91,17 @@ type Subscription struct {
 	// idle slot is never advanced past what the last beacon received
 	// certifies (Beacons.Cap, see reportedPositions). Set before Run.
 	Beacons *Beacons
+	// OnMessage, when set, receives every logical decoding message that is
+	// not one of our own slot identity beacons, and a non-nil error stops the
+	// stream. Setting it also makes the stream ask pgoutput for messages
+	// (RequestMessages decides, because only Postgres 14 and later sends
+	// them). Without it, such messages are not requested and any that arrive
+	// are ignored: they are not changes and carry no key. Set before Run.
+	OnMessage func(ctx context.Context, m *pglogrepl.LogicalDecodingMessage) error
+	// RequestMessages asks pgoutput to send logical decoding messages even
+	// when there are no beacons. Set by the caller only for a server that can
+	// send them. Set before Run.
+	RequestMessages bool
 	// VerifyHeld, when set, checks the slot once START_REPLICATION holds it,
 	// before anything is sent on the stream (#442): a slot dropped and
 	// created again after the identity check and before the stream took it
@@ -587,6 +608,19 @@ func (s *Subscription) handleXLogData(ctx context.Context, copyDataMsg *pgproto3
 		if s.Beacons != nil {
 			s.Beacons.observe(ctx, m, s.reportedFlush)
 		}
+		if m.Prefix == BeaconPrefix {
+			// Ours (this run's or an earlier run's): never a user message.
+			return nil
+		}
+		if s.OnMessage != nil {
+			// Invariant 3: a message the caller must not lose is handed over
+			// before anything after it is read; its error stops the stream
+			// without acknowledging past it.
+			// guard: logrepl-message-hook-error tests=^TestSubscription_ForeignMessageStopsTheStream$
+			if err := s.OnMessage(ctx, m); err != nil {
+				return err
+			}
+		}
 		return nil
 	case *pglogrepl.BeginMessage:
 		s.change = ChangeKey{CommitLSN: m.FinalLSN}
@@ -604,7 +638,7 @@ func (s *Subscription) handleXLogData(ctx context.Context, copyDataMsg *pgproto3
 				Uint64("seq", s.change.Seq).
 				Stringer("lsn", xld.WALStart).
 				Msg("skipping change delivered before the restart")
-			return nil
+			return s.onSkip(ctx, logicalMsg, xld.WALStart)
 		}
 		// Invariant 3 (#341 D4, partial rule): inside the transaction the
 		// Debezium offset was taken in, skip only changes below the offset's
@@ -616,7 +650,7 @@ func (s *Subscription) handleXLogData(ctx context.Context, copyDataMsg *pgproto3
 				Uint64("seq", s.change.Seq).
 				Stringer("lsn", xld.WALStart).
 				Msg("skipping change Debezium delivered before its offset")
-			return nil
+			return s.onSkip(ctx, logicalMsg, xld.WALStart)
 		}
 	case *pglogrepl.CommitMessage:
 		if s.Import != nil {
@@ -656,6 +690,16 @@ func (s *Subscription) handleXLogData(ctx context.Context, copyDataMsg *pgproto3
 // goroutine.
 func (s *Subscription) CurrentTx() (uint32, time.Time) {
 	return s.changeXid, s.changeCommitTime
+}
+
+func (s *Subscription) onSkip(ctx context.Context, m pglogrepl.Message, lsn pglogrepl.LSN) error {
+	if s.OnSkip == nil {
+		return nil
+	}
+	if err := s.OnSkip(ctx, m, lsn); err != nil {
+		return fmt.Errorf("handler error on a skipped change: %w", err)
+	}
+	return nil
 }
 
 // CurrentChange returns the key of the change being handled. The handler
@@ -807,7 +851,7 @@ func (s *Subscription) startReplication(ctx context.Context) error {
 		s.beforeAcquire()
 	}
 
-	conn, err := s.pool.Acquire(cpool.WithReplication(ctx))
+	conn, err := s.pool.Acquire(cpool.WithReplication(cpool.WithSessionParams(ctx, s.SessionParams)))
 	if err != nil {
 		return fmt.Errorf("could not establish replication connection: %w", err)
 	}
@@ -821,8 +865,9 @@ func (s *Subscription) startReplication(ctx context.Context) error {
 		`"proto_version" '1'`,
 		fmt.Sprintf(`"publication_names" '%s'`, s.Publication),
 	}
-	if s.Beacons != nil {
-		// The slot identity beacons are logical decoding messages (#442).
+	if s.Beacons != nil || s.RequestMessages {
+		// The slot identity beacons are logical decoding messages (#442),
+		// and the Debezium mode must see every message to refuse it.
 		pluginArgs = append(pluginArgs, `"messages" 'true'`)
 	}
 

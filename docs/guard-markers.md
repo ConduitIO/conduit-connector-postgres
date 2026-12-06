@@ -47,3 +47,15 @@ refusals (`checkSlotIdentity`'s `FindBeacon` error and `verifyCoveredTransaction
 `logrepl.allowWALGap` must never accept). Not marked yet: the
 WAL history checks (`checkWALHistory` is one `switch`, which the gate does not mutate) and the slot identity outcome
 `switch` in `cdc.go`; their tests are listed in the design document.
+
+## Debezium mode guards (#499)
+
+The Debezium mode adds fourteen: the logical decoding message refusal (`logrepl-dbz-logical-message-refused`, and
+`logrepl-message-hook-error` for the stream stopping on the hook's error), the start-time and stream-time
+identity-index refusals (`dbz-checktable-index-not-key`, `dbz-checktable-at-open`, `dbz-checkidentity-index-not-key`),
+the delete without an old key (`dbz-delete-key-unavailable`), the catalog skew refusals (`dbz-catalog-type-skew`,
+`dbz-key-column-skew`, `dbz-tuple-shape-skew`, `dbz-old-key-tuple-shape-skew`), and the configuration refusals
+(`dbz-standalone-refused`, `dbz-snapshot-mode-refused`, `dbz-schema-extract-refused`,
+`logrepl-dbz-combined-no-snapshot`). `make guardmut` scans `source` and `source.go`. Not marked: the
+`unsupported_type` and `value_out_of_range` refusals, which are error returns inside the decoders, not an `if` the gate can
+remove.
