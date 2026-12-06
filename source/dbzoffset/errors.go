@@ -123,7 +123,7 @@ const FixSlotReuse = "Set `logrepl.slotName` to a different slot than Debezium's
 // Fix texts (D11, D7, S5). They are part of the error contract: an operator,
 // or an agent, should be able to act on the message alone.
 const (
-	fixReexport = "Export the offset from Debezium again and set `" + SettingPath + "` again; " +
+	fixReexport = "Re-export the offset from Debezium and set `" + SettingPath + "` again; " +
 		"no Conduit command writes it into a pipeline config yet."
 	fixOffsetUnsupported = "This offset has no `lsn_commit`. Run the connector on a Debezium version that " +
 		"writes it (Debezium 2.x or 3.x; this connector's fixtures cover 2.7 and 3.2), let it commit an " +
