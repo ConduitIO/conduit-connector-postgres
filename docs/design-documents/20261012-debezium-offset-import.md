@@ -1,5 +1,20 @@
 # Resume from a Debezium offset (offset import)
 
+> **Status (2026-12-06): partly implemented. Read this before using any command in this document.**
+> The connector side exists: the `logrepl.import.debeziumOffset` setting and its
+> checks (including `logrepl.import.debeziumOffset.confirmNoSkippedRecords` since
+> v0.25.0) are in this repository and documented in the README.
+> The Conduit CLI side does not exist yet. These do **not** exist in Conduit today:
+> `--cutover`, `--check-rollback`, `--slot-strategy` (`fresh` and `reuse`) and
+> `--peek`, and no `conduit migrate kafka-connect` command writes
+> `logrepl.import.debeziumOffset` into a pipeline config. `--import-offset` there
+> only works with `--dry-run` and prints the computed resume point. The cutover
+> command is planned with Conduit v0.24 (ConduitIO/conduit#3615). Set the
+> connector setting by hand until then; see the README.
+> The design below is unchanged and describes the intended end state, including
+> references to "v0.21" that are now past. It is not a description of shipped
+> behaviour.
+
 ## Summary
 
 A team moving from Debezium Postgres on Kafka Connect to this connector should

@@ -193,8 +193,10 @@ duplicates (an upsert or keyed destination does).
 
 To accept the loss instead, set `logrepl.allowWALGap` to `true`. This is data
 loss: the skipped changes are never delivered, and the connector logs a warning
-when it takes the setting. Remove it after the pipeline has resumed, or the next
-lost slot is accepted with a warning only.
+when it takes the setting. Remove it after a record has been delivered, not
+before: until a position with the new slot key is saved, a restart from the old
+position is refused again. On an idle source, write a row to a captured table to
+get a record through. Left on, the next lost slot is accepted with a warning only.
 
 #### Resuming on a replication slot that was replaced
 
@@ -350,7 +352,7 @@ Moving the slot by hand: `pg_upgrade` (which recreates logical slots), a manual
 `pg_replication_slot_advance`, and a rollback to v0.17.4 or earlier that ran while
 the pipeline was idle all move the slot past the last beacon. The next start is
 refused with `postgres.source.slot_replaced`. When you know nothing was skipped,
-start once with `logrepl.allowWALGap: true` and remove it after the pipeline resumed.
+start once with `logrepl.allowWALGap: true` and remove it after a record has been delivered.
 `pg_upgrade` also refuses to migrate a slot that has not decoded all WAL, and the
 latest beacon is always ahead of the slot. Advance the stopped pipeline's slot with
 `pg_replication_slot_advance` before the upgrade, and only once the pipeline has
@@ -375,7 +377,7 @@ set to anything other than `fail`, or with producer acks other than `all`
 (`producer.override.acks` on the connector, or `producer.acks` on the worker, set to
 `0` or `1`). That record is in no Kafka topic, and an import of the offset resumes after
 it, so it never reaches Conduit either. The connector cannot read the Kafka Connect
-config, so you have to state it: from the release after v0.24.1, the import is refused with
+config, so you have to state it: since v0.25.0, the import is refused with
 `postgres.import.delivery_unconfirmed` unless
 `logrepl.import.debeziumOffset.confirmNoSkippedRecords` is `true`.
 
@@ -575,7 +577,7 @@ sends the delete without the key. Check with
 6. Start the pipeline. The advance moved the slot past the pipeline's saved position,
    so the connector can refuse it with `postgres.source.slot_replaced` (see "Resuming
    on a replication slot that was replaced"). If it does, start it once with
-   `logrepl.allowWALGap: true`, and remove the setting once it runs.
+   `logrepl.allowWALGap: true`, and remove the setting after a record has been delivered.
 
 **Skipping the transaction skips that change, and it skips the whole transaction,
 including its other changes to captured tables.** Skipping data is your decision and the
@@ -1460,8 +1462,9 @@ pipelines:
           # and the connector refuses to start with the error
           # `postgres.source.slot_wal_gap` or `postgres.source.slot_replaced`
           # instead. Use it only after deciding that the destination can be
-          # repaired some other way, and remove it once the pipeline has
-          # resumed.
+          # repaired some other way, and remove it after a record has been
+          # delivered (until a position with the new slot key is saved, a
+          # restart from the old position is refused again).
           # Type: bool
           # Required: no
           logrepl.allowWALGap: "false"
