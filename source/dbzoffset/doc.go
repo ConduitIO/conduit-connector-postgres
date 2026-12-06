@@ -26,8 +26,9 @@
 // # Core types
 //
 //   - [Setting] is the JSON value of the connector setting
-//     `logrepl.import.debeziumOffset` (D2). `conduit migrate kafka-connect`
-//     writes it; [ParseSetting] reads and validates it.
+//     `logrepl.import.debeziumOffset` (D2). An operator sets it by hand today;
+//     no Conduit command writes it into a pipeline config yet. [ParseSetting]
+//     reads and validates it.
 //   - [Offset] is Debezium's raw offset map, parsed. [ParseOffset] runs the
 //     offset-only checks of S5 (items 1 to 4) in the design's order.
 //   - [Plan] is the resume point computed from an offset (D4): skip every

@@ -119,7 +119,7 @@ func Preflight(ctx context.Context, q Querier, imp Import, t Target) (SlotState,
 	// dry run, which shares Preflight, refuses what the connector refuses.
 	if t.SlotName == imp.Setting.DebeziumSlotName {
 		return SlotState{}, newError(CodeSlotReuseUnsupported, "logrepl.slotName",
-			"Use the fresh slot `conduit migrate kafka-connect --cutover` created (`--slot-strategy fresh`). Reusing Debezium's slot arrives in a later release.",
+			FixSlotReuse,
 			"logrepl.slotName %q is Debezium's slot", t.SlotName)
 	}
 

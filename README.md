@@ -1471,23 +1471,30 @@ pipelines:
           # Required: no
           logrepl.autoCleanup: "true"
           # LogreplImportDebeziumOffset starts the pipeline from a Debezium
-          # Postgres connector's committed offset instead of a snapshot. It is
-          # written by `conduit migrate kafka-connect --cutover`, not by hand.
+          # Postgres connector's committed offset instead of a snapshot. You set
+          # it by hand; no Conduit command writes it into a pipeline config yet.
           # It applies only while the pipeline has no position: the first
-          # acknowledged record writes an ordinary position and the setting is
-          # ignored from then on (remove it once the import is complete).
-          # Requires snapshotMode "never" and cdcMode "logrepl", and an existing
-          # slot and publication, which import mode never creates. Requires
-          # Conduit v0.19.0 or later, which acks a record only after its
-          # position is persisted.
+          # acknowledged record writes an ordinary position, and from then on
+          # the connector ignores the offset and logs a warning. Remove the
+          # setting once the import is complete. Configuration is validated
+          # before the connector checks for a position, so a config that still
+          # sets this value without
+          # logrepl.import.debeziumOffset.confirmNoSkippedRecords is refused
+          # with `postgres.import.delivery_unconfirmed` even after the import
+          # finished; remove the setting, or confirm it. Requires snapshotMode
+          # "never" and cdcMode "logrepl", and an existing slot and publication,
+          # which import mode never creates. Requires Conduit v0.19.0 or later,
+          # which acks a record only after its position is persisted.
           # Type: string
           # Required: no
           logrepl.import.debeziumOffset: ""
-          # LogreplImportDebeziumOffsetConfirmNoSkippedRecords states that the
-          # Debezium connector whose offset logrepl.import.debeziumOffset
-          # imports delivered every record up to that offset to Kafka. Without
-          # it, a config that sets logrepl.import.debeziumOffset is refused with
-          # `postgres.import.delivery_unconfirmed`. Set it to true only if, for
+          # LogreplImportDebeziumOffsetConfirmNoSkippedRecords is the operator's
+          # attestation that the Debezium connector whose offset
+          # logrepl.import.debeziumOffset imports delivered every record up to
+          # that offset to Kafka. Without it, a config that sets
+          # logrepl.import.debeziumOffset is refused with
+          # `postgres.import.delivery_unconfirmed`, on every start, whether or
+          # not the pipeline already has a position. Set it to true only if, for
           # the whole time Debezium ran up to the exported offset, its Kafka
           # Connect config had `errors.tolerance=none`,
           # `event.processing.failure.handling.mode=fail`, and producer acks

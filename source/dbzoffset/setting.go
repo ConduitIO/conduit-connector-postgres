@@ -37,9 +37,8 @@ const (
 )
 
 // Setting is the value of `logrepl.import.debeziumOffset` (D2, S3, S4, S13).
-// `conduit migrate kafka-connect` builds it from the Kafka Connect config,
-// the committed offset and the cutover it ran; people do not normally write
-// it by hand.
+// An operator builds it by hand from the Kafka Connect config and the
+// committed offset; no Conduit command writes it into a pipeline config yet.
 type Setting struct {
 	// Format must be FormatV1.
 	Format string `json:"format"`

@@ -364,7 +364,7 @@ func (c *Config) ValidateImport() error {
 	if c.LogreplSlotName == imp.Setting.DebeziumSlotName {
 		return &dbzoffset.Error{Code: dbzoffset.CodeSlotReuseUnsupported, Path: "logrepl.slotName",
 			Message: fmt.Sprintf("logrepl.slotName %q is Debezium's slot; reusing it is not supported in this version", c.LogreplSlotName),
-			Fix:     "Use the fresh slot `conduit migrate kafka-connect --cutover` created (`--slot-strategy fresh`). Reusing Debezium's slot arrives in a later release."}
+			Fix:     dbzoffset.FixSlotReuse}
 	}
 	return nil
 }
