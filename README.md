@@ -1659,7 +1659,7 @@ pipelines:
           # Table is used as the target table into which records are inserted.
           # Type: string
           # Required: no
-          table: "{{ index .Metadata "opencdc.collection" }}"
+          table: "{{ index .Metadata \"opencdc.collection\" }}"
           # Maximum delay before an incomplete batch is written to the
           # destination.
           # Type: duration
