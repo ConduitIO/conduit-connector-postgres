@@ -70,24 +70,24 @@ var firstFixedRelease = map[int]int{
 // Fix texts for the checks that need Postgres.
 const (
 	fixFromFuture   = "The offset is from another server, or from one restored from a backup. Point `url` at the primary Debezium read from, and re-export the offset."
-	fixUnpatched    = "Upgrade Postgres to at least 14.13, 15.8, 16.4 or 17.0 (whichever is your major), then redo the cutover."
+	fixUnpatched    = "Upgrade Postgres to at least 14.13, 15.8, 16.4 or 17.0 (whichever is your major), then export the offset again and set the import up again."
 	fixUnsupported  = "Upgrade Postgres to 14.13 or later."
-	fixDBMismatch   = "Point `url` at the database Debezium read from, and re-export the offset with `conduit migrate kafka-connect`."
-	fixSlotMissing  = "Go back to Debezium with the manual runbook, gated by `conduit migrate kafka-connect --check-rollback`, then redo the cutover. Import mode never creates a slot."
-	fixSlotPlugin   = "Go back to Debezium with the manual runbook (`conduit migrate kafka-connect --check-rollback`), then redo the cutover; the slot must use pgoutput."
+	fixDBMismatch   = "Point `url` at the database Debezium read from, and export the offset again from that Debezium connector."
+	fixSlotMissing  = "Conduit's slot does not exist, and import mode never creates one. " + FixBackToDebezium
+	fixSlotPlugin   = "The slot must use the `pgoutput` plugin. " + FixBackToDebezium
 	fixSlotActive   = "Stop the other consumer of the slot."
 	fixInvalidated  = "The slot lost its WAL. Re-snapshot (a new pipeline with `snapshotMode: initial`)."
-	fixSlotAhead    = "Something consumed Conduit's slot past Debezium's offset. Go back to Debezium with the manual runbook (`conduit migrate kafka-connect --check-rollback`): Debezium's slot still holds everything from its offset. Then cut over again. If Debezium's slot is lost, re-snapshot."
-	fixRetreated    = "The slot cannot prove which changes it still holds. Go back to Debezium with the manual runbook (`conduit migrate kafka-connect --check-rollback`) and cut over again with a new slot, or re-snapshot."
+	fixSlotAhead    = "Something consumed Conduit's slot past Debezium's offset. " + FixBackToDebezium + " If Debezium's slot is lost, re-snapshot."
+	fixRetreated    = "The slot cannot prove which changes it still holds. " + FixBackToDebezium + " Otherwise re-snapshot."
 	fixSlotDatabase = "Fix `url`: the slot belongs to another database."
-	fixPublication  = "Repair the publication, then redo the cutover with a new fresh slot created after the repair. Never add tables to a publication that an existing slot will decode from: pgoutput reads the historic catalog and silently skips their earlier WAL."
+	fixPublication  = "Repair the publication, then create a new slot by hand after the repair and set the import up again from a fresh export of the offset. Never add tables to a publication that an existing slot will decode from: pgoutput reads the historic catalog and silently skips their earlier WAL."
 	fixNotCaptured  = "Remove those tables from this pipeline and add them in a separate pipeline with a snapshot."
 	// fixPublicationExtra also covers FOR ALL TABLES and FOR TABLES IN
 	// SCHEMA publications, whose membership cannot be trimmed table by
 	// table, and a publication cannot be changed under an existing slot (B3).
 	fixPublicationExtra = "Conduit's publication must list exactly the pipeline's tables: create a new publication " +
 		"with an explicit table list (CREATE PUBLICATION ... FOR TABLE ..., not FOR ALL TABLES or FOR TABLES IN " +
-		"SCHEMA), then redo the cutover with a new slot created after it. Tables Debezium did not capture go in a " +
+		"SCHEMA), then create a new slot after it and set the import up again from a fresh export of the offset. Tables Debezium did not capture go in a " +
 		"separate pipeline with a snapshot."
 )
 
@@ -269,7 +269,7 @@ func checkIdentity(ctx context.Context, q Querier, imp Import, t Target) error {
 		// S4: the partial rule's proof rests on the plugin Debezium used.
 		// The slot is the ground truth; the setting must agree with it.
 		return newError(CodePluginUnsupported, SettingPath+".plugin",
-			"Re-export the offset with `conduit migrate kafka-connect --dry-run` so the setting names the plugin Debezium's slot uses.",
+			"Export the offset again from Debezium so the setting names the plugin Debezium's slot uses.",
 			"the setting says Debezium used plugin %q, but its slot %q uses %q", imp.Setting.Plugin, name, r.plugin)
 	case r.confirmed == nil || *r.confirmed < imp.ConsistentPoint:
 		return newError(CodeDatabaseMismatch, path, fixDBMismatch,

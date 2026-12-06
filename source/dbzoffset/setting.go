@@ -259,7 +259,7 @@ func checkDebeziumVersion(v string, allowUntested bool) (string, error) {
 	}
 	if !allowUntested {
 		return "", newError(CodeDebeziumVersionUntested, path,
-			fmt.Sprintf("Run Debezium %s for the cutover, or, after reviewing the dry run's resume point, re-run the cutover with the explicit override (the setting's allowUntestedDebeziumVersion: true). Otherwise re-snapshot.",
+			fmt.Sprintf("Run Debezium %s, or, after reviewing the resume point, set the explicit override (the setting's allowUntestedDebeziumVersion: true). Otherwise re-snapshot.",
 				strings.Join(VerifiedDebeziumLines, " or ")),
 			"offsets of Debezium %s (the %s line) were not captured and verified for this connector (verified: %s)",
 			v, line, strings.Join(VerifiedDebeziumLines, ", "))

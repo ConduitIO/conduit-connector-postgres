@@ -107,6 +107,13 @@ const SettingPath = "logrepl.import.debeziumOffset"
 // delivered every record up to its committed offset (#501).
 const ConfirmPath = "logrepl.import.debeziumOffset.confirmNoSkippedRecords"
 
+// FixBackToDebezium is the shared recovery step for an import whose slot is
+// missing, moved or unprovable. It names only steps an operator can take by
+// hand today: Debezium keeps its own slot, so restarting it loses nothing.
+const FixBackToDebezium = "Restart the Debezium connector: its own slot still holds everything from its committed " +
+	"offset. Then create a new slot with the `pgoutput` plugin by hand and set the import up again from a fresh " +
+	"export of Debezium's offset."
+
 // FixSlotReuse is the fix for CodeSlotReuseUnsupported. It names only steps an
 // operator can take by hand today.
 const FixSlotReuse = "Set `logrepl.slotName` to a different slot than Debezium's. Create it yourself on the " +
@@ -116,8 +123,8 @@ const FixSlotReuse = "Set `logrepl.slotName` to a different slot than Debezium's
 // Fix texts (D11, D7, S5). They are part of the error contract: an operator,
 // or an agent, should be able to act on the message alone.
 const (
-	fixReexport = "Re-export the offset from Debezium and set `" + SettingPath + "` again; " +
-		"`conduit migrate kafka-connect --import-offset --dry-run` can print it, but no Conduit command writes it into a pipeline config yet."
+	fixReexport = "Export the offset from Debezium again and set `" + SettingPath + "` again; " +
+		"no Conduit command writes it into a pipeline config yet."
 	fixOffsetUnsupported = "This offset has no `lsn_commit`. Run the connector on a Debezium version that " +
 		"writes it (Debezium 2.x or 3.x; this connector's fixtures cover 2.7 and 3.2), let it commit an " +
 		"offset after at least one transaction, then retry."
@@ -127,9 +134,8 @@ const (
 		"a captured table. Wait for an offset flush (`offset.flush.interval.ms`), then retry."
 	fixIncrementalSnapshot = "Let the incremental snapshot finish, or stop it with Debezium's `stop-snapshot` " +
 		"signal, then retry."
-	fixSlotAheadOffline = "Debezium's committed offset never reached Conduit's slot. Go back to Debezium with " +
-		"the manual runbook (gated by `conduit migrate kafka-connect --check-rollback`): Debezium's slot still " +
-		"holds everything from its offset. Then run the cutover again; it waits until the offset passes the slot."
+	fixSlotAheadOffline = "Debezium's committed offset never reached Conduit's slot. " +
+		FixBackToDebezium + " Export the offset again only after Debezium's committed offset has passed the new slot's start."
 	fixPluginUnsupported = "This offset is not importable. Re-snapshot (a new pipeline with " +
 		"`snapshotMode: initial`), or dual-run Debezium and Conduit and cut over without an offset."
 	// FixDeliveryUnconfirmed names all three Debezium settings (#501).
