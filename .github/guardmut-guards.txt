@@ -13,6 +13,7 @@ dbz-schema-extract-refused
 dbz-snapshot-mode-refused
 dbz-standalone-refused
 dbz-tuple-shape-skew
+import-delivery-unconfirmed-refused
 logrepl-ack-parses-history-for-pending-marker
 logrepl-ack-refuses-non-cdc
 logrepl-ack-refuses-zero-lsn

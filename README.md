@@ -366,6 +366,45 @@ position, with the error code `postgres.source.slot_invalidated`. `logrepl.allow
 does not apply. Drop the slot (`SELECT pg_drop_replication_slot('<slot>')`), then
 re-snapshot as above; a pipeline with no position only needs the slot dropped.
 
+#### Importing a Debezium offset
+
+`logrepl.import.debeziumOffset` starts a pipeline from a Debezium Postgres connector's
+committed offset. Debezium commits an offset past a record it failed to write to Kafka
+when it runs with `errors.tolerance=all`, with `event.processing.failure.handling.mode`
+set to anything other than `fail`, or with producer acks other than `all`
+(`producer.override.acks` on the connector, or `producer.acks` on the worker, set to
+`0` or `1`). That record is in no Kafka topic, and an import of the offset resumes after
+it, so it never reaches Conduit either. The connector cannot read the Kafka Connect
+config, so you have to state it: from the release after v0.24.1, the import is refused with
+`postgres.import.delivery_unconfirmed` unless
+`logrepl.import.debeziumOffset.confirmNoSkippedRecords` is `true`.
+
+Set it only if, for the whole time Debezium ran up to the exported offset, the connector
+had `errors.tolerance=none`, `event.processing.failure.handling.mode=fail` and producer
+acks `all` (or `-1`, the same setting), the topics had `min.insync.replicas` above 1 and unclean leader election was
+off. **A false confirmation loses records, silently.** If any of these did not hold, do
+not import the offset: re-snapshot with `snapshotMode: initial` instead.
+
+Upgrading: a pipeline that already imported an offset and still carries
+`logrepl.import.debeziumOffset` is refused too, even though the setting is ignored once
+the pipeline has a position. Releases v0.15.0 to v0.24.1 imported with no such check, so
+such a pipeline may already be missing records. First check the same Debezium and Kafka
+settings for the time Debezium ran before that import. If all of them held, remove
+`logrepl.import.debeziumOffset`: once the pipeline has a position, nothing more can be
+skipped.
+
+If any of them did not hold, re-snapshot as for a lost slot (see "Resuming after the
+replication slot was lost"). Setting `snapshotMode: initial` on the existing pipeline does
+nothing, because a pipeline with a position never snapshots. Stop the pipeline, delete the
+source connector and create it again without `logrepl.import.debeziumOffset`, so it has
+no position, with `snapshotMode: initial`. In a pipeline config file, editing the
+connector's settings is an update that keeps the position: remove the connector from the
+file, or give it a new `id`. Every row is delivered again, so the
+destination must tolerate duplicates (an upsert or keyed destination does). With
+`logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
+slot and publication and the new connector creates them. With `false` they stay, and the
+new connector reuses them.
+
 ### Table Names and `opencdc.collection`
 
 Each entry in `tables` is one table name, quoted as a single identifier and found
@@ -963,20 +1002,8 @@ What this version does:
   into float64 and bytes into base64.
 - **Change data capture only.** Set `snapshotMode: never`, or resume from a
   Debezium offset with `logrepl.import.debeziumOffset`. The snapshot (`op: r`)
-  comes in a later version. Truncates are skipped (Debezium's default,
-  `skipped.operations=t`).
-- **Logical decoding messages stop the pipeline.** Debezium writes every
-  `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
-  yet (planned for a later release). When the database emits one, the source
-  stops with `debezium.logical_message_unsupported`, which names the message
-  prefix and its LSN. The message is already in the WAL, so a restart reads it
-  again and fails the same way, and stopping new messages does not clear it. To
-  continue, set `debezium.skipLogicalMessages: true` on the source and restart:
-  the message is skipped and lost. The opt-in loses them: each skipped message is logged at warn
-  level with its prefix and LSN and counted (`skipped_total` in the log line),
-  and nothing is delivered. Before Postgres 14 pgoutput sends no messages, so
-  nothing is refused there. The slot identity beacons the connector writes
-  itself are never refused.
+  comes in a later version. Logical decoding messages are not emitted, and
+  truncates are skipped (Debezium's default, `skipped.operations=t`).
 - **Debezium's default handling modes only** (`decimal.handling.mode=precise`,
   `time.precision.mode=adaptive`, `binary.handling.mode=bytes`,
   `interval.handling.mode=numeric`, `hstore.handling.mode=json`). Any other
@@ -1444,6 +1471,24 @@ pipelines:
           # Type: string
           # Required: no
           logrepl.import.debeziumOffset: ""
+          # LogreplImportDebeziumOffsetConfirmNoSkippedRecords states that the
+          # Debezium connector whose offset logrepl.import.debeziumOffset
+          # imports delivered every record up to that offset to Kafka. Without
+          # it, a config that sets logrepl.import.debeziumOffset is refused with
+          # `postgres.import.delivery_unconfirmed`. Set it to true only if, for
+          # the whole time Debezium ran up to the exported offset, its Kafka
+          # Connect config had `errors.tolerance=none`,
+          # `event.processing.failure.handling.mode=fail`, and producer acks
+          # `all` (or `-1`, the same setting) in the connector's
+          # `producer.override.acks`, or the worker's `producer.acks`, with the
+          # topics' `min.insync.replicas` above 1 and unclean leader election
+          # off. Under any other setting Debezium can commit an offset past a
+          # record that never reached Kafka, and the import skips that record: A
+          # FALSE CONFIRMATION LOSES RECORDS. The connector cannot read the
+          # Kafka Connect config, so it cannot check this itself.
+          # Type: bool
+          # Required: no
+          logrepl.import.debeziumOffset.confirmNoSkippedRecords: "false"
           # LogreplPublicationName determines the publication name in case the
           # connector uses logical replication to listen to changes (see
           # CDCMode).

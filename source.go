@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/conduitio/conduit-commons/config"
@@ -316,8 +317,7 @@ func (s *Source) Teardown(ctx context.Context) error {
 }
 
 func (s *Source) LifecycleOnDeleted(ctx context.Context, cfg config.Config) error {
-	var oldConfig source.Config
-	err := sdk.Util.ParseConfig(ctx, cfg, &oldConfig, Connector.NewSpecification().SourceParams)
+	oldConfig, err := parseDeletedConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("lifecycle delete event: failed to parse configuration: %w", err)
 	}
@@ -340,6 +340,28 @@ func (s *Source) LifecycleOnDeleted(ctx context.Context, cfg config.Config) erro
 		sdk.Logger(ctx).Warn().Msgf("cannot handle CDC mode %q", oldConfig.CDCMode)
 		return nil
 	}
+}
+
+// parseDeletedConfig decodes the config of a deleted connector for
+// LifecycleOnDeleted. Conduit passes the config the connector last started
+// with, which for a pipeline that imported a Debezium offset before #501 has
+// logrepl.import.debeziumOffset and no confirmation. sdk.Util.ParseConfig
+// runs Config.Validate, whose import refusal would then fail the delete and
+// leave the slot and publication behind (#502 review). Deleting reads no
+// records, so this checks the config against the parameters but skips
+// Config.Validate: the refusal stays on Validate and Open, which every start
+// goes through.
+func parseDeletedConfig(cfg config.Config) (source.Config, error) {
+	var c source.Config
+	params := Connector.NewSpecification().SourceParams
+	sanitized := maps.Clone(cfg).Sanitize().ApplyDefaults(params)
+	if err := sanitized.Validate(params); err != nil {
+		return c, fmt.Errorf("config invalid: %w", err)
+	}
+	if err := sanitized.DecodeInto(&c); err != nil {
+		return c, err
+	}
+	return c, nil
 }
 
 func (s *Source) readingAllTables() bool {

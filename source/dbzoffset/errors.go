@@ -89,10 +89,23 @@ const (
 	CodePublicationMismatch Code = "postgres.import.publication_mismatch"
 	// CodeTablesNotCaptured: the pipeline has tables Debezium did not capture.
 	CodeTablesNotCaptured Code = "postgres.import.tables_not_captured"
+	// CodeDeliveryUnconfirmed: the import is set without
+	// logrepl.import.debeziumOffset.confirmNoSkippedRecords (#501). Debezium
+	// commits an offset past a record it failed to deliver to Kafka when it
+	// runs with errors.tolerance=all, with
+	// event.processing.failure.handling.mode other than fail, or with
+	// producer acks other than all; importing that offset skips the record.
+	// The connector cannot read the Kafka Connect config, so the operator
+	// states it.
+	CodeDeliveryUnconfirmed Code = "postgres.import.delivery_unconfirmed"
 )
 
 // SettingPath is the config path every import error points at.
 const SettingPath = "logrepl.import.debeziumOffset"
+
+// ConfirmPath is the config path of the acknowledgement that Debezium
+// delivered every record up to its committed offset (#501).
+const ConfirmPath = "logrepl.import.debeziumOffset.confirmNoSkippedRecords"
 
 // Fix texts (D11, D7, S5). They are part of the error contract: an operator,
 // or an agent, should be able to act on the message alone.
@@ -113,6 +126,25 @@ const (
 		"holds everything from its offset. Then run the cutover again; it waits until the offset passes the slot."
 	fixPluginUnsupported = "This offset is not importable. Re-snapshot (a new pipeline with " +
 		"`snapshotMode: initial`), or dual-run Debezium and Conduit and cut over without an offset."
+	// FixDeliveryUnconfirmed names all three Debezium settings (#501).
+	FixDeliveryUnconfirmed = "Check the Debezium connector's Kafka Connect config for the whole time it ran up to the " +
+		"exported offset: `errors.tolerance` must be `none`, `event.processing.failure.handling.mode` must be `fail`, " +
+		"and the producer acks must be `all` (or `-1`, the same setting) in the connector's `producer.override.acks`, " +
+		"or the worker's `producer.acks` when the connector does not override it, with the topics' " +
+		"`min.insync.replicas` above 1 and unclean leader election off. If all of that held, set `" + ConfirmPath +
+		": true`. If any of it did not, Debezium's offset can be past records that never reached Kafka: do not " +
+		"import it, re-snapshot (`snapshotMode: initial`) instead. A false confirmation loses records. If the " +
+		"import already completed (the pipeline has a position), it ran with no such check: check the same " +
+		"settings for the time Debezium ran before that import. If all of them held, remove `" + SettingPath +
+		"`; nothing more can be skipped once the pipeline has a position. If any did not, the pipeline may be " +
+		"missing records, and `snapshotMode: initial` on this pipeline does nothing, because a pipeline with a " +
+		"position never snapshots. Stop the pipeline, delete the source connector and create it again without `" +
+		SettingPath + "`, so it has no position, with `snapshotMode: initial`. In a pipeline config file, editing " +
+		"the connector's settings is an update that keeps the position: remove the connector from the file, or " +
+		"give it a new `id`. Every row is delivered again, so " +
+		"the destination must tolerate duplicates. With `logrepl.autoCleanup: true` (the default) the delete " +
+		"drops the replication slot and publication and the new connector creates them; with `false` they stay " +
+		"and the new connector reuses them."
 )
 
 // Error is an import refusal. Its message starts with the code, as every
