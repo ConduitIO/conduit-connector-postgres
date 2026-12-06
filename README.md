@@ -1002,8 +1002,20 @@ What this version does:
   into float64 and bytes into base64.
 - **Change data capture only.** Set `snapshotMode: never`, or resume from a
   Debezium offset with `logrepl.import.debeziumOffset`. The snapshot (`op: r`)
-  comes in a later version. Logical decoding messages are not emitted, and
-  truncates are skipped (Debezium's default, `skipped.operations=t`).
+  comes in a later version. Truncates are skipped (Debezium's default,
+  `skipped.operations=t`).
+- **Logical decoding messages stop the pipeline.** Debezium writes every
+  `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
+  yet (planned for a later release). When the database emits one, the source
+  stops with `debezium.logical_message_unsupported`, which names the message
+  prefix and its LSN. The message is already in the WAL, so a restart reads it
+  again and fails the same way, and stopping new messages does not clear it. To
+  continue, set `debezium.skipLogicalMessages: true` on the source and restart:
+  the message is skipped and lost. The opt-in loses them: each skipped message is logged at warn
+  level with its prefix and LSN and counted (`skipped_total` in the log line),
+  and nothing is delivered. Before Postgres 14 pgoutput sends no messages, so
+  nothing is refused there. The slot identity beacons the connector writes
+  itself are never refused.
 - **Debezium's default handling modes only** (`decimal.handling.mode=precise`,
   `time.precision.mode=adaptive`, `binary.handling.mode=bytes`,
   `interval.handling.mode=numeric`, `hstore.handling.mode=json`). Any other
