@@ -206,8 +206,8 @@ type DebeziumConfig struct {
 	Compat string `json:"compat" default:"3.5"`
 	// Version is the source.version value. Empty means the release the
 	// output was verified against for the compat level (2.7.4.Final for
-	// 2.6, 3.7.0.Final for 3.5). `conduit migrate kafka-connect` sets the
-	// version of the connector it replaces.
+	// 2.6, 3.7.0.Final for 3.5). Set it by hand to the Debezium
+	// version that produced the offset; no Conduit command sets it.
 	Version string `json:"version"`
 	// FormatVersion is the revision of Conduit's emulation; only 1 exists.
 	FormatVersion int `json:"format.version" default:"1"`

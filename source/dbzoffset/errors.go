@@ -20,9 +20,9 @@ import (
 )
 
 // Code is a stable, machine-actionable error code (D11). Codes are a public
-// contract: `conduit migrate kafka-connect` passes them through to its JSON
-// output and maps them to exit codes. A code is never renamed or reused for a
-// different cause.
+// contract: a tool that wraps this package can pass them through to its JSON
+// output and map them to exit codes; no Conduit command does so today. A code
+// is never renamed or reused for a different cause.
 type Code string
 
 // The connector's import codes (D11). This package raises the offset and
