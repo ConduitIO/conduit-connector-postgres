@@ -105,6 +105,20 @@ type Config struct {
 	// saved, a restart from the old position is refused again).
 	LogreplAllowWALGap bool `json:"logrepl.allowWALGap" default:"false"`
 
+	// LogreplAllowUnverifiedSlot lets the connector resume from a saved
+	// position on a replication slot that is past that position when the
+	// server cannot prove the slot is the pipeline's own: Postgres 13, or a
+	// standby, which cannot carry the connector's slot identity beacons. On
+	// such a server a slot another client advanced or replaced looks the same
+	// as the pipeline's own, so without this setting the start is refused
+	// with `postgres.source.slot_identity_unverifiable`. Setting it accepts
+	// the slot with a warning on every start where it is past the position;
+	// if another client did move it, the changes in between are skipped and
+	// never delivered (DATA LOSS). Set it once after upgrading from a version
+	// that accepted such slots, or to resume from a snapshot position, and
+	// remove it after the first change was delivered.
+	LogreplAllowUnverifiedSlot bool `json:"logrepl.allowUnverifiedSlot" default:"false"`
+
 	// LogreplSlotIdentityCheckTimeout bounds the replication slot identity
 	// check at start (#442), which reads the slot without consuming it to
 	// find the connector's identity beacon. It decodes from the slot's

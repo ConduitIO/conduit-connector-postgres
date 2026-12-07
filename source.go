@@ -196,6 +196,7 @@ func (s *Source) logreplConfig(pos opencdc.Position, imp *dbzoffset.Import) logr
 		SnapshotFetchSize:    s.config.SnapshotFetchSize,
 		SchemaDriftPolicy:    s.config.LogreplSchemaDriftPolicy,
 		AllowWALGap:          s.config.LogreplAllowWALGap,
+		AllowUnverifiedSlot:  s.config.LogreplAllowUnverifiedSlot,
 		IdentityCheckTimeout: s.config.LogreplSlotIdentityCheckTimeout,
 		BeaconFailureTimeout: s.config.LogreplSlotIdentityBeaconFailureTimeout,
 		Import:               imp,

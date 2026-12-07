@@ -650,48 +650,8 @@ func mustParse(t *testing.T, p opencdc.Position) position.Position {
 	return pp
 }
 
-// A server that cannot carry beacons (before Postgres 14) keeps the check of
-// v0.17.4: a slot past the saved position is opened, with a
-// slot_identity_unsupported warning, and the stream does not ask for logical
-// decoding messages (pgoutput before 14 rejects the option). Runs only
-// against such a server.
-func TestSlotIdentity_UnsupportedServer_WarnsAndResumes(t *testing.T) {
-	ctx := test.Context(t)
-	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
-	defer cancel()
-	is := is.New(t)
-	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
-	info, err := internal.ReadServerInfo(ctx, pool)
-	is.NoErr(err)
-	if info.BeaconsSupported() {
-		t.Skipf("server %d carries beacons; this test needs one before Postgres 14", info.Version)
-	}
-	table := test.SetupTestTable(ctx, t, pool)
-	other := test.SetupTestTable(ctx, t, pool)
-	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
-	})
-
-	pos := slotGapRun1(ctx, t, pool, table)
-	slotGapInsert(ctx, t, pool, other, "noise")
-	slotGapAdvance(ctx, t, pool, table)
-	slotGapInsert(ctx, t, pool, table, "while-stopped")
-
-	is.Equal(mustParse(t, pos).SlotIdentity, "") // no identity is written where none can be kept
-
-	lctx, logs := slotIDLogs(ctx)
-	it, err := NewCombinedIterator(lctx, pool, slotGapConfig(table, pos, false))
-	is.NoErr(err)
-	is.Equal(slotGapReadKeys(ctx, t, it, 1), []string{"while-stopped"})
-	is.NoErr(it.Teardown(ctx))
-	is.True(strings.Contains(logs.String(), string(CodeSlotIdentityUnsupported)))
-
-	// #447 N5: a position that carries an identity (written on a primary
-	// that can keep one) is never accepted unproven here.
-	withID := slotIDRewrite(t, pos, func(p *position.Position) { p.SlotIdentity = internal.NewSlotIdentity() })
-	_, err = NewCombinedIterator(ctx, pool, slotGapConfig(table, withID, false))
-	is.Equal(CodeOf(err), CodeSlotIdentityUnprovable)
-}
+// Servers that cannot carry beacons (Postgres 13, standbys):
+// slot_unverifiable_integration_test.go (#508).
 
 // #447 review B1: the walsender of a running pipeline dies while the
 // connector's pool stays healthy (a half-open replication connection), the

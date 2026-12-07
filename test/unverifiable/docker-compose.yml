@@ -1,0 +1,51 @@
+# Stack for the unverifiable-slot tests (test/unverifiable): servers that
+# cannot carry slot identity beacons. A Postgres 13 server (pgoutput before 14
+# cannot send logical decoding messages) and a Postgres 16+ primary with a hot
+# standby (a standby cannot write them). Official images. Run it only through
+# test/unverifiable/run.sh, which gives it a unique compose project name and
+# removes it with `down -v`. Ports are ephemeral loopback ports unless
+# UNVERIFIABLE_PG13_PORT, UNVERIFIABLE_PRIMARY_PORT and
+# UNVERIFIABLE_STANDBY_PORT pin them.
+services:
+  pg13:
+    image: ${PG13_IMAGE:-postgres:13}
+    ports:
+      - "127.0.0.1:${UNVERIFIABLE_PG13_PORT:-}:5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command: [postgres, -c, wal_level=logical, -c, max_replication_slots=20, -c, max_wal_senders=20]
+    volumes:
+      - "./initdb/:/docker-entrypoint-initdb.d/:ro"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 1s
+      retries: 60
+  primary:
+    image: ${STANDBY_IMAGE:-postgres:16}
+    ports:
+      - "127.0.0.1:${UNVERIFIABLE_PRIMARY_PORT:-}:5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+      UNVERIFIABLE_STANDBY_SLOT: "1"
+    command: [postgres, -c, wal_level=logical, -c, max_replication_slots=20, -c, max_wal_senders=20]
+    volumes:
+      - "./initdb/:/docker-entrypoint-initdb.d/:ro"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 1s
+      retries: 60
+  standby:
+    image: ${STANDBY_IMAGE:-postgres:16}
+    user: postgres
+    entrypoint: ["/bin/bash", "/unverifiable/standby.sh"]
+    ports:
+      - "127.0.0.1:${UNVERIFIABLE_STANDBY_PORT:-}:5432"
+    volumes:
+      - "./:/unverifiable/:ro"
+    depends_on:
+      primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 1s
+      retries: 120

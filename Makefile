@@ -97,6 +97,14 @@ test-failover:
 	# postgres:17). Not part of `make test`.
 	test/failover/run.sh
 
+.PHONY: test-unverifiable
+test-unverifiable:
+	# Servers that cannot carry slot identity beacons (#508): the official
+	# postgres:13 image and a postgres:16 primary with a hot standby
+	# (test/unverifiable). Own compose project on ephemeral ports, removed with
+	# `down -v`. Not part of `make test`; the external-state suite runs it.
+	test/unverifiable/run.sh
+
 .PHONY: test-restore
 test-restore:
 	# A resume on a server restored on the same timeline (#447): snapshots and

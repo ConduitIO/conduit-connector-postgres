@@ -59,3 +59,12 @@ the delete without an old key (`dbz-delete-key-unavailable`), the catalog skew r
 `logrepl-dbz-combined-no-snapshot`). `make guardmut` scans `source` and `source.go`. Not marked: the
 `unsupported_type` and `value_out_of_range` refusals, which are error returns inside the decoders, not an `if` the gate can
 remove.
+
+## Servers without beacons (#508)
+
+Three guards: the refusal of a slot past the saved position on Postgres 13 or a standby
+(`logrepl-unverifiable-slot-refused`, killed by `TestResolveSlotIdentity_BeaconlessServer_RefusesSlotPastPosition`, which
+runs on the default server with the ServerInfo of such a server), the idle advance held on such a server
+(`logrepl-arm-holds-idle-advance` in `armSlotIdentity`) and the idle cap of 0 it sets in the subscription
+(`logrepl-idle-cap-held`). The Postgres 13 and standby tests that also fail without them run in `test/unverifiable`,
+which the gate's stack (Postgres 17) cannot host.

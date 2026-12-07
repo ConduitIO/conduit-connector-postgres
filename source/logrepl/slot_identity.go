@@ -51,8 +51,15 @@ const (
 	CodeSlotIdentityUnprovable Code = "postgres.source.slot_identity_unprovable"
 	// CodeSlotIdentityUnsupported is logged, not returned: the server cannot
 	// carry identity beacons (before Postgres 14, or a standby), so only the
-	// saved-position bound is checked.
+	// saved-position bound is checked, and the idle slot is held at the last
+	// acked record so that the bound holds after a clean stop (#508).
 	CodeSlotIdentityUnsupported Code = "postgres.source.slot_identity_unsupported"
+	// CodeSlotIdentityUnverifiable: the server cannot carry identity beacons,
+	// the position has no identity (none is written on such a server), and
+	// the slot is past the saved position, so nothing can tell a slot another
+	// client advanced or replaced from the position's own (#508). Refused
+	// unless logrepl.allowUnverifiedSlot, which logs it as a warning instead.
+	CodeSlotIdentityUnverifiable Code = "postgres.source.slot_identity_unverifiable"
 	// CodeSlotIdentityCheckFailed: the check could not read the slot to
 	// prove it (a peek failed or ran out of logrepl.slotIdentity.checkTimeout),
 	// so it can say neither yes nor no. The start is refused, whatever
@@ -93,8 +100,9 @@ const (
 	// identityAdopted: a pre-version-4 position, and neither proof holds. The
 	// slot is taken over with a warning.
 	identityAdopted
-	// identityUnsupported: no beacons on this server, and the bound does not
-	// hold. Checked as before #442, with a warning.
+	// identityUnsupported: no beacons on this server, the position has no
+	// identity, and the bound does not hold. Refused unless
+	// allowUnverifiedSlot (#508).
 	identityUnsupported
 	// identityReplaced: the position has an identity, and the slot is past
 	// the position and holds no beacon with it.
@@ -114,7 +122,7 @@ func (o identityOutcome) String() string {
 	case identityAdopted:
 		return "adopted without proof (legacy position)"
 	case identityUnsupported:
-		return "not checked (server cannot carry beacons)"
+		return "cannot be verified on this server"
 	case identityReplaced:
 		return "replaced"
 	case identityUnprovable:
@@ -210,7 +218,8 @@ func checkSlotIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, ser
 		res.outcome = identityCovered
 		return res, nil
 	case !server.BeaconsSupported() && res.legacy:
-		// No identity to check, and none can be kept on this server.
+		// No identity to check, and none can be kept on this server. The
+		// bound is the only proof here, and it does not hold (#508).
 		res.outcome = identityUnsupported
 		return res, nil
 	case !server.BeaconsSupported():
@@ -263,6 +272,31 @@ func newSlotUnprovableError(slot, saved string, confirmed pglogrepl.LSN, server 
 		Fix: "Point the source at the primary the pipeline was reading from. A slot on a standby is a slot of the standby, " +
 			"not the primary's, so it can never prove the position. If you know the slot covers the position, start once " +
 			"with `logrepl.allowWALGap: true` and remove it after the first record was delivered",
+	}
+}
+
+func newSlotUnverifiableError(slot, saved string, confirmed pglogrepl.LSN, server internal.ServerInfo) *SlotError {
+	where := fmt.Sprintf("Postgres %d", server.Version/10000)
+	if server.InRecovery {
+		where = "a standby"
+	}
+	return &SlotError{
+		Code: CodeSlotIdentityUnverifiable,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q is past the pipeline's saved position (%s), at confirmed_flush_lsn %s, and "+
+			"this server (%s) cannot carry the slot identity beacons that would prove the connector moved it there. Another "+
+			"client that advanced or consumed the slot (pg_replication_slot_advance, pg_logical_slot_get_changes), or a slot "+
+			"dropped and created again under the same name, looks the same: Postgres would stream from %s, and the changes "+
+			"between the saved position and there that the pipeline never delivered would be skipped and lost. Expected once "+
+			"after upgrading from a connector version that accepted this (those advanced idle slots past the saved position "+
+			"on such servers), and on a restart from a snapshot position, which names no LSN to prove the slot by",
+			slot, saved, confirmed, where, confirmed),
+		Fix: "If nothing but this pipeline uses the slot (for example this is the first start after the upgrade, or the " +
+			"pipeline was stopped during or right after its snapshot), start once with `logrepl.allowUnverifiedSlot: true` " +
+			"and remove it after the first change was delivered: from then on the connector holds the idle slot at the last " +
+			"delivered change, and a restart proves it by the saved position. Otherwise re-snapshot: stop the pipeline, " +
+			"delete this source connector and create it again so it has no position. Moving the source to Postgres 14 or " +
+			"later (a primary) gives it identity beacons, which prove the slot without this setting",
 	}
 }
 
@@ -361,16 +395,39 @@ func logSlotIdentity(ctx context.Context, c CDCConfig, r slotIdentityCheck) {
 				"the same name is refused. If the slot was replaced since the last delivered record, the changes in " +
 				"that gap may be missing; re-snapshot the pipeline")
 	case identityUnsupported:
-		sdk.Logger(ctx).Warn().
-			Str("code", string(CodeSlotIdentityUnsupported)).
+		// Reached only with logrepl.allowUnverifiedSlot (resolveSlotIdentity
+		// refuses it otherwise).
+		e := sdk.Logger(ctx).Warn().
+			Str("code", string(CodeSlotIdentityUnverifiable)).
 			Str("slot", c.SlotName).
 			Stringer("confirmed_flush_lsn", r.confirmed).
-			Str("saved_position", describeSavedPosition(c)).
-			Msg("this server cannot carry slot identity beacons (they need Postgres 14 or later and a primary), so a " +
-				"replication slot dropped and created again under the same name is not detected")
+			Str("saved_position", describeSavedPosition(c))
+		if r.bound != 0 { // a snapshot position names no LSN
+			e = e.Uint64("unverified_wal_bytes", uint64(r.confirmed-r.bound))
+		}
+		e.Msg("UNVERIFIED SLOT ACCEPTED (logrepl.allowUnverifiedSlot): the replication slot is past the saved position, " +
+			"and this server cannot prove that the connector moved it there. If another client " +
+			"advanced or replaced the slot, the changes in between are skipped and will not be delivered. Remove the " +
+			"setting after the first change was delivered")
 	case identityReplaced:
 		// Refused, or accepted with warnReplacedAccepted.
 	}
+}
+
+// warnIdleAdvanceHeld reports, once per start on a server that cannot carry
+// beacons, that the idle slot is held at the last acked record (#508).
+func warnIdleAdvanceHeld(ctx context.Context, c CDCConfig, server internal.ServerInfo) {
+	sdk.Logger(ctx).Warn().
+		Str("code", string(CodeSlotIdentityUnsupported)).
+		Str("slot", c.SlotName).
+		Int("server_version", server.Version).
+		Bool("standby", server.InRecovery).
+		Msg("this server cannot carry slot identity beacons (they need Postgres 14 or later and a primary), so the " +
+			"replication slot is proven after a restart only when it is at or below the saved position. The connector " +
+			"therefore does not advance the slot past the last delivered change while the publication's tables are idle: " +
+			"the server keeps the WAL written since then until the next change is delivered. Set max_slot_wal_keep_size " +
+			"to bound it (a slot that loses its WAL is refused, never skipped), or write to a table of the publication " +
+			"periodically")
 }
 
 // warnEmitMessagePublic recommends revoking pg_logical_emit_message from
