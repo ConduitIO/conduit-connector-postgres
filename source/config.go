@@ -106,17 +106,19 @@ type Config struct {
 	LogreplAllowWALGap bool `json:"logrepl.allowWALGap" default:"false"`
 
 	// LogreplAllowUnverifiedSlot lets the connector resume from a saved
-	// position on a replication slot that is past that position when the
-	// server cannot prove the slot is the pipeline's own: Postgres 13, or a
-	// standby, which cannot carry the connector's slot identity beacons. On
-	// such a server a slot another client advanced or replaced looks the same
-	// as the pipeline's own, so without this setting the start is refused
-	// with `postgres.source.slot_identity_unverifiable`. Setting it accepts
-	// the slot with a warning on every start where it is past the position;
-	// if another client did move it, the changes in between are skipped and
-	// never delivered (DATA LOSS). Set it once after upgrading from a version
-	// that accepted such slots, or to resume from a snapshot position, and
-	// remove it after the first change was delivered.
+	// position on a replication slot that is past that position when nothing
+	// can prove the slot is the pipeline's own: on Postgres 13, or a standby,
+	// which cannot carry the connector's slot identity beacons (refused
+	// otherwise with `postgres.source.slot_identity_unverifiable`), and for a
+	// position written by a connector version before v0.17.5, which carries
+	// no slot identity (refused otherwise with
+	// `postgres.source.slot_identity_unverified`). A slot another client
+	// advanced or replaced looks the same as the pipeline's own there.
+	// Setting it accepts the slot with a warning on every start where it is
+	// past the position; if another client did move it, the changes in
+	// between are skipped and never delivered (DATA LOSS). Set it once after
+	// upgrading from a version that accepted such slots, or to resume from a
+	// snapshot position, and remove it after the first change was delivered.
 	LogreplAllowUnverifiedSlot bool `json:"logrepl.allowUnverifiedSlot" default:"false"`
 
 	// LogreplSlotIdentityCheckTimeout bounds the replication slot identity

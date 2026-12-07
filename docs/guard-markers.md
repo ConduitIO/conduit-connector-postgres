@@ -68,3 +68,10 @@ runs on the default server with the ServerInfo of such a server), the idle advan
 (`logrepl-arm-holds-idle-advance` in `armSlotIdentity`) and the idle cap of 0 it sets in the subscription
 (`logrepl-idle-cap-held`). The Postgres 13 and standby tests that also fail without them run in `test/unverifiable`,
 which the gate's stack (Postgres 17) cannot host.
+
+## Positions from before v0.17.5 (#512)
+
+One guard: the refusal of a slot past a position that carries no slot identity on a server that could prove one
+(`logrepl-legacy-slot-refused` in `resolveSlotIdentity`), killed by
+`TestSlotIdentity_UpgradeFromV0173_RefusedThenAcceptedOnceThenEnforces` and
+`TestSlotIdentity_UpgradeFromV0173_AdvancedByAnotherClient_Refused`.

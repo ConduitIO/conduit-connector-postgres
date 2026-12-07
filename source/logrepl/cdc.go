@@ -70,8 +70,11 @@ type CDCConfig struct {
 	// a replication slot that had to be created again (see checkSlotCoversPosition).
 	AllowWALGap bool
 	// AllowUnverifiedSlot accepts, with a warning, a slot past the saved
-	// position on a server that cannot carry identity beacons (#508), which
-	// is otherwise refused with CodeSlotIdentityUnverifiable.
+	// position that nothing can prove is the position's: on a server that
+	// cannot carry identity beacons (#508), refused otherwise with
+	// CodeSlotIdentityUnverifiable, and for a position written before
+	// v0.17.5, which has no identity (#512), refused otherwise with
+	// CodeSlotIdentityUnverified.
 	AllowUnverifiedSlot bool
 	// IdentityCheckTimeout bounds the slot identity check's peek (#442);
 	// zero means defaultIdentityCheckTimeout.
@@ -368,6 +371,15 @@ func resolveSlotIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, s
 		// guard: logrepl-covered-transaction-checked tests=^TestSlotIdentity_CoveredResume_VerifiesTheTransaction$|^TestSlotIdentity_UpgradeFromV0173_CoveredButNoCommitThere_Refused$
 		if err := verifyCoveredTransaction(ctx, pool, c); err != nil {
 			return ident, err
+		}
+	case identityAdopted:
+		// Invariant 3 (#512): a position from before v0.17.5 has no identity,
+		// and a slot past it with no proof cannot be told from one another
+		// client advanced or replaced, so it is refused unless explicitly
+		// accepted, as on a server without beacons.
+		// guard: logrepl-legacy-slot-refused tests=^TestSlotIdentity_UpgradeFromV0173_RefusedThenAcceptedOnceThenEnforces$|^TestSlotIdentity_UpgradeFromV0173_AdvancedByAnotherClient_Refused$
+		if !c.AllowUnverifiedSlot {
+			return ident, newSlotUnverifiedError(c.SlotName, describeSavedPosition(c), ident.confirmed, ident.bound)
 		}
 	case identityUnsupported:
 		// Invariant 3 (#508): on a server without beacons a slot past the
