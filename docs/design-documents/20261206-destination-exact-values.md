@@ -45,6 +45,8 @@ results for every row below.
 | float64 2.5 / 0.1 | jsonb / numeric / double | 2.5 / 0.1 / 2.5 | same | unchanged |
 | time 00:00:00.123456789 | timestamptz | .123456 | .123456 | refused |
 | time 00:00:00.999999999 | timestamp | .999999 | .999999 | refused |
+| []any{2.5, 3.0}, []float64{2.5} | int[] | {2,3}, {2} | 22P02 ([]float64); []any not encodable | refused |
+| time 00:00:00.999999999 | jsonb, text | exact | not measured | unchanged in describing modes; refused in exec modes |
 | float64 1.005, big.Rat 201/200, "1.005" | numeric(5,2) | 1.01 | 1.01 | unchanged (Postgres) |
 | time .6 s, "...00.6" | timestamp(0) | :01 | :01 | unchanged (Postgres) |
 | "abc  " | varchar(3), char(3) | abc | abc | unchanged (Postgres) |
@@ -74,19 +76,29 @@ the declared type, the same for every client and every exec mode, and stays.
    In exec and simple_protocol mode pgx sends the float as text and Postgres's integer input
    refuses a fraction itself; that is a refusal too, without the column name.
 2. **Delete keys** go through `formatValue` like upsert values.
-3. **Sub-microsecond times.** `formatValue` refuses a `time.Time` (or non-nil `*time.Time`)
-   whose nanoseconds are not a whole number of microseconds, before the batch is built. No
-   Postgres date/time type holds them, and pgx truncates in every mode where Postgres's own
-   input would round. It is refused whatever the column: the destination does not know the
-   column type before pgx encodes, and the only columns that would keep the nanoseconds
-   (text, json) are not where a `time.Time` is written in practice.
+3. **Arrays and times, by column type.** A float inside an array, and a `time.Time`, reach
+   pgx as they are, and only the column type decides whether pgx would change them. The
+   destination does not know the column type before pgx encodes, so `registerExactCodecs`
+   replaces six codecs on every connection (`destination_exact.go`): `int2`, `int4` and `int8`
+   refuse a float that is not a whole number in the int64 range, and `timestamp`,
+   `timestamptz` and `time` refuse a time with a part below a microsecond (Postgres stores at
+   most microseconds; pgx truncates where Postgres's own input would round). Array codecs
+   plan each element through the connection's type map by element OID, so `int[]`,
+   `bigint[]`, `timestamptz[]` and the rest are covered, and a nested `[][]float64` into
+   `int[][]` too. The check runs at `Encode`, never at `PlanEncode`: pgx memoizes one plan per
+   Go type. `json`, `jsonb` and `text` columns keep a nanosecond time exactly, as on `main`.
+   A codec cannot know the column, so `failWrite` fills it in from pgx's `args[N]` and the
+   column list of the write (`nameUnnamedColumn`); without it the error says "a statement
+   argument". In exec and simple_protocol mode pgx has no column type and encodes a time as
+   `timestamptz` whatever the column, so a nanosecond time is refused there for every column
+   (on `main` it was truncated, or refused by jsonb).
 4. `withholdEncodeError` and `scrubExecError` keep a `ValueNotRepresentableError`'s message:
    it names the column and the reason, never the value. Every other encode error stays
    withheld.
 
 Guards: `destination-float-to-integer-exact` (`floatArg.Int64Value`) and
-`destination-time-sub-microsecond-refused` (`checkMicroseconds`). `make guardmut` now scans
-`destination.go` too.
+`destination-exact-codec-check` (`checkedPlan.Encode`). `make guardmut` now scans
+`destination.go` and `destination_exact.go` too.
 
 ## Alternatives
 
@@ -104,8 +116,13 @@ Guards: `destination-float-to-integer-exact` (`floatArg.Int64Value`) and
   type that holds the value, or a rounding processor). The batch is not acknowledged, so
   after the fix nothing is lost; records before it were already stored truncated, which this
   change cannot repair.
-- **A pipeline that writes `time.Now()`-style nanosecond times starts failing.** Same: they
-  were truncated. Truncate them to microseconds upstream.
+- **A pipeline that writes `time.Now()`-style nanosecond times into timestamp columns starts
+  failing.** Same: they were truncated. Truncate them to microseconds upstream.
+- **A nested slice** into a multidimensional integer array is refused, but the batch error
+  does not always keep the code (the generic withheld encode error is reported); `[]any` of
+  `[]any` cannot be encoded by pgx for an array column at all, on `main` too.
+- **A future pgx that stops planning array elements through the map** would bypass the
+  codecs; `TestDestination_FloatArrayIntoIntegerArray` would then fail.
 - **pgx changes its plan order** (for example prefers `driver.Valuer` over `Int64Valuer` for
   integer codecs). `TestDestination_FloatIntoIntegerColumn` writes to every integer type in
   every exec mode and fails if a fraction is stored.
@@ -127,18 +144,27 @@ The error, with the code and the column, in the pipeline error, the DLQ and the 
 
 ## Tests
 
-- `TestFloatArg_Int64Value`, `TestFloatArg_ErrorDoesNotContainTheValue`,
-  `TestFormatValue_SubMicrosecondTime` (unit, guard mutation gate).
+- `TestFloatArg_Int64Value`, `TestFloatArg_ErrorDoesNotContainTheValue`, `TestExactCodecs`,
+  `TestNameUnnamedColumn` (unit, guard mutation gate).
 - `TestDestination_FloatIntoIntegerColumn` (all five exec modes): fractions, NaN, +Inf, 2^63
   into smallint/integer/bigint refused with no row left, coded and naming the column in the
   describing modes; whole floats exact; numeric, double and jsonb unchanged; a delete keyed by
   2.5 refused and row 2 kept.
-- `TestDestination_SubMicrosecondTime` (all five exec modes).
+- `TestDestination_SubMicrosecondTime` (all five exec modes): timestamp, timestamptz, time
+  and timestamptz[] refused; jsonb and text store the nanoseconds exactly in the describing
+  modes.
+- `TestDestination_FloatArrayIntoIntegerArray` (all five exec modes): `[]any{2.5, 3.0}`,
+  `[]float64{2.5}`, `[]float32{1.5}`, NaN into int[]/smallint[]/bigint[], and nested slices
+  into int[][], refused with no row; whole-float arrays and float8[] unchanged.
 
 Run on Postgres 17.5 and 13.23. With the `formatValue` change reverted, both integration tests
 fail in the describing modes with the stored values from the table above ("fraction: i4
 stored as 2", "NaN: i4 stored as 0", "2^63: i8 stored as 9223372036854775807", the delete
-keyed 2.5 not refused), and the time test fails in all five modes.
+keyed 2.5 not refused), and the time test fails in all five modes. With the codecs disabled,
+the array test fails in the describing modes with `[]any: ia stored as {2,3}`,
+`[]float64: ia stored as {2}`, `[]float32: sa stored as {1}`, `bigint[] NaN: ba stored as
+{0}`, `nested [][]float64: ia2 stored as {{1,2},{3,4}}`, and the time test with
+`ts stored as 2026-12-06 12:00:00.999999` (also tstz, tm and tsa) in every mode.
 
 ## Open question (DeVaris)
 

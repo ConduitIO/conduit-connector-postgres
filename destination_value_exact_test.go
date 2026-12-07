@@ -27,6 +27,7 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/matryer/is"
 )
 
@@ -121,25 +122,69 @@ func TestFloatArg_ErrorDoesNotContainTheValue(t *testing.T) {
 	is.Equal(scrubExecError(fmt.Errorf("unable to encode: %w", err)).Error(), err.Error())
 }
 
-func TestFormatValue_SubMicrosecondTime(t *testing.T) {
-	d := &Destination{}
-	exact := time.Date(2026, 12, 6, 12, 0, 0, 123456000, time.UTC)
-	for _, v := range []any{exact, &exact, (*time.Time)(nil)} {
-		if _, err := d.formatValue("ts", v); err != nil {
-			t.Errorf("formatValue(%v) = %v, want no error", v, err)
-		}
-	}
+// TestExactCodecs is the unit half of the codec checks: a float into an
+// integer codec (bare, or as an array element) and a sub-microsecond time into
+// a timestamp, timestamptz or time codec are refused; json, jsonb and text, and
+// exact values, are not.
+func TestExactCodecs(t *testing.T) {
+	m := pgtype.NewMap()
+	registerExactCodecs(m)
 	nanos := time.Date(2026, 12, 6, 12, 0, 0, 999999999, time.UTC)
-	for _, v := range []any{nanos, &nanos} {
-		_, err := d.formatValue("ts", v)
-		var vnr *ValueNotRepresentableError
-		if !errors.As(err, &vnr) || vnr.Column != "ts" || !strings.Contains(vnr.Reason, "microsecond") {
-			t.Errorf("formatValue(%v) = %v, want a ValueNotRepresentableError for column ts", v, err)
-		}
-		if strings.Contains(err.Error(), "999") || strings.Contains(err.Error(), "2026") {
-			t.Errorf("the error quotes the value: %q", err)
+	micros := time.Date(2026, 12, 6, 12, 0, 0, 999999000, time.UTC)
+	refused := []struct {
+		name string
+		oid  uint32
+		v    any
+	}{
+		{"float into int4", pgtype.Int4OID, 2.5},
+		{"float32 into int2", pgtype.Int2OID, float32(1.5)},
+		{"NaN into int8", pgtype.Int8OID, math.NaN()},
+		{"[]any into int4[]", pgtype.Int4ArrayOID, []any{2.5, 3.0}},
+		{"[]float64 into int8[]", pgtype.Int8ArrayOID, []float64{2.5}},
+		{"time into timestamp", pgtype.TimestampOID, nanos},
+		{"time into timestamptz", pgtype.TimestamptzOID, nanos},
+		{"*time into timestamptz", pgtype.TimestamptzOID, &nanos},
+		{"[]time into timestamptz[]", pgtype.TimestamptzArrayOID, []time.Time{micros, nanos}},
+	}
+	for _, c := range refused {
+		for _, format := range []int16{pgtype.BinaryFormatCode, pgtype.TextFormatCode} {
+			_, err := m.Encode(c.oid, format, c.v, nil)
+			var vnr *ValueNotRepresentableError
+			if !errors.As(err, &vnr) {
+				t.Errorf("%s (format %d): err = %v, want a ValueNotRepresentableError", c.name, format, err)
+			}
 		}
 	}
+	accepted := []struct {
+		name string
+		oid  uint32
+		v    any
+	}{
+		{"whole float into int4", pgtype.Int4OID, 3.0},
+		{"whole []float64 into int4[]", pgtype.Int4ArrayOID, []float64{2, 3}},
+		{"fraction into float8[]", pgtype.Float8ArrayOID, []float64{2.5}},
+		{"fraction into numeric", pgtype.NumericOID, 2.5},
+		{"microsecond time into timestamptz", pgtype.TimestamptzOID, micros},
+		{"nanosecond time into jsonb", pgtype.JSONBOID, nanos},
+		{"nanosecond time into json", pgtype.JSONOID, nanos},
+	}
+	for _, c := range accepted {
+		if _, err := m.Encode(c.oid, pgtype.BinaryFormatCode, c.v, nil); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+}
+
+func TestNameUnnamedColumn(t *testing.T) {
+	is := is.New(t)
+	err := fmt.Errorf("failed to encode args[1]: %w", &ValueNotRepresentableError{Reason: "r"})
+	nameUnnamedColumn(err, []string{"id", "amounts"})
+	// failWrite reports it through withholdEncodeError, which prints the
+	// ValueNotRepresentableError itself.
+	is.True(strings.Contains(withholdEncodeError(err).Error(), `column "amounts"`))
+	other := fmt.Errorf("failed to encode args[7]: %w", &ValueNotRepresentableError{Reason: "r"})
+	nameUnnamedColumn(other, []string{"id"})
+	is.True(strings.Contains(withholdEncodeError(other).Error(), "a statement argument"))
 }
 
 // openExecModeDestination opens a destination writing to table with the given
@@ -262,31 +307,110 @@ func TestDestination_FloatIntoIntegerColumn(t *testing.T) {
 }
 
 // TestDestination_SubMicrosecondTime: pgx truncated a time.Time to the
-// microsecond in every exec mode (12:00:00.999999999 was stored as
-// 12:00:00.999999); it is refused now (#435).
+// microsecond (12:00:00.999999999 stored as 12:00:00.999999) for timestamp,
+// timestamptz and time columns; it is refused there now (#435). A json, jsonb
+// or text column stores it exactly in the describing modes, as before. In exec
+// and simple_protocol mode pgx has no column type and encodes a time as
+// timestamptz (truncated) whatever the column, so it is refused for every
+// column there.
 func TestDestination_SubMicrosecondTime(t *testing.T) {
 	ctx := test.Context(t)
 	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	nanos := time.Date(2026, 12, 6, 12, 0, 0, 999999999, time.UTC)
 	for _, mode := range destinationExecModes {
 		t.Run(mode, func(t *testing.T) {
 			is := is.New(t)
 			table := test.RandomIdentifier(t)
-			_, err := conn.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s (id int PRIMARY KEY, ts timestamp, tstz timestamptz)`, table))
+			_, err := conn.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s (id int PRIMARY KEY, ts timestamp, tstz timestamptz,
+				tm time, tsa timestamptz[], j jsonb, tx text)`, table))
 			is.NoErr(err)
 			d := openExecModeDestination(ctx, t, table, mode)
 
-			nanos := time.Date(2026, 12, 6, 12, 0, 0, 999999999, time.UTC)
-			for i, col := range []string{"ts", "tstz"} {
-				err := writeOne(ctx, d, opencdc.OperationCreate, opencdc.StructuredData{"id": 10 + i}, opencdc.StructuredData{col: nanos})
-				is.True(err != nil) // a sub-microsecond time must be refused
+			for i, c := range []struct {
+				col string
+				v   any
+			}{{"ts", nanos}, {"tstz", nanos}, {"tm", nanos}, {"tsa", []time.Time{nanos}}} {
+				err := writeOne(ctx, d, opencdc.OperationCreate, opencdc.StructuredData{"id": 10 + i}, opencdc.StructuredData{c.col: c.v})
+				if err == nil {
+					t.Errorf("%s stored as %s, want the write refused", c.col, columnText(ctx, t, conn, table, c.col, 10+i))
+					continue
+				}
 				is.True(strings.Contains(err.Error(), ErrorCodeDestinationValueNotRepresentable))
-				is.True(strings.Contains(err.Error(), fmt.Sprintf("column %q", col)))
-				is.Equal(columnText(ctx, t, conn, table, col, 10+i), "<no row>")
+				if describedExecMode(mode) {
+					is.True(strings.Contains(err.Error(), fmt.Sprintf("column %q", c.col))) // the column is named
+				}
+				is.Equal(columnText(ctx, t, conn, table, c.col, 10+i), "<no row>")
 			}
 
-			micros := time.Date(2026, 12, 6, 12, 0, 0, 999999000, time.UTC)
+			micros := nanos.Truncate(time.Microsecond)
 			is.NoErr(writeOne(ctx, d, opencdc.OperationCreate, opencdc.StructuredData{"id": 1}, opencdc.StructuredData{"ts": micros, "tstz": micros}))
 			is.Equal(columnText(ctx, t, conn, table, "ts", 1), "2026-12-06 12:00:00.999999")
+
+			if !describedExecMode(mode) {
+				return
+			}
+			is.NoErr(writeOne(ctx, d, opencdc.OperationCreate, opencdc.StructuredData{"id": 2}, opencdc.StructuredData{"j": nanos, "tx": nanos}))
+			is.Equal(columnText(ctx, t, conn, table, "j", 2), `"2026-12-06T12:00:00.999999999Z"`)
+			is.True(strings.Contains(columnText(ctx, t, conn, table, "tx", 2), "999999999"))
+		})
+	}
+}
+
+// TestDestination_FloatArrayIntoIntegerArray: floats inside arrays reached
+// pgx as they were, and the binary modes stored []any{2.5, 3.0} in an int[]
+// column as {2,3} (#435 review). Every exec mode must refuse them; whole
+// floats and float columns are unchanged.
+func TestDestination_FloatArrayIntoIntegerArray(t *testing.T) {
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	refused := []struct {
+		name string
+		col  string
+		v    any
+	}{
+		{"[]any", "ia", []any{2.5, 3.0}},
+		{"[]float64", "ia", []float64{2.5}},
+		{"[]float32", "sa", []float32{1.5}},
+		{"bigint[] NaN", "ba", []float64{math.NaN()}},
+		{"nested [][]float64", "ia2", [][]float64{{1, 2}, {3, 4.5}}},
+		{"nested []any", "ia2", []any{[]any{1.0, 2.0}, []any{3.0, 4.5}}},
+	}
+	for _, mode := range destinationExecModes {
+		t.Run(mode, func(t *testing.T) {
+			is := is.New(t)
+			table := test.RandomIdentifier(t)
+			_, err := conn.Exec(ctx, fmt.Sprintf(`CREATE TABLE %s (id int PRIMARY KEY, ia int[], sa smallint[], ba bigint[],
+				ia2 int[][], fa float8[])`, table))
+			is.NoErr(err)
+			d := openExecModeDestination(ctx, t, table, mode)
+
+			for i, c := range refused {
+				id := 100 + i
+				err := writeOne(ctx, d, opencdc.OperationCreate, opencdc.StructuredData{"id": id}, opencdc.StructuredData{c.col: c.v})
+				if err == nil {
+					t.Errorf("%s: %s stored as %s, want the write refused", c.name, c.col, columnText(ctx, t, conn, table, c.col, id))
+					continue
+				}
+				if got := columnText(ctx, t, conn, table, c.col, id); got != "<no row>" {
+					t.Errorf("%s: the refused write left a row (%s)", c.name, got)
+				}
+				// Nested slices are refused too, but not always with the code:
+				// pgx cannot encode []any of []any for an array column at all
+				// (main too), and the batch error of a nested [][]float64 does
+				// not keep the codec's error (the generic, withheld encode
+				// error is reported).
+				if describedExecMode(mode) && !strings.HasPrefix(c.name, "nested") && (!strings.Contains(err.Error(), ErrorCodeDestinationValueNotRepresentable) ||
+					!strings.Contains(err.Error(), fmt.Sprintf("column %q", c.col))) {
+					t.Errorf("%s: error %q has no %s for column %q", c.name, err, ErrorCodeDestinationValueNotRepresentable, c.col)
+				}
+			}
+
+			is.NoErr(writeOne(ctx, d, opencdc.OperationCreate, opencdc.StructuredData{"id": 1}, opencdc.StructuredData{
+				"ia": []float64{2, 3}, "ba": []float64{1, -9007199254740992}, "fa": []float64{2.5},
+			}))
+			is.Equal(columnText(ctx, t, conn, table, "ia", 1), "{2,3}")
+			is.Equal(columnText(ctx, t, conn, table, "ba", 1), "{1,-9007199254740992}")
+			is.Equal(columnText(ctx, t, conn, table, "fa", 1), "{2.5}")
 		})
 	}
 }

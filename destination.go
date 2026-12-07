@@ -236,6 +236,7 @@ func (d *Destination) Open(ctx context.Context) error {
 		return fmt.Errorf("failed to open connection: %w", err)
 	}
 	d.conn = conn
+	registerExactCodecs(conn.TypeMap())
 
 	d.getTableName, err = d.config.TableFunction()
 	if err != nil {
@@ -497,6 +498,7 @@ func (d *Destination) ensureConn(ctx context.Context) error {
 		return fmt.Errorf("the connection was closed after an error and reconnecting failed: %w", err)
 	}
 	d.conn = conn
+	registerExactCodecs(conn.TypeMap())
 	d.schemaFingerprint = nil
 	total := d.stats.reconnects.Add(1)
 	d.recoveryLog(ctx, "reconnect").
@@ -546,6 +548,7 @@ func (d *Destination) failWrite(ctx context.Context, p *writePlan, err error) er
 			return nil
 		})
 		if encErr != nil {
+			nameUnnamedColumn(encErr, p.writes[idx].columns)
 			err = fmt.Errorf("failed to encode record %d for table %q: %w", p.writes[idx].record,
 				p.writes[idx].table, withholdEncodeError(encErr))
 		}
@@ -727,10 +730,16 @@ type plannedWrite struct {
 	args   []any
 	table  string
 	record int // the record's index in the slice Write was given
+	// columns names the column of each argument, for the errors of a value
+	// the column cannot store (nameUnnamedColumn); nil when unknown.
+	columns []string
 }
 
-func (p *writePlan) add(record int, table, sql string, args []any) {
-	p.writes = append(p.writes, plannedWrite{sql: sql, args: args, table: table, record: record})
+func (p *writePlan) add(record int, table, sql string, args []any, columns []string) {
+	if len(columns) != len(args) {
+		columns = nil // a Sqlizer value changed the arguments
+	}
+	p.writes = append(p.writes, plannedWrite{sql: sql, args: args, table: table, record: record, columns: columns})
 	if p.seen == nil {
 		p.seen = make(map[string]struct{})
 	}
@@ -1298,7 +1307,7 @@ func (d *Destination) upsert(ctx context.Context, idx int, r opencdc.Record, p *
 		Str("key_hash", internal.KeyHash(key)).
 		Msg("upserting record")
 
-	p.add(idx, tableName, query, args)
+	p.add(idx, tableName, query, args, upsertColumns(key, payload))
 	return nil
 }
 
@@ -1334,16 +1343,14 @@ func (d *Destination) remove(ctx context.Context, idx int, r opencdc.Record, p *
 	slices.SortFunc(pairs, func(a, b keyPair) int { return strings.Compare(a.quoted, b.quoted) })
 
 	quotedCols := make([]string, 0, len(pairs))
+	columns := make([]string, 0, len(pairs))
 	args := make([]interface{}, 0, len(pairs))
 	for _, p := range pairs {
 		quotedCols = append(quotedCols, p.quoted)
 		// The same conversions as an upsert: a float64 key value 2.5 must not
 		// match the row with id 2 (#435).
-		v, err := d.formatValue(p.name, key[p.name])
-		if err != nil {
-			return err
-		}
-		args = append(args, v)
+		args = append(args, d.formatValue(p.name, key[p.name]))
+		columns = append(columns, p.name)
 	}
 
 	query, err := d.deleteSQL(tableName, quotedCols)
@@ -1358,7 +1365,7 @@ func (d *Destination) remove(ctx context.Context, idx int, r opencdc.Record, p *
 		Str("key_hash", internal.KeyHash(key)).
 		Msg("deleting record")
 
-	p.add(idx, tableName, query, args)
+	p.add(idx, tableName, query, args, columns)
 	return nil
 }
 
@@ -1378,6 +1385,20 @@ func (d *Destination) remove(ctx context.Context, idx int, r opencdc.Record, p *
 // squirrel.Sqlizer, which the destination never produces (values are
 // JSON-decoded scalars, big.Rat, time.Time and []byte); such a record bypasses
 // the cache and is built per record, exactly as before.
+// upsertColumns is the column order of formatUpsertQuery's arguments: the
+// key columns, sorted, then the other payload fields, sorted.
+func upsertColumns(key, payload opencdc.StructuredData) []string {
+	cols := slices.Sorted(maps.Keys(key))
+	var other []string
+	for field := range payload {
+		if _, isKey := key[field]; !isKey {
+			other = append(other, field)
+		}
+	}
+	slices.Sort(other)
+	return append(cols, other...)
+}
+
 func (d *Destination) formatUpsertQuery(
 	key, payload opencdc.StructuredData,
 	tableName string,
@@ -1394,18 +1415,12 @@ func (d *Destination) formatUpsertQuery(
 	valArgs := make([]interface{}, 0, len(keyColumns)+len(otherColumns))
 	var sqlizer bool
 	for _, col := range keyColumns {
-		v, err := d.formatValue(col, key[col])
-		if err != nil {
-			return "", nil, err
-		}
+		v := d.formatValue(col, key[col])
 		valArgs = append(valArgs, v)
 		sqlizer = sqlizer || isSQLizer(v)
 	}
 	for _, col := range otherColumns {
-		v, err := d.formatValue(col, payload[col])
-		if err != nil {
-			return "", nil, err
-		}
+		v := d.formatValue(col, payload[col])
 		valArgs = append(valArgs, v)
 		sqlizer = sqlizer || isSQLizer(v)
 	}
@@ -1686,44 +1701,23 @@ func (d *Destination) structuredDataFormatter(data opencdc.Data) (opencdc.Struct
 
 // formatValue converts the value of column col into the statement argument.
 // A float64 or float32 becomes a floatArg, so that an integer column takes it
-// only when it is a whole number in range (#435). A time.Time with a part
-// below a microsecond is refused: no Postgres date/time type stores it, and
-// pgx would truncate it where Postgres's own input rounds.
-func (d *Destination) formatValue(col string, val interface{}) (interface{}, error) {
+// only when it is a whole number in range, and the refusal names the column
+// (#435). Floats inside arrays and times below a microsecond are checked by
+// the codecs registerExactCodecs puts on the connection, which know the
+// column type.
+func (d *Destination) formatValue(col string, val interface{}) interface{} {
 	switch v := val.(type) {
 	case *big.Rat:
-		return d.formatBigRat(v), nil
+		return d.formatBigRat(v)
 	case big.Rat:
-		return d.formatBigRat(&v), nil
+		return d.formatBigRat(&v)
 	case float64:
-		return floatArg{column: col, f: v, bits: 64}, nil
+		return floatArg{column: col, f: v, bits: 64}
 	case float32:
-		return floatArg{column: col, f: float64(v), bits: 32}, nil
-	case time.Time:
-		return v, checkMicroseconds(col, v)
-	case *time.Time:
-		if v != nil {
-			return v, checkMicroseconds(col, *v)
-		}
-		return v, nil
+		return floatArg{column: col, f: float64(v), bits: 32}
 	default:
-		return val, nil
+		return val
 	}
-}
-
-// checkMicroseconds refuses a time with a non-zero part below a microsecond.
-// pgx encodes a time.Time for every date/time column, and in the text format,
-// truncated to the microsecond (12:00:00.999999999 is stored as
-// 12:00:00.999999), so no exec mode stores it unchanged (#435).
-func checkMicroseconds(col string, t time.Time) error {
-	// Invariant 6: a time is written only if it fits a microsecond-precision
-	// column unchanged.
-	// guard: destination-time-sub-microsecond-refused tests=^TestFormatValue_SubMicrosecondTime$|^TestDestination_SubMicrosecondTime$
-	if t.Nanosecond()%1000 != 0 {
-		return &ValueNotRepresentableError{Column: col, Reason: "a time with a fraction of a second below one microsecond " +
-			"cannot be written: Postgres stores at most microseconds, and the part below would be truncated"}
-	}
-	return nil
 }
 
 // ErrorCodeDestinationValueNotRepresentable prefixes the error for a value
@@ -1745,9 +1739,13 @@ type ValueNotRepresentableError struct {
 }
 
 func (e *ValueNotRepresentableError) Error() string {
-	return fmt.Sprintf("%s: column %q: %s. The record was not written: storing it would change the value. "+
+	where := "a statement argument" // a codec found it, and the column could not be told
+	if e.Column != "" {
+		where = fmt.Sprintf("column %q", e.Column)
+	}
+	return fmt.Sprintf("%s: %s: %s. The record was not written: storing it would change the value. "+
 		"Fix: change the column to a type that holds the value (numeric or double precision for a fraction), "+
-		"or round the value before the destination, for example with a processor", ErrorCodeDestinationValueNotRepresentable, e.Column, e.Reason)
+		"or round the value before the destination, for example with a processor", ErrorCodeDestinationValueNotRepresentable, where, e.Reason)
 }
 
 // floatArg is a float64 or float32 record value bound to a statement

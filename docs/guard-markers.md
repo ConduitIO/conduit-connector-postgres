@@ -71,10 +71,11 @@ which the gate's stack (Postgres 17) cannot host.
 
 ## Destination values (#435)
 
-Two guards in `destination.go`, which `make guardmut` scans since #435: an integer column takes a float only
-when it is whole and in range (`destination-float-to-integer-exact`, in `floatArg.Int64Value`), and a time
-with a part below a microsecond is refused (`destination-time-sub-microsecond-refused`). Each is killed by a
-unit test, and by an integration test that writes in all five exec modes.
+Two guards in `destination.go` and `destination_exact.go`, which `make guardmut` scans since #435: an integer column
+takes a scalar float only when it is whole and in range (`destination-float-to-integer-exact`, in
+`floatArg.Int64Value`), and the codecs `registerExactCodecs` puts on the connection check floats in integer arrays and
+times below a microsecond for timestamp, timestamptz and time columns (`destination-exact-codec-check`). Each is
+killed by a unit test, and by an integration test that writes in all five exec modes.
 
 ## Positions from before v0.17.5 (#512)
 
