@@ -330,11 +330,15 @@ Upgrading from v0.17.4 or earlier:
   grant it, or the first start fails with `postgres.source.slot_beacon_failed`.
 - A saved position from those versions has no slot identity. If the slot is not past
   it, it is proven by the position alone. Otherwise (the usual case, since older
-  versions advance an idle slot to the WAL end) the connector cannot tell whether the
-  slot was replaced before the upgrade. It takes the slot over and logs
-  `postgres.source.slot_identity_unverified` with `unproven_wal_bytes`, the stretch of
-  WAL nothing proves. **Protection begins at the first record saved after the
-  upgrade**; until then a restart adopts the slot again with the same warning.
+  versions advance an idle slot to the WAL end) the connector cannot tell whether
+  another client advanced or replaced the slot, and since v0.25.2 the start is refused
+  with `postgres.source.slot_identity_unverified` (path `logrepl.slotName`); earlier
+  versions took the slot over with only a warning. **Fix:** if nothing but this
+  pipeline uses the slot, start once with `logrepl.allowUnverifiedSlot: true` and remove
+  it after the first change was delivered. That start takes the slot over and logs the
+  same code as a warning, with `unproven_wal_bytes`, the stretch of WAL nothing proves.
+  Protection begins at the first record saved after the upgrade; until then every start
+  needs the setting again. Otherwise re-snapshot the pipeline.
 - Such a position also does not name the WAL history it was written on, so the first
   start logs `postgres.source.wal_history_unverified` (with a fingerprint of the server's
   system identifier and its timeline): a restore, point-in-time recovery or another server
@@ -1479,18 +1483,21 @@ pipelines:
           # Required: no
           json.invalidUTF8: "base64"
           # LogreplAllowUnverifiedSlot lets the connector resume from a saved
-          # position on a replication slot that is past that position when the
-          # server cannot prove the slot is the pipeline's own: Postgres 13, or
-          # a standby, which cannot carry the connector's slot identity beacons.
-          # On such a server a slot another client advanced or replaced looks
-          # the same as the pipeline's own, so without this setting the start is
-          # refused with `postgres.source.slot_identity_unverifiable`. Setting
-          # it accepts the slot with a warning on every start where it is past
-          # the position; if another client did move it, the changes in between
-          # are skipped and never delivered (DATA LOSS). Set it once after
-          # upgrading from a version that accepted such slots, or to resume from
-          # a snapshot position, and remove it after the first change was
-          # delivered.
+          # position on a replication slot that is past that position when
+          # nothing can prove the slot is the pipeline's own: on Postgres 13, or
+          # a standby, which cannot carry the connector's slot identity beacons
+          # (refused otherwise with
+          # `postgres.source.slot_identity_unverifiable`), and for a position
+          # written by a connector version before v0.17.5, which carries no slot
+          # identity (refused otherwise with
+          # `postgres.source.slot_identity_unverified`). A slot another client
+          # advanced or replaced looks the same as the pipeline's own there.
+          # Setting it accepts the slot with a warning on every start where it
+          # is past the position; if another client did move it, the changes in
+          # between are skipped and never delivered (DATA LOSS). Set it once
+          # after upgrading from a version that accepted such slots, or to
+          # resume from a snapshot position, and remove it after the first
+          # change was delivered.
           # Type: bool
           # Required: no
           logrepl.allowUnverifiedSlot: "false"

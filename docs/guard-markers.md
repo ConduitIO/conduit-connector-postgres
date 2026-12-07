@@ -75,3 +75,10 @@ Two guards in `destination.go`, which `make guardmut` scans since #435: an integ
 when it is whole and in range (`destination-float-to-integer-exact`, in `floatArg.Int64Value`), and a time
 with a part below a microsecond is refused (`destination-time-sub-microsecond-refused`). Each is killed by a
 unit test, and by an integration test that writes in all five exec modes.
+
+## Positions from before v0.17.5 (#512)
+
+One guard: the refusal of a slot past a position that carries no slot identity on a server that could prove one
+(`logrepl-legacy-slot-refused` in `resolveSlotIdentity`), killed by
+`TestSlotIdentity_UpgradeFromV0173_RefusedThenAcceptedOnceThenEnforces` and
+`TestSlotIdentity_UpgradeFromV0173_AdvancedByAnotherClient_Refused`.

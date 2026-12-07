@@ -457,10 +457,11 @@ func TestSlotIdentity_SnapshotPosition_RecreatedRefused(t *testing.T) {
 
 // Upgrade from v0.17.3: its positions have no slot identity. The upgrade
 // run cannot prove a slot that is past the saved position (v0.17.3 advanced
-// idle slots to the WAL end with no beacon), so it takes the slot over with
-// a slot_identity_unverified warning, stamps it, and from then on a
-// recreated slot is refused.
-func TestSlotIdentity_UpgradeFromV0173_AdoptsThenEnforces(t *testing.T) {
+// idle slots to the WAL end with no beacon), so the start is refused with
+// slot_identity_unverified (#512), without touching the slot. One start with
+// logrepl.allowUnverifiedSlot takes it over with the warning and stamps it,
+// and from then on a recreated slot is refused.
+func TestSlotIdentity_UpgradeFromV0173_RefusedThenAcceptedOnceThenEnforces(t *testing.T) {
 	ctx := test.Context(t)
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
@@ -476,9 +477,25 @@ func TestSlotIdentity_UpgradeFromV0173_AdoptsThenEnforces(t *testing.T) {
 	slotGapAdvance(ctx, t, pool, table)
 	is.True(slotIDConfirmed(ctx, t, pool, table) > slotIDBound(t, legacy))
 	slotGapInsert(ctx, t, pool, table, "while-stopped")
+	before := slotIDConfirmed(ctx, t, pool, table)
 
+	it, err := NewCombinedIterator(ctx, pool, slotGapConfig(table, legacy, false))
+	if err == nil {
+		_ = it.Teardown(ctx)
+		t.Fatal("a slot past a pre-v0.17.5 position was taken over without logrepl.allowUnverifiedSlot")
+	}
+	is.Equal(CodeOf(err), CodeSlotIdentityUnverified)
+	var se *SlotError
+	is.True(errors.As(err, &se))
+	is.Equal(se.Path, slotNamePath)
+	is.True(strings.Contains(se.Fix, "logrepl.allowUnverifiedSlot: true"))
+	is.True(strings.Contains(se.Message, "before v0.17.5"))
+	is.Equal(slotIDConfirmed(ctx, t, pool, table), before) // the refusal does not touch the slot
+
+	cfg := slotGapConfig(table, legacy, false)
+	cfg.AllowUnverifiedSlot = true
 	lctx, logs := slotIDLogs(ctx)
-	it, err := NewCombinedIterator(lctx, pool, slotGapConfig(table, legacy, false))
+	it, err = NewCombinedIterator(lctx, pool, cfg)
 	is.NoErr(err)
 	recs, err := it.NextN(ctx, 1)
 	is.NoErr(err)
@@ -487,6 +504,7 @@ func TestSlotIdentity_UpgradeFromV0173_AdoptsThenEnforces(t *testing.T) {
 	is.NoErr(it.Teardown(ctx))
 	is.Equal(strings.Count(logs.String(), string(CodeSlotIdentityUnverified)), 1)
 	is.True(strings.Contains(logs.String(), `"level":"warn"`))
+	is.True(strings.Contains(logs.String(), "UNVERIFIED SLOT ACCEPTED (logrepl.allowUnverifiedSlot)"))
 
 	upgraded := posOf(t, recs[0])
 	is.Equal(upgraded.Version, position.CurrentPositionVersion)
@@ -494,9 +512,50 @@ func TestSlotIdentity_UpgradeFromV0173_AdoptsThenEnforces(t *testing.T) {
 	is.True(upgraded.SystemIdentifier != "") // the legacy position learns its WAL history (#447 B3)
 	is.True(upgraded.Timeline >= 1)
 
+	// The stamped position needs no setting any more.
+	lctx, logs = slotIDLogs(ctx)
+	it, err = NewCombinedIterator(lctx, pool, slotGapConfig(table, recs[0].Position, false))
+	is.NoErr(err)
+	is.NoErr(it.Teardown(ctx))
+	is.True(!strings.Contains(logs.String(), string(CodeSlotIdentityUnverified)))
+
 	slotIDRecreate(ctx, t, pool, table, "lost-1")
 	_, err = NewCombinedIterator(ctx, pool, slotGapConfig(table, recs[0].Position, false))
 	is.Equal(CodeOf(err), CodeSlotReplaced)
+}
+
+// Invariant 3 (#512): another client consumed the slot of a pre-v0.17.5
+// position past a change the pipeline never delivered. Before #512 the start
+// adopted the slot with a warning and "lost" was never delivered.
+func TestSlotIdentity_UpgradeFromV0173_AdvancedByAnotherClient_Refused(t *testing.T) {
+	ctx := test.Context(t)
+	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+	is := is.New(t)
+	pool, table := slotIDSetup(ctx, t)
+
+	legacy := slotIDLegacy(t, slotGapRun1(ctx, t, pool, table))
+	slotGapInsert(ctx, t, pool, table, "lost")
+	_, err := pool.Exec(ctx, "SELECT count(*) FROM pg_logical_slot_get_binary_changes($1::name, NULL, NULL, "+
+		"'proto_version', '1', 'publication_names', $2::text)", table, table)
+	is.NoErr(err)
+	is.True(slotIDConfirmed(ctx, t, pool, table) > slotIDBound(t, legacy))
+	slotGapInsert(ctx, t, pool, table, "after")
+
+	it, err := NewCombinedIterator(ctx, pool, slotGapConfig(table, legacy, false))
+	if err == nil {
+		got := slotGapReadKeys(ctx, t, it, 1)
+		_ = it.Teardown(ctx)
+		t.Fatalf("SILENT SKIP: adopted a slot another client consumed; delivered %v, never [lost]", got)
+	}
+	is.Equal(CodeOf(err), CodeSlotIdentityUnverified)
+
+	// logrepl.allowWALGap does not accept it: it accepts a slot proven not to
+	// be the position's, and this one is unproven either way.
+	cfg := slotGapConfig(table, legacy, false)
+	cfg.AllowWALGap = true
+	_, err = NewCombinedIterator(ctx, pool, cfg)
+	is.Equal(CodeOf(err), CodeSlotIdentityUnverified)
 }
 
 // Upgrade: a v0.17.3 position whose slot is not past it is proven by the
@@ -557,14 +616,16 @@ func TestSlotIdentity_UpgradeFromV0173_CoveredButNoCommitThere_Refused(t *testin
 	is.True(strings.Contains(err.Error(), "committed at LSN "+now))
 }
 
-// Upgrade: a run that resumes from a v0.17.3 position and stops before it
-// delivers anything leaves that position in place. Its key was random and is
-// lost with it, so the next run cannot prove the slot by a beacon either: it
-// is adopted again with the warning (or, on servers before 14.19, 15.14,
-// 16.10 and 17.6, proven by the position, because the first run's first status
-// update moved confirmed_flush_lsn back to the saved LSN, which loses
-// nothing). It is never refused: a legacy position has no key to fail.
-func TestSlotIdentity_UpgradeFromV0173_NoRecordsThenAdoptedAgain(t *testing.T) {
+// Upgrade: a run that resumes from a v0.17.3 position with
+// logrepl.allowUnverifiedSlot and stops before it delivers anything leaves
+// that position in place. Its key was random and is lost with it, so the next
+// run cannot prove the slot by a beacon either: without the setting it is
+// refused again (or, on servers before 14.19, 15.14, 16.10 and 17.6, proven
+// by the position, because the first run's first status update moved
+// confirmed_flush_lsn back to the saved LSN, which loses nothing), and with it
+// accepted again with the warning. It is never refused as slot_replaced: a
+// legacy position has no key to fail.
+func TestSlotIdentity_UpgradeFromV0173_NoRecordsThenUnverifiedAgain(t *testing.T) {
 	ctx := test.Context(t)
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
@@ -576,14 +637,25 @@ func TestSlotIdentity_UpgradeFromV0173_NoRecordsThenAdoptedAgain(t *testing.T) {
 	slotGapInsert(ctx, t, pool, other, "noise")
 	slotGapAdvance(ctx, t, pool, table)
 
+	allow := slotGapConfig(table, legacy, false)
+	allow.AllowUnverifiedSlot = true
 	lctx, logs := slotIDLogs(ctx)
-	it, err := NewCombinedIterator(lctx, pool, slotGapConfig(table, legacy, false))
+	it, err := NewCombinedIterator(lctx, pool, allow)
 	is.NoErr(err)
 	is.NoErr(it.Teardown(ctx))
 	is.Equal(strings.Count(logs.String(), string(CodeSlotIdentityUnverified)), 1)
 
 	lctx, logs = slotIDLogs(ctx)
 	it, err = NewCombinedIterator(lctx, pool, slotGapConfig(table, legacy, false))
+	if err != nil {
+		is.Equal(CodeOf(err), CodeSlotIdentityUnverified)
+	} else {
+		is.NoErr(it.Teardown(ctx))
+		is.True(strings.Contains(logs.String(), identityCovered.String()))
+	}
+
+	lctx, logs = slotIDLogs(ctx)
+	it, err = NewCombinedIterator(lctx, pool, allow)
 	is.NoErr(err)
 	is.NoErr(it.Teardown(ctx))
 	is.True(strings.Contains(logs.String(), string(CodeSlotIdentityUnverified)) || strings.Contains(logs.String(), identityCovered.String()))
@@ -837,8 +909,12 @@ func TestSlotIdentity_WALHistoryUnverified_WarnsOnlyForLegacy(t *testing.T) {
 	is.NoErr(it.Teardown(ctx))
 	is.Equal(strings.Count(logs.String(), string(CodeWALHistoryUnverified)), 0)
 
+	// The slot may be past the legacy position (the v4 run's idle advance),
+	// which needs logrepl.allowUnverifiedSlot since #512.
+	legacyCfg := slotGapConfig(table, slotIDLegacy(t, pos), false)
+	legacyCfg.AllowUnverifiedSlot = true
 	lctx, logs = slotIDLogs(ctx)
-	it, err = NewCombinedIterator(lctx, pool, slotGapConfig(table, slotIDLegacy(t, pos), false))
+	it, err = NewCombinedIterator(lctx, pool, legacyCfg)
 	is.NoErr(err)
 	is.NoErr(it.Teardown(ctx))
 	is.Equal(strings.Count(logs.String(), string(CodeWALHistoryUnverified)), 1)
