@@ -56,7 +56,7 @@ identity-index refusals (`dbz-checktable-index-not-key`, `dbz-checktable-at-open
 the delete without an old key (`dbz-delete-key-unavailable`), the catalog skew refusals (`dbz-catalog-type-skew`,
 `dbz-key-column-skew`, `dbz-tuple-shape-skew`, `dbz-old-key-tuple-shape-skew`), and the configuration refusals
 (`dbz-standalone-refused`, `dbz-snapshot-mode-refused`, `dbz-schema-extract-refused`,
-`logrepl-dbz-combined-no-snapshot`). `make guardmut` scans `source` and `source.go`. Not marked: the
+`logrepl-dbz-combined-no-snapshot`). `make guardmut` scans `source`, `source.go` and `destination.go`. Not marked: the
 `unsupported_type` and `value_out_of_range` refusals, which are error returns inside the decoders, not an `if` the gate can
 remove.
 
@@ -68,6 +68,14 @@ runs on the default server with the ServerInfo of such a server), the idle advan
 (`logrepl-arm-holds-idle-advance` in `armSlotIdentity`) and the idle cap of 0 it sets in the subscription
 (`logrepl-idle-cap-held`). The Postgres 13 and standby tests that also fail without them run in `test/unverifiable`,
 which the gate's stack (Postgres 17) cannot host.
+
+## Destination values (#435)
+
+Two guards in `destination.go` and `destination_exact.go`, which `make guardmut` scans since #435: an integer column
+takes a scalar float only when it is whole and in range (`destination-float-to-integer-exact`, in
+`floatArg.Int64Value`), and the codecs `registerExactCodecs` puts on the connection check floats in integer arrays and
+times below a microsecond for timestamp, timestamptz and time columns (`destination-exact-codec-check`). Each is
+killed by a unit test, and by an integration test that writes in all five exec modes.
 
 ## TRUNCATE (#344)
 

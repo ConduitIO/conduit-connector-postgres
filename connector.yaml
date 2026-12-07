@@ -1109,6 +1109,14 @@ specification:
       `logrepl.allowTruncateSkip: true` to keep that behaviour.
     - **`postgres.source.slot_identity_unverified`** on the first start after upgrading from
       v0.17.4 or earlier: see "Upgrading from v0.17.4 or earlier" above.
+    - **`postgres.destination.value_not_representable`** (destination): a float with a
+      fraction, NaN, an infinity or a value outside the int64 range written to an integer
+      column or integer array, or a time with a part below a microsecond written to a
+      `timestamp`, `timestamptz` or `time` column. Earlier versions truncated it (2.5 was
+      stored as 2) and acknowledged the record. Fix: change the column to a type that holds
+      the value (`numeric` or `double precision` for a fraction), or round or truncate the
+      value before the destination, for example with a processor. See "Keys, columns and
+      acknowledgements" below.
 
     ### Limitations
 
@@ -1177,6 +1185,22 @@ specification:
       columns store the nearest float. Structured data that arrives over the plugin protocol
       has already passed through a double (ConduitIO/conduit#3100), so integers above 2^53
       sent that way are rounded before the destination sees them.
+    - **Values are never changed on the way in.** A float (`float64` or `float32`) is written
+      to a `smallint`, `integer` or `bigint` column, or as an element of an array of those,
+      only when it is a whole number in range; a fraction, NaN, an infinity or a value
+      outside the int64 range fails the write with
+      `postgres.destination.value_not_representable`, naming the column (before v0.25.2,
+      2.5 was stored as 2). A delete keyed by such a float is refused the same way. A
+      `time.Time` with a part below a microsecond fails with the same code when the column
+      is `timestamp`, `timestamptz` or `time` (or an array of those), which store at most
+      microseconds; a `json`, `jsonb` or `text` column stores it exactly. With
+      `default_query_exec_mode=exec` or `simple_protocol` the destination does not know the
+      column type: a float is sent as text and Postgres refuses it itself (SQLSTATE 22P02 or
+      22003, which does not name the column), and a time below a microsecond is refused for
+      every column. What Postgres itself does to a value for a column's declared precision
+      is unchanged: `numeric(p,s)` rounds to s digits, `timestamp(p)` to p digits, `real` to
+      the nearest float4, and `varchar(n)`/`char(n)` drop trailing spaces beyond n, as for
+      any client; a value that does not fit otherwise is refused by Postgres.
     - **Names** of the table and columns are quoted as Postgres identifiers, so reserved
       words, upper case and double quotes work. A name with a NUL byte or longer than 63 bytes
       fails with `postgres.destination.invalid_identifier`, because Postgres would address a
