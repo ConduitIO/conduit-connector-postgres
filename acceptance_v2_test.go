@@ -34,6 +34,8 @@ import (
 
 var pgSeq atomic.Int64
 
+var _ sdk.AcceptancePoisonRecordGenerator = (*pgDriver)(nil)
+
 // pgDriver seeds and reads the table directly with SQL, so that the source and
 // the destination are tested separately.
 type pgDriver struct {
@@ -116,6 +118,18 @@ func (d *pgDriver) GenerateRecord(_ *testing.T, op opencdc.Operation) opencdc.Re
 func (d *pgDriver) GenerateLargeRecord(t *testing.T, op opencdc.Operation, size int) opencdc.Record {
 	r := d.GenerateRecord(t, op)
 	r.Payload.After.(opencdc.StructuredData)["note"] = strings.Repeat("x", size)
+	return r
+}
+
+// GeneratePoisonRecord returns a record the destination always refuses: the
+// double precision column score gets text that is not a number, which the
+// server rejects with SQLSTATE 22P02 (invalid_text_representation). DST-12 (the
+// write-count contract) puts it at the first, a middle and the last position
+// of a batch and checks that no record is acked without being stored
+// (invariant 1).
+func (d *pgDriver) GeneratePoisonRecord(t *testing.T, op opencdc.Operation) opencdc.Record {
+	r := d.GenerateRecord(t, op)
+	r.Payload.After.(opencdc.StructuredData)["score"] = "not-a-number"
 	return r
 }
 
