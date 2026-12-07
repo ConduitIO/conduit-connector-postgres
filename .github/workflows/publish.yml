@@ -49,7 +49,7 @@ jobs:
 
       - name: Build + cosign-sign the artifact matrix
         id: publish
-        uses: ConduitIO/connector-publish-action@e527dd06c971596b2020d682258fbe50bef62411 # v1.0.7
+        uses: ConduitIO/connector-publish-action@19f3f9e2e6bcd04c6054ccf11e93d144b07a0417 # v1.0.8
         with:
           mode: build
           connector-name: postgres
@@ -91,7 +91,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Open/update the index-repo PR
-        uses: ConduitIO/connector-publish-action@e527dd06c971596b2020d682258fbe50bef62411 # v1.0.7
+        uses: ConduitIO/connector-publish-action@19f3f9e2e6bcd04c6054ccf11e93d144b07a0417 # v1.0.8
         with:
           mode: publish
           connector-name: postgres
