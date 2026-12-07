@@ -53,7 +53,7 @@ func TestFormatUpsertQuery(t *testing.T) {
 			key:     opencdc.StructuredData{"id": int64(1)},
 			payload: opencdc.StructuredData{"payload": "x", "amt": 1.5},
 			wantSQL: `INSERT INTO "MyTable" ("id","amt","payload") VALUES ($1,$2,$3) ON CONFLICT ("id") DO UPDATE SET "amt"=EXCLUDED."amt","payload"=EXCLUDED."payload"`,
-			wantArg: []any{int64(1), 1.5, "x"},
+			wantArg: []any{int64(1), floatArg{column: "amt", f: 1.5, bits: 64}, "x"},
 		},
 		{
 			name:    "all columns are key columns becomes do nothing",

@@ -17,10 +17,12 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"net"
 	"reflect"
@@ -890,7 +892,14 @@ const withheldEncodeMessage = "a statement argument could not be encoded for its
 // pgx formats the value into it ("unable to encode %#v into binary format for
 // int8 (OID 20)") and the text of other encode failures cannot be told apart
 // from it, so none of it is kept. The original stays in the chain.
+//
+// A ValueNotRepresentableError in the chain is kept: it names the column and
+// never the value.
 func withholdEncodeError(err error) error {
+	var vnr *ValueNotRepresentableError
+	if errors.As(err, &vnr) {
+		return &scrubbedExecError{msg: vnr.Error(), err: err}
+	}
 	return &scrubbedExecError{msg: withheldEncodeMessage, err: err}
 }
 
@@ -1328,7 +1337,13 @@ func (d *Destination) remove(ctx context.Context, idx int, r opencdc.Record, p *
 	args := make([]interface{}, 0, len(pairs))
 	for _, p := range pairs {
 		quotedCols = append(quotedCols, p.quoted)
-		args = append(args, key[p.name])
+		// The same conversions as an upsert: a float64 key value 2.5 must not
+		// match the row with id 2 (#435).
+		v, err := d.formatValue(p.name, key[p.name])
+		if err != nil {
+			return err
+		}
+		args = append(args, v)
 	}
 
 	query, err := d.deleteSQL(tableName, quotedCols)
@@ -1379,12 +1394,18 @@ func (d *Destination) formatUpsertQuery(
 	valArgs := make([]interface{}, 0, len(keyColumns)+len(otherColumns))
 	var sqlizer bool
 	for _, col := range keyColumns {
-		v := d.formatValue(key[col])
+		v, err := d.formatValue(col, key[col])
+		if err != nil {
+			return "", nil, err
+		}
 		valArgs = append(valArgs, v)
 		sqlizer = sqlizer || isSQLizer(v)
 	}
 	for _, col := range otherColumns {
-		v := d.formatValue(payload[col])
+		v, err := d.formatValue(col, payload[col])
+		if err != nil {
+			return "", nil, err
+		}
 		valArgs = append(valArgs, v)
 		sqlizer = sqlizer || isSQLizer(v)
 	}
@@ -1663,15 +1684,145 @@ func (d *Destination) structuredDataFormatter(data opencdc.Data) (opencdc.Struct
 	}
 }
 
-func (d *Destination) formatValue(val interface{}) interface{} {
+// formatValue converts the value of column col into the statement argument.
+// A float64 or float32 becomes a floatArg, so that an integer column takes it
+// only when it is a whole number in range (#435). A time.Time with a part
+// below a microsecond is refused: no Postgres date/time type stores it, and
+// pgx would truncate it where Postgres's own input rounds.
+func (d *Destination) formatValue(col string, val interface{}) (interface{}, error) {
 	switch v := val.(type) {
 	case *big.Rat:
-		return d.formatBigRat(v)
+		return d.formatBigRat(v), nil
 	case big.Rat:
-		return d.formatBigRat(&v)
+		return d.formatBigRat(&v), nil
+	case float64:
+		return floatArg{column: col, f: v, bits: 64}, nil
+	case float32:
+		return floatArg{column: col, f: float64(v), bits: 32}, nil
+	case time.Time:
+		return v, checkMicroseconds(col, v)
+	case *time.Time:
+		if v != nil {
+			return v, checkMicroseconds(col, *v)
+		}
+		return v, nil
 	default:
-		return val
+		return val, nil
 	}
+}
+
+// checkMicroseconds refuses a time with a non-zero part below a microsecond.
+// pgx encodes a time.Time for every date/time column, and in the text format,
+// truncated to the microsecond (12:00:00.999999999 is stored as
+// 12:00:00.999999), so no exec mode stores it unchanged (#435).
+func checkMicroseconds(col string, t time.Time) error {
+	// Invariant 6: a time is written only if it fits a microsecond-precision
+	// column unchanged.
+	// guard: destination-time-sub-microsecond-refused tests=^TestFormatValue_SubMicrosecondTime$|^TestDestination_SubMicrosecondTime$
+	if t.Nanosecond()%1000 != 0 {
+		return &ValueNotRepresentableError{Column: col, Reason: "a time with a fraction of a second below one microsecond " +
+			"cannot be written: Postgres stores at most microseconds, and the part below would be truncated"}
+	}
+	return nil
+}
+
+// ErrorCodeDestinationValueNotRepresentable prefixes the error for a value
+// that the target column cannot store without changing it: a float with a
+// fractional part, NaN, an infinity, or a float outside the int64 range,
+// written to a smallint, integer or bigint column, and a time with a part
+// below a microsecond (#435).
+const ErrorCodeDestinationValueNotRepresentable = "postgres.destination.value_not_representable"
+
+// ValueNotRepresentableError is the error for a value the target column
+// cannot store without changing it. It names the column and the reason, never
+// the value: errors reach the DLQ, the API and logs (see scrubExecError). The
+// write fails, so no record of the batch is stored or acknowledged.
+type ValueNotRepresentableError struct {
+	// Column is the record field (and target column) the value came from.
+	Column string
+	// Reason says why the value cannot be stored, without quoting it.
+	Reason string
+}
+
+func (e *ValueNotRepresentableError) Error() string {
+	return fmt.Sprintf("%s: column %q: %s. The record was not written: storing it would change the value. "+
+		"Fix: change the column to a type that holds the value (numeric or double precision for a fraction), "+
+		"or round the value before the destination, for example with a processor", ErrorCodeDestinationValueNotRepresentable, e.Column, e.Reason)
+}
+
+// floatArg is a float64 or float32 record value bound to a statement
+// parameter. pgx converts a bare float64 for an integer parameter with
+// int64(f): 2.5 is stored as 2, NaN as 0, and 2^63 as the int64 maximum, with
+// no error (#435, #402). floatArg implements the pgx valuer interfaces that
+// pgx used for a float64, with one change:
+//
+//   - smallint, integer, bigint (Int64Valuer): the integer only if the value
+//     is whole and in the int64 range, a ValueNotRepresentableError
+//     otherwise. pgx then checks the int2/int4 range itself, as before;
+//   - real, double precision, numeric (Float64Valuer): the float, as before;
+//   - everything else (driver.Valuer): the float64 or float32 itself, so
+//     pgx encodes it exactly as before.
+//
+// In exec and simple_protocol mode pgx sends the float as text with no type
+// and Postgres parses it for the column: an integer column refuses a fraction
+// there itself, with SQLSTATE 22P02 (22003 out of range), also a refusal. Only
+// it does not name the column (the server error has no column).
+//
+// It deliberately has no TextValue method: pgx retries a parameter that fails
+// in binary in the text format, and a TextValuer would turn the coded error
+// into the server's 22P02, which does not name the column.
+type floatArg struct {
+	column string
+	f      float64
+	bits   int // 64 for a float64, 32 for a float32 (exact in f)
+}
+
+var (
+	_ pgtype.Int64Valuer   = floatArg{}
+	_ pgtype.Float64Valuer = floatArg{}
+	_ driver.Valuer        = floatArg{}
+)
+
+// Int64Value returns the value as an integer if that is exact.
+func (v floatArg) Int64Value() (pgtype.Int8, error) {
+	// Invariant 6: an integer column stores a float only when no digit is
+	// lost. -2^63 is an int64, 2^63 is not; NaN fails every comparison.
+	// guard: destination-float-to-integer-exact tests=^TestFloatArg_Int64Value$|^TestDestination_FloatIntoIntegerColumn$
+	if !(v.f >= -(1<<63) && v.f < 1<<63) || v.f != math.Trunc(v.f) {
+		return pgtype.Int8{}, &ValueNotRepresentableError{Column: v.column, Reason: v.inexactReason()}
+	}
+	return pgtype.Int8{Int64: int64(v.f), Valid: true}, nil
+}
+
+// inexactReason says why the float is not an int64, without the value.
+func (v floatArg) inexactReason() string {
+	switch {
+	case math.IsNaN(v.f):
+		return "a NaN float cannot be written to an integer column"
+	case math.IsInf(v.f, 0):
+		return "an infinite float cannot be written to an integer column"
+	case v.f != math.Trunc(v.f):
+		return "a float with a fractional part cannot be written to an integer column (it would be truncated)"
+	default:
+		return "a float outside the int64 range cannot be written to an integer column"
+	}
+}
+
+// Float64Value returns the float.
+func (v floatArg) Float64Value() (pgtype.Float8, error) {
+	return pgtype.Float8{Float64: v.f, Valid: true}, nil
+}
+
+// Value returns the float64 or float32 itself. pgx uses it wherever no
+// valuer above applies: the text format with an unknown type (exec and
+// simple_protocol mode), json and jsonb columns (driver.Valuer comes first
+// there), and any other column type. Those see exactly the value they saw
+// before floatArg existed.
+func (v floatArg) Value() (driver.Value, error) {
+	if v.bits == 32 {
+		return float32(v.f), nil
+	}
+	return v.f, nil
 }
 
 // formatBigRat formats a big.Rat into a string that can be written into a
