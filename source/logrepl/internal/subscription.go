@@ -91,6 +91,13 @@ type Subscription struct {
 	// idle slot is never advanced past what the last beacon received
 	// certifies (Beacons.Cap, see reportedPositions). Set before Run.
 	Beacons *Beacons
+	// HoldIdleAdvance keeps an idle slot where it is: the standby status
+	// update never reports past the last acked record or the slot's own
+	// confirmed_flush_lsn at open, whichever is higher (#508). Set on a
+	// server that cannot carry beacons, where nothing else could prove after
+	// a restart that the connector, and not another client, moved the slot
+	// past the saved position. Set before Run.
+	HoldIdleAdvance bool
 	// OnMessage, when set, receives every logical decoding message that is
 	// not one of our own slot identity beacons, and a non-nil error stops the
 	// stream. Setting it also makes the stream ask pgoutput for messages
@@ -917,7 +924,7 @@ func (s *Subscription) sendStandbyStatusUpdate(ctx context.Context) error {
 
 	// Manage replication slot lag: when every emitted record has been acked,
 	// report the server's WAL end instead of the last acked record. The gate lives in reportedPositions.
-	write, flush := reportedPositions(s.walWritten, walFlushed, serverWALEnd, s.reportedFlush, s.allAcked(), beaconCap(s.Beacons))
+	write, flush := reportedPositions(s.walWritten, walFlushed, serverWALEnd, s.reportedFlush, s.allAcked(), s.idleCap())
 	firstAckSeen := s.FirstAckSeen() // read once: both branches must see the same answer
 	if s.ImportCeiling != 0 && firstAckSeen {
 		// D6: import mode floors every report at F0, also after the first
@@ -974,6 +981,26 @@ func (s *Subscription) sendStandbyStatusUpdate(ctx context.Context) error {
 	return nil
 }
 
+// idleCap is the highest flush position an idle advance may report: with
+// HoldIdleAdvance the slot's confirmed_flush_lsn at open (the advance then
+// only re-reports what the server has), else what the beacons certify (no
+// cap without beacons).
+func (s *Subscription) idleCap() pglogrepl.LSN {
+	// Invariant 3 (#508): on a server without beacons the restart can prove
+	// a slot only by the saved position (confirmed_flush_lsn at or below
+	// it), so an idle advance past the acked records would make every
+	// healthy restart look like a slot another client moved. Not 0: before
+	// "Don't retreat slot's confirmed_flush LSN" (14.19, 15.14, 16.10, 17.6)
+	// a report below the slot's confirmed_flush_lsn moved it back, for a new
+	// slot to before its consistent point. Holding at the slot's own value
+	// never asks for that (13.23 was measured not to move back either).
+	// guard: logrepl-idle-cap-held tests=^TestSubscription_IdleCap$
+	if s.HoldIdleAdvance {
+		return s.ConfirmedFlushLSN
+	}
+	return beaconCap(s.Beacons)
+}
+
 // reportedPositions decides the write and flush positions a standby status
 // update reports. The server stores the flush position as the slot's
 // confirmed_flush_lsn, which decides the WAL Postgres may discard and the
@@ -991,7 +1018,8 @@ func (s *Subscription) sendStandbyStatusUpdate(ctx context.Context) error {
 //     everything is acked after the first of them is.
 //   - That idle advance goes no further than idleCap, what the last slot
 //     identity beacon received certifies (Beacons.Cap, #442; noCap without
-//     beacons). The
+//     beacons; the slot's confirmed_flush_lsn at open, no idle advance past
+//     the slot, with HoldIdleAdvance, #508). The
 //     acked baseline is never capped: it is at or below the saved position,
 //     which proves the slot by itself (position.CoveredThrough), and the
 //     drift escape hatch needs the slot to confirm the marker's LSN.

@@ -17,6 +17,7 @@ import-delivery-unconfirmed-refused
 logrepl-ack-parses-history-for-pending-marker
 logrepl-ack-refuses-non-cdc
 logrepl-ack-refuses-zero-lsn
+logrepl-arm-holds-idle-advance
 logrepl-avro-relation-invalidation
 logrepl-avro-unchanged-toast-refused
 logrepl-beacon-covers-confirmed
@@ -32,6 +33,7 @@ logrepl-dbz-logical-message-refused
 logrepl-delete-null-key-refused
 logrepl-gap-accepted-warning
 logrepl-idle-advance-beacon-cap
+logrepl-idle-cap-held
 logrepl-import-slot-ahead-refused
 logrepl-json-backfill-named
 logrepl-json-delete-key-named
@@ -43,6 +45,7 @@ logrepl-newcdc-stops-handler
 logrepl-slot-invalidated-refused
 logrepl-teardown-releases-flush
 logrepl-transient-check-refused
+logrepl-unverifiable-slot-refused
 logrepl-verifyheld-limit
 position-encode-falls-back-on-escapable-strings
 position-legacy-hash-refuses-separator-names

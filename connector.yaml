@@ -299,12 +299,26 @@ specification:
       `postgres.source.slot_identity_check_failed`, which is retried. Raise the timeout, or
       start once with `logrepl.allowWALGap: true` to take the slot unproven.
     - Postgres 13 cannot send logical decoding messages to the connector, and a standby
-      cannot write them. There positions carry no identity and the check is the one before
-      v0.17.5: the connector logs `postgres.source.slot_identity_unsupported` and resumes on
-      a slot past the position. A position that does carry an identity (written on a
-      primary) is never accepted unproven there: it is refused with
-      `postgres.source.slot_identity_unprovable`. A slot on a standby is a slot of the
-      standby, never the primary's, even when it can decode the primary's beacons.
+      cannot write them. There positions carry no identity, and the only proof of the slot
+      is the saved position: a slot at or below it loses nothing, whichever slot it is. So
+      on such a server the connector **does not advance an idle slot past the last
+      delivered change** (it logs `postgres.source.slot_identity_unsupported` at every
+      start to say so): the server keeps the WAL written since that change until the next
+      one is delivered. Bound it with `max_slot_wal_keep_size` (a slot that loses its WAL
+      is refused with `slot_invalidated`, never skipped), or write to a table of the
+      publication periodically. A slot past the saved position is refused with
+      `postgres.source.slot_identity_unverifiable`: another client that advanced or
+      replaced it would skip the changes in between, and nothing on such a server tells
+      that slot from the pipeline's own. Expect it once after upgrading from a version
+      that accepted such slots (those advanced idle slots past the position), and on a
+      restart from a snapshot position (it names no LSN). If nothing but the pipeline uses
+      the slot, start once with `logrepl.allowUnverifiedSlot: true` (it logs the
+      `slot_identity_unverifiable` code as an `UNVERIFIED SLOT ACCEPTED` warning) and
+      remove it after the first change was delivered; otherwise re-snapshot. A position
+      that does carry an identity (written on a primary) is never accepted unproven there:
+      it is refused with `postgres.source.slot_identity_unprovable`. A slot on a standby
+      is a slot of the standby, never the primary's, even when it can decode the primary's
+      beacons.
 
     Upgrading from v0.17.4 or earlier:
 
@@ -1485,6 +1499,23 @@ specification:
         validations:
           - type: inclusion
             value: base64,halt
+      - name: logrepl.allowUnverifiedSlot
+        description: |-
+          LogreplAllowUnverifiedSlot lets the connector resume from a saved
+          position on a replication slot that is past that position when the
+          server cannot prove the slot is the pipeline's own: Postgres 13, or a
+          standby, which cannot carry the connector's slot identity beacons. On
+          such a server a slot another client advanced or replaced looks the same
+          as the pipeline's own, so without this setting the start is refused
+          with `postgres.source.slot_identity_unverifiable`. Setting it accepts
+          the slot with a warning on every start where it is past the position;
+          if another client did move it, the changes in between are skipped and
+          never delivered (DATA LOSS). Set it once after upgrading from a version
+          that accepted such slots, or to resume from a snapshot position, and
+          remove it after the first change was delivered.
+        type: bool
+        default: "false"
+        validations: []
       - name: logrepl.allowWALGap
         description: |-
           LogreplAllowWALGap lets the connector resume from a saved position when

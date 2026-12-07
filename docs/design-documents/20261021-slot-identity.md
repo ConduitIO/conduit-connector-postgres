@@ -1,5 +1,12 @@
 # Source: detect a replication slot that was replaced under the same name
 
+> **Amended (2026-12-06, #508).** On a server that cannot carry beacons (Postgres 13, a
+> standby), a slot past a position without an identity is no longer accepted with
+> `slot_identity_unsupported` (Decision 5, "Servers that cannot carry beacons"): it is
+> refused with `postgres.source.slot_identity_unverifiable` unless
+> `logrepl.allowUnverifiedSlot`, and the idle slot is held at the last acked record there.
+> See `20261206-unverifiable-slot-fail-closed.md`.
+
 ## Summary
 
 A pipeline that resumes from a saved position on a replication slot that was dropped and

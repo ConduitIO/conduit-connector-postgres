@@ -69,6 +69,10 @@ type CDCConfig struct {
 	// AllowWALGap accepts the data loss of resuming from a saved position on
 	// a replication slot that had to be created again (see checkSlotCoversPosition).
 	AllowWALGap bool
+	// AllowUnverifiedSlot accepts, with a warning, a slot past the saved
+	// position on a server that cannot carry identity beacons (#508), which
+	// is otherwise refused with CodeSlotIdentityUnverifiable.
+	AllowUnverifiedSlot bool
 	// IdentityCheckTimeout bounds the slot identity check's peek (#442);
 	// zero means defaultIdentityCheckTimeout.
 	IdentityCheckTimeout time.Duration
@@ -365,6 +369,14 @@ func resolveSlotIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, s
 		if err := verifyCoveredTransaction(ctx, pool, c); err != nil {
 			return ident, err
 		}
+	case identityUnsupported:
+		// Invariant 3 (#508): on a server without beacons a slot past the
+		// saved position cannot be told from one another client advanced or
+		// replaced, so it is refused unless explicitly accepted.
+		// guard: logrepl-unverifiable-slot-refused tests=^TestResolveSlotIdentity_BeaconlessServer_RefusesSlotPastPosition$|^TestSlotIdentity_Unverifiable_AdvancedByAnotherClient_Refused$
+		if !c.AllowUnverifiedSlot {
+			return ident, newSlotUnverifiableError(c.SlotName, describeSavedPosition(c), ident.confirmed, server)
+		}
 	case identityUnprovable:
 		if !c.AllowWALGap {
 			return ident, newSlotUnprovableError(c.SlotName, describeSavedPosition(c), ident.confirmed, server)
@@ -419,6 +431,13 @@ func armSlotIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, sub *
 		}
 	}
 	limit := heldConfirmedLimit(sub, ident)
+	// Invariant 3 (#508): the next start can prove this slot only by the
+	// saved position, so the slot must not idle past the acked records.
+	// guard: logrepl-arm-holds-idle-advance tests=^TestArmSlotIdentity_HoldsIdleAdvanceWithoutBeacons$
+	if !server.BeaconsSupported() {
+		sub.HoldIdleAdvance = true
+		warnIdleAdvanceHeld(ctx, c, server)
+	}
 	if server.BeaconsSupported() && ident.identity != "" {
 		sub.Beacons = internal.NewBeacons(pool, c.SlotName, ident.identity)
 		sub.Beacons.SetPreStreamLimit(limit)

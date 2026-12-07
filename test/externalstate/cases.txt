@@ -42,3 +42,8 @@ failover|required|none|script|test/failover/run.sh|-|-|-|-
 # 8. snapshot restore from a volume snapshot: refused with wal_history_changed
 #    since #447 (the position names its transaction; test/restore has more).
 snapshot-restore|required|ext|go|./test/externalstate|^TestExternalState_SnapshotRestore$|1|-|-
+# 9. a slot another client advanced past the position, on a server that cannot
+#    carry slot identity beacons (Postgres 13, a 16+ standby): refused with
+#    slot_identity_unverifiable (#508). test/unverifiable/run.sh, own compose
+#    project with the official images.
+slot-advanced-unverifiable|required|none|script|test/unverifiable/run.sh|-|-|-|-
