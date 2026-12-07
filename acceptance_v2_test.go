@@ -122,8 +122,8 @@ func (d *pgDriver) GenerateLargeRecord(t *testing.T, op opencdc.Operation, size 
 }
 
 // GeneratePoisonRecord returns a record the destination always refuses: the
-// double precision column score gets text that is not a number, which pgx
-// cannot encode into the parameter type the server describes. DST-12 (the
+// double precision column score gets text that is not a number, which the
+// server rejects with SQLSTATE 22P02 (invalid_text_representation). DST-12 (the
 // write-count contract) puts it at the first, a middle and the last position
 // of a batch and checks that no record is acked without being stored
 // (invariant 1).
