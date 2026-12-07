@@ -105,6 +105,20 @@ type Config struct {
 	// saved, a restart from the old position is refused again).
 	LogreplAllowWALGap bool `json:"logrepl.allowWALGap" default:"false"`
 
+	// LogreplAllowTruncateSkip lets the logical replication source skip a
+	// TRUNCATE. OpenCDC has no truncate operation (and the Debezium mode does
+	// not emit truncate events), so a TRUNCATE cannot be delivered, and the
+	// rows it removed would stay in the destination. Leave it false (the
+	// default) and the source stops at the first TRUNCATE of a captured table
+	// with `postgres.source.truncate_refused`, before acknowledging anything
+	// past it, and refuses to start on a publication that does not publish
+	// TRUNCATE with `postgres.source.publication_skips_truncate`, because
+	// Postgres would then drop them without the source ever seeing them.
+	// Setting it skips every TRUNCATE with a warning that names the tables
+	// (DATA LOSS: the destination keeps the truncated rows; repair it another
+	// way, for example by re-snapshotting). It applies to both output modes.
+	LogreplAllowTruncateSkip bool `json:"logrepl.allowTruncateSkip" default:"false"`
+
 	// LogreplAllowUnverifiedSlot lets the connector resume from a saved
 	// position on a replication slot that is past that position when nothing
 	// can prove the slot is the pipeline's own: on Postgres 13, or a standby,
@@ -237,8 +251,9 @@ type DebeziumConfig struct {
 	// fill each event's transaction block. The transaction topic is not
 	// produced.
 	ProvideTransactionMetadata bool `json:"provide.transaction.metadata" default:"false"`
-	// SkippedOperations is Debezium's skipped.operations. Only "t" (skip
-	// truncates, Debezium's default) is supported in this version.
+	// SkippedOperations is Debezium's skipped.operations. Only "t" (no
+	// truncate events, Debezium's default) is supported in this version. A
+	// TRUNCATE still stops the source unless logrepl.allowTruncateSkip.
 	SkippedOperations string `json:"skipped.operations" default:"t"`
 	// UnavailableValuePlaceholder is Debezium's
 	// unavailable.value.placeholder, written for unchanged TOAST values.

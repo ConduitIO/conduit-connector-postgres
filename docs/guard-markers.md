@@ -69,6 +69,13 @@ runs on the default server with the ServerInfo of such a server), the idle advan
 (`logrepl-idle-cap-held`). The Postgres 13 and standby tests that also fail without them run in `test/unverifiable`,
 which the gate's stack (Postgres 17) cannot host.
 
+## TRUNCATE (#344)
+
+Two guards: the refusal of a TRUNCATE in `CDCHandler.Handle` (`logrepl-truncate-refused`, killed by
+`TestHandler_Truncate_RefusedByDefault` and `TestSource_Truncate_RefusedByDefault`) and of a publication that does not
+publish TRUNCATE (`logrepl-publication-skips-truncate-refused`, killed by
+`TestSource_Truncate_PublicationWithoutTruncateRefused`). Both name `pkgs=./`, where the source tests live.
+
 ## Positions from before v0.17.5 (#512)
 
 One guard: the refusal of a slot past a position that carries no slot identity on a server that could prove one

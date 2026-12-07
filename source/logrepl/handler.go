@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,6 +70,9 @@ type CDCHandler struct {
 	// in tests.
 	truncateWarns map[string]truncateWarn
 	now           func() time.Time
+	// allowTruncateSkip is logrepl.allowTruncateSkip: skip a TRUNCATE with a
+	// warning instead of failing the stream with CodeTruncateRefused (#344).
+	allowTruncateSkip bool
 
 	// batchSize is the largest number of records this handler will send at once.
 	batchSize     int
@@ -422,8 +426,16 @@ func (h *CDCHandler) Handle(ctx context.Context, m pglogrepl.Message, lsn pglogr
 		}
 		return lsn, nil
 	case *pglogrepl.TruncateMessage:
-		// Not propagated: OpenCDC has no truncate operation. Logging only, no
-		// change to what is emitted or acked (#344; a configurable policy is planned).
+		// Invariant 3 (#344): no record can carry a TRUNCATE (OpenCDC has no
+		// truncate operation, and the Debezium mode emits no truncate event),
+		// so skipping it leaves the truncated rows in the destination. The
+		// stream stops here unless logrepl.allowTruncateSkip: the error
+		// returns before anything at or past this LSN is emitted or acked,
+		// so a restart reaches the same TRUNCATE again.
+		// guard: logrepl-truncate-refused tests=^TestHandler_Truncate_RefusedByDefault$|^TestSource_Truncate_RefusedByDefault$ pkgs=./
+		if !h.allowTruncateSkip {
+			return 0, h.truncateRefusedError(m, lsn)
+		}
 		h.warnTruncate(ctx, m, lsn)
 		return 0, nil
 	case *pglogrepl.BeginMessage:
@@ -2174,6 +2186,46 @@ func (h *CDCHandler) attachSchemas(rec opencdc.Record, relationName string) {
 	cschema.AttachKeySchemaToRecord(rec, h.keySchemas[relationName])
 }
 
+// CodeTruncateRefused: the stream reached a TRUNCATE of a captured table and
+// logrepl.allowTruncateSkip is not set (#344). Returned from the stream, so
+// the pipeline stops before acknowledging anything past the TRUNCATE.
+const CodeTruncateRefused Code = "postgres.source.truncate_refused"
+
+// allowTruncateSkipPath is the config path of logrepl.allowTruncateSkip.
+const allowTruncateSkipPath = "logrepl.allowTruncateSkip"
+
+// truncateTables names the tables of a TRUNCATE, schema-qualified, or by
+// relation id when the relation is unknown.
+func (h *CDCHandler) truncateTables(m *pglogrepl.TruncateMessage) []string {
+	tables := make([]string, 0, len(m.RelationIDs))
+	for _, id := range m.RelationIDs {
+		table := fmt.Sprintf("relation_id=%d", id)
+		if h.relationSet != nil {
+			if rel, err := h.relationSet.Get(id); err == nil {
+				table = rel.Namespace + "." + rel.RelationName
+			}
+		}
+		tables = append(tables, table)
+	}
+	return tables
+}
+
+// truncateRefusedError is the coded refusal of a TRUNCATE.
+func (h *CDCHandler) truncateRefusedError(m *pglogrepl.TruncateMessage, lsn pglogrepl.LSN) *SlotError {
+	return &SlotError{
+		Code: CodeTruncateRefused,
+		Path: allowTruncateSkipPath,
+		Message: fmt.Sprintf("TRUNCATE of %s at LSN %s cannot be delivered: OpenCDC has no truncate operation and the "+
+			"Debezium mode emits no truncate event, so skipping it would leave the removed rows in the destination. "+
+			"The source stopped before acknowledging anything at or past it, so a restart stops here again",
+			strings.Join(h.truncateTables(m), ", "), lsn),
+		Fix: "Repair the destination yourself (for example truncate the same tables there, or re-snapshot: stop the " +
+			"pipeline, delete this source connector and create it again so it has no position), then start once with " +
+			"`logrepl.allowTruncateSkip: true` to skip it. The setting skips every TRUNCATE while it is set, each with a " +
+			"warning naming the tables (DATA LOSS unless the destination is repaired each time)",
+	}
+}
+
 // truncateWarnInterval is the minimum time between two warnings for the same
 // table, so a storm of TRUNCATEs cannot flood the log.
 const truncateWarnInterval = time.Minute
@@ -2185,8 +2237,8 @@ type truncateWarn struct {
 }
 
 // warnTruncate tells the operator that a TRUNCATE happened and was NOT
-// propagated: the rows it removed are still in the destination. Until a policy
-// exists (a configurable policy is planned) this is the only signal. The
+// propagated: the rows it removed are still in the destination. It runs only
+// with logrepl.allowTruncateSkip (otherwise the TRUNCATE is refused). The
 // connector exposes no metrics, so each warning carries "suppressed", the number
 // of TRUNCATEs of that table the rate limit swallowed since the previous
 // warning; a warning therefore stands for 1+suppressed TRUNCATEs.
@@ -2245,8 +2297,7 @@ func (h *CDCHandler) warnTruncate(ctx context.Context, m *pglogrepl.TruncateMess
 			Bool("cascade", m.Option&pglogrepl.TruncateOptionCascade != 0).
 			Bool("restart_identity", m.Option&pglogrepl.TruncateOptionRestartIdentity != 0).
 			Uint64("suppressed", st.suppressed).
-			Msg("TRUNCATE was NOT propagated: the rows it removed still exist downstream. " +
-				"No record is emitted for TRUNCATE; a configurable policy is planned. " +
-				"See the Limitations section of the connector README.")
+			Msg("TRUNCATE was NOT propagated (logrepl.allowTruncateSkip): the rows it removed still exist downstream. " +
+				"No record is emitted for TRUNCATE. See the Limitations section of the connector README.")
 	}
 }

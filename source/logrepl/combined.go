@@ -91,6 +91,9 @@ type Config struct {
 	// AllowWALGap accepts the data loss of resuming from a saved position on a
 	// replication slot that no longer exists (see checkSlotCoversPosition).
 	AllowWALGap bool
+	// AllowTruncateSkip skips TRUNCATE with a warning instead of refusing it
+	// (#344). See CDCConfig.
+	AllowTruncateSkip bool
 	// AllowUnverifiedSlot accepts a slot past the saved position that cannot
 	// be proven to be the position's: on a server that cannot carry identity
 	// beacons (#508), or for a position written before v0.17.5 (#512). See
@@ -392,6 +395,7 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		SchemaDriftPolicy:    c.conf.SchemaDriftPolicy,
 		Import:               c.conf.Import,
 		AllowWALGap:          c.conf.AllowWALGap,
+		AllowTruncateSkip:    c.conf.AllowTruncateSkip,
 		AllowUnverifiedSlot:  c.conf.AllowUnverifiedSlot,
 		IdentityCheckTimeout: c.conf.IdentityCheckTimeout,
 		BeaconFailureTimeout: c.conf.BeaconFailureTimeout,

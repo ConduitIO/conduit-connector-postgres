@@ -157,6 +157,11 @@ func runGoldenWorkload(t *testing.T, compat string) []opencdc.Record {
 		// (debezium.logical_message_unsupported). The golden compares the
 		// change events only, so the test opts in to losing the messages.
 		"debezium.skipLogicalMessages": on,
+		// The workload also truncates golden.nopk, which Debezium skips by
+		// default (skipped.operations=t) and the source refuses by default
+		// since #344 (postgres.source.truncate_refused). The goldens record
+		// that it produces nothing, so the test opts in to skipping it.
+		"logrepl.allowTruncateSkip": "true",
 	}, src.Config(), Connector.NewSpecification().SourceParams))
 	is.NoErr(src.Config().Validate(ctx))
 
