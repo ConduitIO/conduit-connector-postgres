@@ -1088,6 +1088,29 @@ What this version does:
 - `source.sequence` starts with `null` for the first transaction after each
   start, where Debezium restores the previous commit's LSN from its offset.
 
+### Upgrading to v0.25.2
+
+v0.25.2 stops at what earlier versions skipped silently, so a pipeline can fail on its
+first start or at its next `TRUNCATE`:
+
+- **`postgres.source.truncate_refused`**: the stream reached a `TRUNCATE` of a captured
+  table (the error names the tables and the LSN). Earlier versions skipped it with a
+  warning and the destination kept the removed rows. Fix: repair the destination
+  (truncate the same tables there, or re-snapshot), then start once with
+  `logrepl.allowTruncateSkip: true` and remove it afterwards; while it is set every
+  `TRUNCATE` is skipped with a warning.
+- **`postgres.source.publication_skips_truncate`**: the publication does not publish
+  `truncate`, so Postgres would drop every `TRUNCATE` unseen. Fix: run
+  `ALTER PUBLICATION <publication> SET (publish = 'insert, update, delete, truncate')`
+  (the error prints it with the publication's name), or accept the loss with
+  `logrepl.allowTruncateSkip: true`.
+- **Debezium mode**: `debezium.skipped.operations=t` (the only supported value) means no
+  truncate events are emitted; it does not skip the `TRUNCATE` any more. A pipeline that
+  relied on Debezium's default of skipping truncates sets
+  `logrepl.allowTruncateSkip: true` to keep that behaviour.
+- **`postgres.source.slot_identity_unverified`** on the first start after upgrading from
+  v0.17.4 or earlier: see "Upgrading from v0.17.4 or earlier" above.
+
 ### Limitations
 
 - **`TRUNCATE` stops the source.** OpenCDC has no truncate operation and the
