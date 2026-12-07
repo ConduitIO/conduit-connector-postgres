@@ -69,6 +69,12 @@ type CDCConfig struct {
 	// AllowWALGap accepts the data loss of resuming from a saved position on
 	// a replication slot that had to be created again (see checkSlotCoversPosition).
 	AllowWALGap bool
+	// AllowTruncateSkip accepts, with a warning per table, that a TRUNCATE is
+	// skipped: no record can carry it, so the destination keeps the rows.
+	// Otherwise a TRUNCATE stops the stream with CodeTruncateRefused, and a
+	// publication that does not publish TRUNCATE is refused at the start with
+	// CodePublicationSkipsTruncate (#344).
+	AllowTruncateSkip bool
 	// AllowUnverifiedSlot accepts, with a warning, a slot past the saved
 	// position that nothing can prove is the position's: on a server that
 	// cannot carry identity beacons (#508), refused otherwise with
@@ -1051,6 +1057,7 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	}
 	handler.SetJSONPolicy(c.JSON)
 	handler.SetTableNamespaces(namespaces)
+	handler.allowTruncateSkip = c.AllowTruncateSkip
 	if c.Debezium != nil {
 		// Gated: the default mode builds records from pgx values and opens
 		// no catalog connection.
@@ -1064,8 +1071,19 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 // slot's start makes pgoutput skip the earlier WAL of its tables. The
 // preflight checked that it exists and covers the tables. An existing
 // publication is used as it is, so it can stream tables that are not in
-// c.Tables (see CDCHandler.tableName).
+// c.Tables (see CDCHandler.tableName). It must publish TRUNCATE unless
+// logrepl.allowTruncateSkip (checkPublicationTruncate), in import mode too.
 func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
+	if err := createPublicationIfMissing(ctx, pool, c); err != nil {
+		return err
+	}
+	// Whoever created it, it must publish TRUNCATE (#344).
+	return checkPublicationTruncate(ctx, pool, c)
+}
+
+// createPublicationIfMissing creates the publication for c.Tables unless it
+// exists or the source imports a Debezium offset.
+func createPublicationIfMissing(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
 	if c.Import != nil {
 		return nil
 	}

@@ -63,6 +63,26 @@ func r2Raw(t *testing.T, p opencdc.Position) map[string]any {
 
 // Tests contributed in the #333 review (round 2).
 
+// newChangeKeyIterator is newInterleaveCombinedPolicy (evolve) with
+// logrepl.allowTruncateSkip: TestChangeKey_ResendEveryPrefix puts a TRUNCATE
+// in its transaction to check that a skipped message keeps tx_seq stable, and
+// TRUNCATE is refused by default since #344.
+func newChangeKeyIterator(ctx context.Context, t *testing.T, pool *pgxpool.Pool, table string, pos opencdc.Position) *CombinedIterator {
+	t.Helper()
+	it, err := NewCombinedIterator(ctx, pool, Config{
+		Position:          pos,
+		SlotName:          table,
+		PublicationName:   table,
+		Tables:            []string{table},
+		TableKeys:         map[string]string{table: "id"},
+		BatchSize:         1,
+		SchemaDriftPolicy: SchemaDriftPolicyEvolve,
+		AllowTruncateSkip: true,
+	})
+	is.New(t).NoErr(err)
+	return it
+}
+
 // The name is kept short: test.RandomIdentifier derives table names from
 // it, and Postgres truncates identifiers at 63 bytes, so long names collide.
 //
@@ -93,7 +113,7 @@ func TestChangeKey_ResendEveryPrefix(t *testing.T) {
 			is.NoErr(err)
 			cleanupSlot(t, pool, table)
 
-			run1 := newInterleaveCombinedPolicy(ctx, t, pool, table, nil, SchemaDriftPolicyEvolve)
+			run1 := newChangeKeyIterator(ctx, t, pool, table, nil)
 			// warm-up so run1 already has the Relation messages cached
 			_, err = pool.Exec(ctx, fmt.Sprintf(`INSERT INTO %q (column1) VALUES ('warm')`, table))
 			is.NoErr(err)
@@ -140,7 +160,7 @@ func TestChangeKey_ResendEveryPrefix(t *testing.T) {
 			}
 			_ = run1.Teardown(ctx)
 
-			run2 := newInterleaveCombinedPolicy(ctx, t, pool, table, recs[k-1].Position, SchemaDriftPolicyEvolve)
+			run2 := newChangeKeyIterator(ctx, t, pool, table, recs[k-1].Position)
 			defer func() { _ = run2.Teardown(ctx) }()
 			is.Equal(drainColumn1(ctx, t, run2, 4*time.Second), all[k:])
 		})

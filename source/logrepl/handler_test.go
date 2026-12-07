@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -307,7 +308,7 @@ func TestHandler_Truncate_WarningIsRateLimited(t *testing.T) {
 	rs := internal.NewRelationSet()
 	rs.Add(&pglogrepl.RelationMessage{RelationID: 7, Namespace: "public", RelationName: "orders"})
 	now := time.Unix(1000, 0)
-	h := &CDCHandler{relationSet: rs, now: func() time.Time { return now }}
+	h := &CDCHandler{relationSet: rs, now: func() time.Time { return now }, allowTruncateSkip: true}
 
 	trunc := &pglogrepl.TruncateMessage{RelationIDs: []uint32{7}}
 	for i := uint64(0); i < 50; i++ {
@@ -337,7 +338,7 @@ func TestHandler_Truncate_StateIsBounded(t *testing.T) {
 
 	rs := internal.NewRelationSet()
 	now := time.Unix(1000, 0)
-	h := &CDCHandler{relationSet: rs, now: func() time.Time { return now }}
+	h := &CDCHandler{relationSet: rs, now: func() time.Time { return now }, allowTruncateSkip: true}
 
 	for id := uint32(1); id <= 1000; id++ {
 		rs.Add(&pglogrepl.RelationMessage{RelationID: id, Namespace: "public", RelationName: fmt.Sprintf("t%d", id)})
@@ -361,7 +362,7 @@ func TestHandler_Truncate_EvictionReportsPendingCount(t *testing.T) {
 	rs.Add(&pglogrepl.RelationMessage{RelationID: 1, Namespace: "public", RelationName: "orders"})
 	rs.Add(&pglogrepl.RelationMessage{RelationID: 2, Namespace: "public", RelationName: "users"})
 	now := time.Unix(1000, 0)
-	h := &CDCHandler{relationSet: rs, now: func() time.Time { return now }}
+	h := &CDCHandler{relationSet: rs, now: func() time.Time { return now }, allowTruncateSkip: true}
 
 	for i := uint64(0); i < 4; i++ { // 1 warning + 3 swallowed
 		_, err := h.Handle(ctx, &pglogrepl.TruncateMessage{RelationIDs: []uint32{1}}, pglogrepl.LSN(10+i))
@@ -384,4 +385,34 @@ func TestHandler_Truncate_EvictionReportsPendingCount(t *testing.T) {
 	is.Equal(summaries[0]["suppressed"], float64(3))
 	_, stillThere := h.truncateWarns["public.orders"]
 	is.True(!stillThere) // evicted
+}
+
+// TestHandler_Truncate_RefusedByDefault (#344): without
+// logrepl.allowTruncateSkip a TRUNCATE fails the stream with a coded error
+// that names every table and the LSN, claims no LSN, and logs no "skipped"
+// warning.
+func TestHandler_Truncate_RefusedByDefault(t *testing.T) {
+	is := is.New(t)
+	var buf bytes.Buffer
+	ctx := zerolog.New(&buf).WithContext(context.Background())
+
+	rs := internal.NewRelationSet()
+	rs.Add(&pglogrepl.RelationMessage{RelationID: 7, Namespace: "public", RelationName: "orders"})
+	rs.Add(&pglogrepl.RelationMessage{RelationID: 8, Namespace: "sales", RelationName: "lines"})
+	h := &CDCHandler{relationSet: rs}
+
+	lsn, err := h.Handle(ctx, &pglogrepl.TruncateMessage{RelationIDs: []uint32{7, 8, 9}}, pglogrepl.LSN(0x16B3748))
+	is.Equal(lsn, pglogrepl.LSN(0))
+	is.Equal(CodeOf(err), CodeTruncateRefused)
+	var se *SlotError
+	is.True(errors.As(err, &se))
+	is.Equal(se.Path, "logrepl.allowTruncateSkip")
+	is.True(strings.Contains(se.Message, "public.orders, sales.lines, relation_id=9"))
+	is.True(strings.Contains(se.Message, "0/16B3748"))
+	is.True(strings.Contains(se.Fix, "logrepl.allowTruncateSkip: true"))
+	is.True(!strings.Contains(buf.String(), "TRUNCATE was NOT propagated"))
+
+	// A second TRUNCATE (after a restart) is refused the same way.
+	_, err = h.Handle(ctx, &pglogrepl.TruncateMessage{RelationIDs: []uint32{7}}, pglogrepl.LSN(0x16B3748))
+	is.Equal(CodeOf(err), CodeTruncateRefused)
 }
