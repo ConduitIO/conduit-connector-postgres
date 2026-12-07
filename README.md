@@ -1018,8 +1018,10 @@ What this version does:
   into float64 and bytes into base64.
 - **Change data capture only.** Set `snapshotMode: never`, or resume from a
   Debezium offset with `logrepl.import.debeziumOffset`. The snapshot (`op: r`)
-  comes in a later version. Truncates are skipped (Debezium's default,
-  `skipped.operations=t`).
+  comes in a later version. Truncate events are not emitted
+  (`skipped.operations=t`), so a `TRUNCATE` stops the source unless
+  `logrepl.allowTruncateSkip` is set, which gives Debezium's default behaviour of
+  skipping it (see Limitations).
 - **Logical decoding messages stop the pipeline.** Debezium writes every
   `pg_logical_emit_message` message to `<prefix>.message`; this version cannot
   yet (planned for a later release). When the database emits one, the source
@@ -1084,21 +1086,24 @@ What this version does:
 
 ### Limitations
 
-- **`TRUNCATE` is not propagated.** OpenCDC has no truncate operation, so a
-  `TRUNCATE` on a published table produces no record: rows it removed remain in
-  the destination. If the publication publishes `truncate` (the one the
-  connector creates does by default), the connector logs a `WARN` ("TRUNCATE was NOT
-  propagated") naming the table and the LSN, at most once a minute per table.
-  A restricted or user-supplied publication (for example
-  `publish = 'insert, update, delete'`) never sends the message, so there is
-  no warning and no other signal. The `suppressed` field counts the TRUNCATEs
-  of that table the rate limit swallowed since the previous warning; when
-  another table's warning evicts an expired entry that still holds a count, a
-  one-line summary with that count is logged. Treat the log lines as a signal,
-  not a precise counter: a count still pending when the process exits is
-  lost. Inserts, updates and deletes around the `TRUNCATE` are delivered as
-  usual. A configurable policy for TRUNCATE is planned. Until then, treat the
-  warning as a signal to reconcile the destination by hand.
+- **`TRUNCATE` stops the source.** OpenCDC has no truncate operation and the
+  Debezium mode emits no truncate event, so a `TRUNCATE` cannot be delivered, and
+  skipping it would leave the removed rows in the destination. Since v0.25.2 the
+  source stops at the first `TRUNCATE` of a captured table with
+  `postgres.source.truncate_refused` (it names the tables and the LSN), before
+  acknowledging anything at or past it, so a restart stops there again. A
+  publication that does not publish `truncate` (for example
+  `publish = 'insert, update, delete'`) would make Postgres drop them unseen, so
+  the start is refused with `postgres.source.publication_skips_truncate`; the one the
+  connector creates publishes everything. **Fix:** repair the destination (truncate
+  the same tables there, or re-snapshot), then start once with
+  `logrepl.allowTruncateSkip: true` to skip it. While that setting is on, every
+  `TRUNCATE` is skipped with a `WARN` ("TRUNCATE was NOT propagated") naming the
+  table and the LSN, at most once a minute per table; the `suppressed` field counts
+  the TRUNCATEs of that table the rate limit swallowed since the previous warning,
+  and a count still pending when the process exits is lost. Inserts, updates and
+  deletes around a skipped `TRUNCATE` are delivered as usual. Before v0.25.2 every
+  `TRUNCATE` was skipped this way by default.
 
 ## Destination
 
@@ -1418,8 +1423,9 @@ pipelines:
           # Type: bool
           # Required: no
           debezium.skipLogicalMessages: "false"
-          # SkippedOperations is Debezium's skipped.operations. Only "t" (skip
-          # truncates, Debezium's default) is supported in this version.
+          # SkippedOperations is Debezium's skipped.operations. Only "t" (no
+          # truncate events, Debezium's default) is supported in this version. A
+          # TRUNCATE still stops the source unless logrepl.allowTruncateSkip.
           # Type: string
           # Required: no
           debezium.skipped.operations: "t"
@@ -1466,6 +1472,22 @@ pipelines:
           # Type: string
           # Required: no
           json.invalidUTF8: "base64"
+          # LogreplAllowTruncateSkip lets the logical replication source skip a
+          # TRUNCATE. OpenCDC has no truncate operation (and the Debezium mode
+          # does not emit truncate events), so a TRUNCATE cannot be delivered,
+          # and the rows it removed would stay in the destination. Leave it
+          # false (the default) and the source stops at the first TRUNCATE of a
+          # captured table with `postgres.source.truncate_refused`, before
+          # acknowledging anything past it, and refuses to start on a
+          # publication that does not publish TRUNCATE with
+          # `postgres.source.publication_skips_truncate`, because Postgres would
+          # then drop them without the source ever seeing them. Setting it skips
+          # every TRUNCATE with a warning that names the tables (DATA LOSS: the
+          # destination keeps the truncated rows; repair it another way, for
+          # example by re-snapshotting). It applies to both output modes.
+          # Type: bool
+          # Required: no
+          logrepl.allowTruncateSkip: "false"
           # LogreplAllowUnverifiedSlot lets the connector resume from a saved
           # position on a replication slot that is past that position when the
           # server cannot prove the slot is the pipeline's own: Postgres 13, or

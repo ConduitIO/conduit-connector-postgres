@@ -42,9 +42,11 @@ logrepl-json-no-before-unnamed
 logrepl-json-raw-named
 logrepl-message-hook-error
 logrepl-newcdc-stops-handler
+logrepl-publication-skips-truncate-refused
 logrepl-slot-invalidated-refused
 logrepl-teardown-releases-flush
 logrepl-transient-check-refused
+logrepl-truncate-refused
 logrepl-unverifiable-slot-refused
 logrepl-verifyheld-limit
 position-encode-falls-back-on-escapable-strings
