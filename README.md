@@ -47,6 +47,53 @@ list is in the pgx 5.11.0 changelog):
 - Default locations of the client certificate, key and `.pgpass` file are
   resolved from `$HOME` instead of the OS account's home directory.
 
+## Upgrading to v0.25.2
+
+v0.25.2 stops at what earlier versions skipped silently, so a pipeline can fail on its
+first start or at its next `TRUNCATE`:
+
+- **`postgres.source.truncate_refused`**: the stream reached a `TRUNCATE` of a captured
+  table (the error names the tables and the LSN). Earlier versions skipped it with a
+  warning and the destination kept the removed rows. Fix: repair the destination
+  (truncate the same tables there, or re-snapshot), then start once with
+  `logrepl.allowTruncateSkip: true` and remove it afterwards; while it is set every
+  `TRUNCATE` is skipped with a warning.
+- **`postgres.source.publication_skips_truncate`**: the publication does not publish
+  `truncate`, so Postgres would drop every `TRUNCATE` unseen. Fix: run
+  `ALTER PUBLICATION <publication> SET (publish = 'insert, update, delete, truncate')`
+  (the error prints it with the publication's name), or accept the loss with
+  `logrepl.allowTruncateSkip: true`.
+- **Debezium mode**: `debezium.skipped.operations=t` (the only supported value) means no
+  truncate events are emitted; it does not skip the `TRUNCATE` any more. A pipeline that
+  relied on Debezium's default of skipping truncates sets
+  `logrepl.allowTruncateSkip: true` to keep that behaviour.
+- **`postgres.source.slot_identity_unverified`** on the first start after upgrading from
+  v0.17.4 or earlier: see "Upgrading from v0.17.4 or earlier" under "Resuming on a
+  replication slot that was replaced" below.
+- **`postgres.source.slot_identity_unverifiable`** on Postgres 13 or a standby: the slot
+  is past the saved position, which earlier versions caused themselves by advancing an
+  idle slot. This is the most likely first-start failure on those servers. If nothing
+  but this pipeline uses the slot, start once with `logrepl.allowUnverifiedSlot: true`
+  and remove it after the first change is delivered; otherwise re-snapshot. The setting
+  accepts a slot past the position with an `UNVERIFIED SLOT ACCEPTED` warning on every
+  start where it is set: if another client did advance or replace the slot, the changes
+  in between are skipped and never delivered. It does not accept a position that
+  carries a slot identity (`postgres.source.slot_identity_unprovable`). On those servers
+  the idle slot is no longer advanced, so WAL is retained while the publication is idle:
+  bound it with `max_slot_wal_keep_size` or write to a published table periodically. See
+  the Postgres 13 and standby item under "Resuming on a replication slot that was
+  replaced" below.
+- **`postgres.destination.value_not_representable`** (destination): a float with a
+  fraction, NaN, an infinity or a value outside the int64 range written to an integer
+  column or integer array, or a time with a part below a microsecond written to a
+  `timestamp`, `timestamptz` or `time` column. Earlier versions truncated it (2.5 was
+  stored as 2) and acknowledged the record. Fix: change the column to a type that holds
+  the value (`numeric` or `double precision` for a fraction), or round or truncate the
+  value before the destination, for example with a processor. With
+  `default_query_exec_mode=exec` or `simple_protocol` the destination does not know the
+  column type, so a time with a part below a microsecond is refused for every column,
+  `json`, `jsonb` and `text` included. See "Keys, columns and acknowledgements" below.
+
 ## Source
 
 The Postgres Source Connector connects to a database with the provided `url` and
@@ -1087,37 +1134,6 @@ What this version does:
   mode; tables outside it cannot be selected.
 - `source.sequence` starts with `null` for the first transaction after each
   start, where Debezium restores the previous commit's LSN from its offset.
-
-### Upgrading to v0.25.2
-
-v0.25.2 stops at what earlier versions skipped silently, so a pipeline can fail on its
-first start or at its next `TRUNCATE`:
-
-- **`postgres.source.truncate_refused`**: the stream reached a `TRUNCATE` of a captured
-  table (the error names the tables and the LSN). Earlier versions skipped it with a
-  warning and the destination kept the removed rows. Fix: repair the destination
-  (truncate the same tables there, or re-snapshot), then start once with
-  `logrepl.allowTruncateSkip: true` and remove it afterwards; while it is set every
-  `TRUNCATE` is skipped with a warning.
-- **`postgres.source.publication_skips_truncate`**: the publication does not publish
-  `truncate`, so Postgres would drop every `TRUNCATE` unseen. Fix: run
-  `ALTER PUBLICATION <publication> SET (publish = 'insert, update, delete, truncate')`
-  (the error prints it with the publication's name), or accept the loss with
-  `logrepl.allowTruncateSkip: true`.
-- **Debezium mode**: `debezium.skipped.operations=t` (the only supported value) means no
-  truncate events are emitted; it does not skip the `TRUNCATE` any more. A pipeline that
-  relied on Debezium's default of skipping truncates sets
-  `logrepl.allowTruncateSkip: true` to keep that behaviour.
-- **`postgres.source.slot_identity_unverified`** on the first start after upgrading from
-  v0.17.4 or earlier: see "Upgrading from v0.17.4 or earlier" above.
-- **`postgres.destination.value_not_representable`** (destination): a float with a
-  fraction, NaN, an infinity or a value outside the int64 range written to an integer
-  column or integer array, or a time with a part below a microsecond written to a
-  `timestamp`, `timestamptz` or `time` column. Earlier versions truncated it (2.5 was
-  stored as 2) and acknowledged the record. Fix: change the column to a type that holds
-  the value (`numeric` or `double precision` for a fraction), or round or truncate the
-  value before the destination, for example with a processor. See "Keys, columns and
-  acknowledgements" below.
 
 ### Limitations
 
