@@ -91,8 +91,10 @@ type Config struct {
 	// AllowWALGap accepts the data loss of resuming from a saved position on a
 	// replication slot that no longer exists (see checkSlotCoversPosition).
 	AllowWALGap bool
-	// AllowUnverifiedSlot accepts a slot past the saved position on a server
-	// that cannot carry identity beacons (#508). See CDCConfig.
+	// AllowUnverifiedSlot accepts a slot past the saved position that cannot
+	// be proven to be the position's: on a server that cannot carry identity
+	// beacons (#508), or for a position written before v0.17.5 (#512). See
+	// CDCConfig.
 	AllowUnverifiedSlot bool
 	// IdentityCheckTimeout and BeaconFailureTimeout tune the slot identity
 	// (#442); zero means the default. See CDCConfig.
