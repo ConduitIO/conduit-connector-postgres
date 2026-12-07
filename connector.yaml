@@ -69,6 +69,19 @@ specification:
     - **`postgres.source.slot_identity_unverified`** on the first start after upgrading from
       v0.17.4 or earlier: see "Upgrading from v0.17.4 or earlier" under "Resuming on a
       replication slot that was replaced" below.
+    - **`postgres.source.slot_identity_unverifiable`** on Postgres 13 or a standby: the slot
+      is past the saved position, which earlier versions caused themselves by advancing an
+      idle slot. This is the most likely first-start failure on those servers. If nothing
+      but this pipeline uses the slot, start once with `logrepl.allowUnverifiedSlot: true`
+      and remove it after the first change is delivered; otherwise re-snapshot. The setting
+      accepts a slot past the position with an `UNVERIFIED SLOT ACCEPTED` warning on every
+      start where it is set: if another client did advance or replace the slot, the changes
+      in between are skipped and never delivered. It does not accept a position that
+      carries a slot identity (`postgres.source.slot_identity_unprovable`). On those servers
+      the idle slot is no longer advanced, so WAL is retained while the publication is idle:
+      bound it with `max_slot_wal_keep_size` or write to a published table periodically. See
+      the Postgres 13 and standby item under "Resuming on a replication slot that was
+      replaced" below.
     - **`postgres.destination.value_not_representable`** (destination): a float with a
       fraction, NaN, an infinity or a value outside the int64 range written to an integer
       column or integer array, or a time with a part below a microsecond written to a
