@@ -51,14 +51,14 @@ WAL history checks (`checkWALHistory` is one `switch`, which the gate does not m
 ## Debezium mode guards (#499)
 
 The Debezium mode adds fourteen: the logical decoding message refusal (`logrepl-dbz-logical-message-refused`, and
-`logrepl-message-hook-error` for the stream stopping on the hook's error), the start-time and stream-time
-identity-index refusals (`dbz-checktable-index-not-key`, `dbz-checktable-at-open`, `dbz-checkidentity-index-not-key`),
-the delete without an old key (`dbz-delete-key-unavailable`), the catalog skew refusals (`dbz-catalog-type-skew`,
+`logrepl-message-hook-error` for the stream stopping on the hook's error), the start-time and stream-time identity-index
+refusals (`dbz-checktable-index-not-key`, `dbz-checktable-at-open`, `dbz-checkidentity-index-not-key`), the delete
+without an old key (`dbz-delete-key-unavailable`), the catalog skew refusals (`dbz-catalog-type-skew`,
 `dbz-key-column-skew`, `dbz-tuple-shape-skew`, `dbz-old-key-tuple-shape-skew`), and the configuration refusals
 (`dbz-standalone-refused`, `dbz-snapshot-mode-refused`, `dbz-schema-extract-refused`,
-`logrepl-dbz-combined-no-snapshot`). `make guardmut` scans `source`, `source.go` and `destination.go`. Not marked: the
-`unsupported_type` and `value_out_of_range` refusals, which are error returns inside the decoders, not an `if` the gate can
-remove.
+`logrepl-dbz-combined-no-snapshot`). `make guardmut` scans `source`, `source.go`, `destination.go` and
+`destination_exact.go`. Not marked: the `unsupported_type` and `value_out_of_range` refusals, which are error returns
+inside the decoders, not an `if` the gate can remove.
 
 ## Servers without beacons (#508)
 
