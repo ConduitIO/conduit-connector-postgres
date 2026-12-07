@@ -94,8 +94,10 @@ type Config struct {
 	// AllowTruncateSkip skips TRUNCATE with a warning instead of refusing it
 	// (#344). See CDCConfig.
 	AllowTruncateSkip bool
-	// AllowUnverifiedSlot accepts a slot past the saved position on a server
-	// that cannot carry identity beacons (#508). See CDCConfig.
+	// AllowUnverifiedSlot accepts a slot past the saved position that cannot
+	// be proven to be the position's: on a server that cannot carry identity
+	// beacons (#508), or for a position written before v0.17.5 (#512). See
+	// CDCConfig.
 	AllowUnverifiedSlot bool
 	// IdentityCheckTimeout and BeaconFailureTimeout tune the slot identity
 	// (#442); zero means the default. See CDCConfig.

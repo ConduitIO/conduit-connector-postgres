@@ -37,9 +37,11 @@ const (
 	// CodeSlotBeaconFailed: the connector could not write the slot identity
 	// beacon, usually because its role may not call pg_logical_emit_message.
 	CodeSlotBeaconFailed Code = "postgres.source.slot_beacon_failed"
-	// CodeSlotIdentityUnverified is logged, not returned: a position written
-	// before format version 4 has no slot identity, and the slot could not be
-	// proven to be its slot. The connector takes the slot over and stamps it.
+	// CodeSlotIdentityUnverified: a position written before format version 4
+	// (before v0.17.5) has no slot identity, the slot is past it, and nothing
+	// proves the slot is its own (#512). Refused unless
+	// logrepl.allowUnverifiedSlot, which logs it as a warning instead; the
+	// connector then takes the slot over and stamps it.
 	CodeSlotIdentityUnverified Code = "postgres.source.slot_identity_unverified"
 	// CodeSlotBeaconPublic is logged, not returned: PUBLIC may call
 	// pg_logical_emit_message, so any role that can connect can write logical
@@ -97,8 +99,9 @@ const (
 	identityCovered
 	// identityBeacon: the slot decodes a beacon with the position's identity.
 	identityBeacon
-	// identityAdopted: a pre-version-4 position, and neither proof holds. The
-	// slot is taken over with a warning.
+	// identityAdopted: a pre-version-4 position, and neither proof holds.
+	// Refused unless allowUnverifiedSlot (#512), which takes the slot over
+	// with a warning.
 	identityAdopted
 	// identityUnsupported: no beacons on this server, the position has no
 	// identity, and the bound does not hold. Refused unless
@@ -275,6 +278,28 @@ func newSlotUnprovableError(slot, saved string, confirmed pglogrepl.LSN, server 
 	}
 }
 
+func newSlotUnverifiedError(slot, saved string, confirmed, bound pglogrepl.LSN) *SlotError {
+	past := "" // a snapshot position names no LSN
+	if bound != 0 {
+		past = fmt.Sprintf(" (%d bytes of WAL past it)", uint64(confirmed-bound))
+	}
+	return &SlotError{
+		Code: CodeSlotIdentityUnverified,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q is past the pipeline's saved position (%s), at confirmed_flush_lsn %s%s, "+
+			"and the position was written by a connector version before v0.17.5, so it carries no slot "+
+			"identity to prove the slot by. Another client that advanced or consumed the slot (pg_replication_slot_advance, "+
+			"pg_logical_slot_get_changes), or a slot dropped and created again under the same name, looks the same: Postgres "+
+			"would stream from %s, and the changes between the saved position and there that the pipeline never delivered "+
+			"would be skipped and lost. Expected once after upgrading from v0.17.4 or earlier, which advanced idle slots past "+
+			"the saved position", slot, saved, confirmed, past, confirmed),
+		Fix: "If nothing but this pipeline uses the slot (the usual case right after the upgrade), start once with " +
+			"`logrepl.allowUnverifiedSlot: true` and remove it after the first change was delivered: from then on the " +
+			"position carries a slot identity and a restart proves the slot by it. Otherwise re-snapshot: stop the pipeline, " +
+			"delete this source connector and create it again so it has no position",
+	}
+}
+
 func newSlotUnverifiableError(slot, saved string, confirmed pglogrepl.LSN, server internal.ServerInfo) *SlotError {
 	where := fmt.Sprintf("Postgres %d", server.Version/10000)
 	if server.InRecovery {
@@ -382,6 +407,8 @@ func logSlotIdentity(ctx context.Context, c CDCConfig, r slotIdentityCheck) {
 			Str("proof", r.outcome.String()).
 			Msg("replication slot verified as the slot of the saved position")
 	case identityAdopted:
+		// Reached only with logrepl.allowUnverifiedSlot (resolveSlotIdentity
+		// refuses it otherwise, #512).
 		sdk.Logger(ctx).Warn().
 			Str("code", string(CodeSlotIdentityUnverified)).
 			Str("slot", c.SlotName).
@@ -389,11 +416,11 @@ func logSlotIdentity(ctx context.Context, c CDCConfig, r slotIdentityCheck) {
 			Stringer("confirmed_flush_lsn", r.confirmed).
 			Str("saved_position", describeSavedPosition(c)).
 			Uint64("unproven_wal_bytes", uint64(r.confirmed-r.bound)).
-			Msg("the saved position predates slot identities (written before v0.17.5), and the replication slot is past it " +
-				"by unproven_wal_bytes, so it cannot be proven to be the same slot. It is taken over and stamped. Protection " +
-				"begins at the first record saved after the upgrade: from then on a slot dropped and created again under " +
-				"the same name is refused. If the slot was replaced since the last delivered record, the changes in " +
-				"that gap may be missing; re-snapshot the pipeline")
+			Msg("UNVERIFIED SLOT ACCEPTED (logrepl.allowUnverifiedSlot): the saved position predates slot identities " +
+				"(written before v0.17.5), and the replication slot is past it by unproven_wal_bytes, so it cannot be proven " +
+				"to be the same slot. It is taken over and stamped. If another client advanced or replaced the slot, the " +
+				"changes in between are skipped and will not be delivered. Remove the setting after the first change was " +
+				"delivered: from then on a slot dropped and created again under the same name is refused")
 	case identityUnsupported:
 		// Reached only with logrepl.allowUnverifiedSlot (resolveSlotIdentity
 		// refuses it otherwise).

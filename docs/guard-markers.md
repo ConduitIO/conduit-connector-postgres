@@ -75,3 +75,10 @@ Two guards: the refusal of a TRUNCATE in `CDCHandler.Handle` (`logrepl-truncate-
 `TestHandler_Truncate_RefusedByDefault` and `TestSource_Truncate_RefusedByDefault`) and of a publication that does not
 publish TRUNCATE (`logrepl-publication-skips-truncate-refused`, killed by
 `TestSource_Truncate_PublicationWithoutTruncateRefused`). Both name `pkgs=./`, where the source tests live.
+
+## Positions from before v0.17.5 (#512)
+
+One guard: the refusal of a slot past a position that carries no slot identity on a server that could prove one
+(`logrepl-legacy-slot-refused` in `resolveSlotIdentity`), killed by
+`TestSlotIdentity_UpgradeFromV0173_RefusedThenAcceptedOnceThenEnforces` and
+`TestSlotIdentity_UpgradeFromV0173_AdvancedByAnotherClient_Refused`.

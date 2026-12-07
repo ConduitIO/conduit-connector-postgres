@@ -121,13 +121,16 @@ func TestCombinedIterator_New(t *testing.T) {
 		// one is postgres.source.slot_wal_gap, see slot_gap_integration_test.go).
 		test.CreateReplicationSlot(t, pool, table)
 
+		// The position names no slot identity (as one written before
+		// v0.17.5), so a slot past it needs logrepl.allowUnverifiedSlot (#512).
 		i, err := NewCombinedIterator(ctx, pool, Config{
-			Position:        opencdc.Position(`{"type":2, "last_lsn":"0/0"}`),
-			Tables:          []string{table},
-			TableKeys:       map[string]string{table: "id"},
-			PublicationName: table,
-			SlotName:        table,
-			WithSnapshot:    true,
+			Position:            opencdc.Position(`{"type":2, "last_lsn":"0/0"}`),
+			Tables:              []string{table},
+			TableKeys:           map[string]string{table: "id"},
+			PublicationName:     table,
+			SlotName:            table,
+			WithSnapshot:        true,
+			AllowUnverifiedSlot: true,
 		})
 		is.NoErr(err)
 
