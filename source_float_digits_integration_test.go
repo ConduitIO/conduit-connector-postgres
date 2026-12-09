@@ -58,6 +58,8 @@ func TestSource_FloatDigits(t *testing.T) {
 	for _, tc := range []struct{ name, urlParam string }{
 		{"database_setting_0", ""},
 		{"url_setting_0", "extra_float_digits=0&"},
+		// Text results: the snapshot rows are formatted by the session too.
+		{"simple_protocol", "default_query_exec_mode=simple_protocol&"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runFloatDigits(t, tc.urlParam)

@@ -16,11 +16,13 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/conduitio/conduit-connector-postgres/source/cpool"
 	"github.com/conduitio/conduit-connector-postgres/test"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/matryer/is"
@@ -130,6 +132,32 @@ func Test_FetcherRun_OutputIndependentOfSessionSettings(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test_FetcherRun_TextResultsRefuseRoundingSession: with
+// default_query_exec_mode=simple_protocol the snapshot reads floats as text,
+// formatted by the session. A session at extra_float_digits=0 must be refused
+// with the coded error and must not deliver rounded rows (#519).
+func Test_FetcherRun_TextResultsRefuseRoundingSession(t *testing.T) {
+	ctx := test.Context(t)
+	is := is.New(t)
+	table := fmt.Sprintf("snap_txt_%d", time.Now().UnixNano()%1000000000)
+	setup := test.ConnectPool(ctx, t, test.RegularConnString)
+	_, err := setup.Exec(ctx, "CREATE TABLE "+table+" (id bigint PRIMARY KEY, f8 float8)")
+	is.NoErr(err)
+	t.Cleanup(func() { _, _ = setup.Exec(context.Background(), "DROP TABLE "+table) })
+	_, err = setup.Exec(ctx, "INSERT INTO "+table+" VALUES (1, 0.30000000000000004)")
+	is.NoErr(err)
+
+	pool := unpinnedPool(ctx, t, test.RegularConnString+"&default_query_exec_mode=simple_protocol&extra_float_digits=0")
+	out := make(chan []FetchData, 10)
+	f := NewFetchWorker(pool, out, FetchConfig{Table: table, Key: "id"})
+	err = f.Run(ctx)
+	var fe *cpool.FloatDigitsError
+	if !errors.As(err, &fe) {
+		t.Fatalf("Run error = %v, want *cpool.FloatDigitsError", err)
+	}
+	is.Equal(len(out), 0) // nothing delivered
 }
 
 // unpinnedPool is a pool without cpool's session pins, for the one test that

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -98,6 +99,23 @@ func pinFloatDigits(ctx context.Context, run sqlRunner) error {
 	}
 	// Invariant 6: never read floats from a session that rounds them.
 	// guard: float-digits-pinned tests=TestPinFloatDigits
+	if err != nil || got != floatDigitsWant {
+		return &FloatDigitsError{Got: got, Cause: err}
+	}
+	return nil
+}
+
+// VerifyFloatDigits reads extra_float_digits on the session of q (a
+// transaction or connection) and returns a *FloatDigitsError unless it is 3.
+// The snapshot calls it for reads whose results come back as text
+// (default_query_exec_mode=simple_protocol), where the setting changes the
+// values; pinning happens at connect, this is the check on the very session
+// that reads the rows (a pooler can hand out another server connection).
+func VerifyFloatDigits(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}) error {
+	var got string
+	err := q.QueryRow(ctx, "SHOW "+floatDigitsParam).Scan(&got)
 	if err != nil || got != floatDigitsWant {
 		return &FloatDigitsError{Got: got, Cause: err}
 	}

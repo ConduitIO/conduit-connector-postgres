@@ -27,6 +27,7 @@ import (
 	cschema "github.com/conduitio/conduit-commons/schema"
 	"github.com/conduitio/conduit-connector-postgres/internal"
 	"github.com/conduitio/conduit-connector-postgres/internal/chaospoint"
+	"github.com/conduitio/conduit-connector-postgres/source/cpool"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/schema"
 	"github.com/conduitio/conduit-connector-postgres/source/types"
@@ -235,6 +236,16 @@ func (f *FetchWorker) Run(ctx context.Context) error {
 				Msgf("error run tx rollback for %q", f.cursorName)
 		}
 	}()
+
+	// Invariant 6: with text results (simple protocol) float4/float8 values
+	// are formatted by this session, so it must run with extra_float_digits=3.
+	// Binary results do not depend on it.
+	// guard: snapshot-float-digits-verified tests=Test_FetcherRun_TextResultsRefuseRoundingSession
+	if tx.Conn().Config().DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
+		if err := cpool.VerifyFloatDigits(ctx, tx); err != nil {
+			return err
+		}
+	}
 
 	if err := f.withSnapshot(ctx, tx); err != nil {
 		return err
