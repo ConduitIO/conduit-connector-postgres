@@ -63,7 +63,6 @@ func Test_FetcherRun_OutputIndependentOfSessionSettings(t *testing.T) {
 		{"DateStyle", "SQL, DMY"},
 		{"IntervalStyle", "iso_8601"},
 		{"bytea_output", "escape"},
-		{"extra_float_digits", "0"},
 		{"TimeZone", "Asia/Kolkata"},
 	}
 
@@ -108,12 +107,6 @@ func Test_FetcherRun_OutputIndependentOfSessionSettings(t *testing.T) {
 					// server as a session setting at connection start.
 					connString := test.RegularConnString + "&" + url.PathEscape(setting.name) + "=" + url.PathEscape(setting.value)
 					odd := test.ConnectPool(ctx, t, connString)
-					if setting.name == "extra_float_digits" {
-						// cpool pins extra_float_digits=3 on every connection it opens
-						// (#519), so this setting needs a pool that does not: the
-						// snapshot reads floats in binary and must not depend on it.
-						odd = unpinnedPool(ctx, t, connString)
-					}
 
 					// The setting is really in effect on the fetch connection.
 					var in string
@@ -134,34 +127,82 @@ func Test_FetcherRun_OutputIndependentOfSessionSettings(t *testing.T) {
 	}
 }
 
-// Test_FetcherRun_TextResultsRefuseRoundingSession: with
-// default_query_exec_mode=simple_protocol the snapshot reads floats as text,
-// formatted by the session. A session at extra_float_digits=0 must be refused
-// with the coded error and must not deliver rounded rows (#519).
-func Test_FetcherRun_TextResultsRefuseRoundingSession(t *testing.T) {
+// Test_FetcherRun_ExecModesNeverRound: for every pgx query exec mode, on a
+// session whose extra_float_digits is 0, the snapshot either delivers the
+// exact floats or refuses with the coded error. Exec and simple_protocol
+// return text results, which the session rounds (#519). A pool built by cpool
+// pins the setting and must deliver exact values in every mode.
+func Test_FetcherRun_ExecModesNeverRound(t *testing.T) {
 	ctx := test.Context(t)
-	is := is.New(t)
-	table := fmt.Sprintf("snap_txt_%d", time.Now().UnixNano()%1000000000)
 	setup := test.ConnectPool(ctx, t, test.RegularConnString)
-	_, err := setup.Exec(ctx, "CREATE TABLE "+table+" (id bigint PRIMARY KEY, f8 float8)")
-	is.NoErr(err)
-	t.Cleanup(func() { _, _ = setup.Exec(context.Background(), "DROP TABLE "+table) })
-	_, err = setup.Exec(ctx, "INSERT INTO "+table+" VALUES (1, 0.30000000000000004)")
-	is.NoErr(err)
-
-	pool := unpinnedPool(ctx, t, test.RegularConnString+"&default_query_exec_mode=simple_protocol&extra_float_digits=0")
-	out := make(chan []FetchData, 10)
-	f := NewFetchWorker(pool, out, FetchConfig{Table: table, Key: "id"})
-	err = f.Run(ctx)
-	var fe *cpool.FloatDigitsError
-	if !errors.As(err, &fe) {
-		t.Fatalf("Run error = %v, want *cpool.FloatDigitsError", err)
+	table := fmt.Sprintf("snap_modes_%d", time.Now().UnixNano()%1000000000)
+	if _, err := setup.Exec(ctx, "CREATE TABLE "+table+" (id bigint PRIMARY KEY, f4 float4, f8 float8)"); err != nil {
+		t.Fatal(err)
 	}
-	is.Equal(len(out), 0) // nothing delivered
+	t.Cleanup(func() { _, _ = setup.Exec(context.Background(), "DROP TABLE "+table) })
+	if _, err := setup.Exec(ctx, "INSERT INTO "+table+` VALUES
+		(1, 3.4028235e38, 0.30000000000000004), (2, 0.1, 1.0000000000000002),
+		(3, 16777215, 0.3333333333333333), (4, 1.00000012, 123456789.12345678),
+		(5, 1.17549435e-38, 5e-324)`); err != nil {
+		t.Fatal(err)
+	}
+	want := map[int64][2]any{
+		1: {float32(3.4028235e38), 0.30000000000000004}, 2: {float32(0.1), 1.0000000000000002},
+		3: {float32(16777215), 0.3333333333333333}, 4: {float32(1.00000012), 123456789.12345678},
+		5: {float32(1.17549435e-38), 5e-324},
+	}
+	run := func(_ *testing.T, pool *pgxpool.Pool) ([]FetchData, error) {
+		out := make(chan []FetchData, 10)
+		f := NewFetchWorker(pool, out, FetchConfig{Table: table, Key: "id"})
+		err := f.Run(ctx)
+		close(out)
+		var got []FetchData
+		for d := range out {
+			got = append(got, d...)
+		}
+		return got, err
+	}
+	exact := func(t *testing.T, got []FetchData) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("got %d rows, want %d", len(got), len(want))
+		}
+		for _, r := range got {
+			id, _ := r.Key["id"].(int64)
+			if r.Payload["f4"] != want[id][0] || r.Payload["f8"] != want[id][1] {
+				t.Errorf("row %d: got f4=%v f8=%v, want %v (rounded)", id, r.Payload["f4"], r.Payload["f8"], want[id])
+			}
+		}
+	}
+	for _, mode := range []string{"cache_statement", "cache_describe", "describe_exec", "exec", "simple_protocol"} {
+		t.Run(mode+"/session_0", func(t *testing.T) {
+			pool := unpinnedPool(ctx, t, test.RegularConnString+"&default_query_exec_mode="+mode+"&extra_float_digits=0")
+			got, err := run(t, pool)
+			var fe *cpool.FloatDigitsError
+			switch {
+			case errors.As(err, &fe):
+				if len(got) != 0 {
+					t.Errorf("refused, but delivered %d rows", len(got))
+				}
+			case err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			default:
+				exact(t, got)
+			}
+		})
+		t.Run(mode+"/pinned", func(t *testing.T) {
+			pool := test.ConnectPool(ctx, t, test.RegularConnString+"&default_query_exec_mode="+mode+"&extra_float_digits=0")
+			got, err := run(t, pool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exact(t, got)
+		})
+	}
 }
 
-// unpinnedPool is a pool without cpool's session pins, for the one test that
-// proves the snapshot does not rely on them.
+// unpinnedPool is a pool without cpool's session pins, for tests that prove
+// the snapshot's own check does not rely on them.
 func unpinnedPool(ctx context.Context, t *testing.T, connString string) *pgxpool.Pool {
 	t.Helper()
 	pool, err := pgxpool.New(ctx, connString) //nolint:forbidigo // see above: deliberately not cpool

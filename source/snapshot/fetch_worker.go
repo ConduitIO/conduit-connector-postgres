@@ -237,14 +237,13 @@ func (f *FetchWorker) Run(ctx context.Context) error {
 		}
 	}()
 
-	// Invariant 6: with text results (simple protocol) float4/float8 values
-	// are formatted by this session, so it must run with extra_float_digits=3.
-	// Binary results do not depend on it.
-	// guard: snapshot-float-digits-verified tests=Test_FetcherRun_TextResultsRefuseRoundingSession
-	if tx.Conn().Config().DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
-		if err := cpool.VerifyFloatDigits(ctx, tx); err != nil {
-			return err
-		}
+	// Invariant 6: float4/float8 text is formatted by this session, and which
+	// query exec modes return text results is pgx's business (exec and
+	// simple_protocol do, and a mode added later may), so the setting is
+	// checked for every snapshot, not by mode.
+	// guard: snapshot-float-digits-verified tests=Test_FetcherRun_ExecModesNeverRound
+	if err := cpool.VerifyFloatDigits(ctx, tx); err != nil {
+		return err
 	}
 
 	if err := f.withSnapshot(ctx, tx); err != nil {
