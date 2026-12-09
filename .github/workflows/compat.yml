@@ -1,0 +1,63 @@
+name: compat
+
+# "Works with X" is claimed only for what a job here runs: the connector's whole
+# integration suite (`make test`'s ./..., including TestAcceptanceV2) against a
+# Postgres-compatible image pinned by digest. README, "Compatible systems",
+# lists exactly these jobs. Update a digest and the README row together.
+#
+# supabase/postgres is deliberately not in the matrix: it fails (#519,
+# extra_float_digits = 0 rounds floats in CDC), and a system that fails is
+# unlisted, not an expected failure of a job that is meant to be green.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    paths:
+      - 'test/compat/**'
+      - '.github/workflows/compat.yml'
+      - 'Makefile'
+      - 'go.mod'
+      - 'source/**'
+      - 'source.go'
+      - 'destination.go'
+      - 'destination_*.go'
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    name: compat (${{ matrix.system }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: timescaledb
+            compose: official
+            # timescale/timescaledb:2.32.2-pg17 (PostgreSQL 17.12, TimescaleDB 2.32.2)
+            image: timescale/timescaledb@sha256:844aeb5302947ea03687b2d36e385632095b1aaf5c13ecea5380b25856ea33bc
+          - system: pgvector
+            compose: official
+            # pgvector/pgvector:1.0.0-pg17
+            image: pgvector/pgvector@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Test against ${{ matrix.system }}
+        env:
+          RAPID_CHECKS: "100"
+        run: >-
+          make test-compat
+          COMPAT_PG_IMAGE=${{ matrix.image }}
+          COMPAT_COMPOSE=${{ matrix.compose }}
+          GOTEST_FLAGS="-v"

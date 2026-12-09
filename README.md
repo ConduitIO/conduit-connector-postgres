@@ -3,6 +3,26 @@
 The PostgreSQL connector is a [Conduit](https://github.com/ConduitIO/conduit)
 plugin. It provides both, a source and a destination PostgresSQL connector.
 
+## Compatible systems
+
+A system is listed as compatible only when a CI job runs this connector's whole
+integration suite against it (`go test -race ./...` plus the slot invalidation
+run, the same as `make test`, which includes the SDK acceptance suite v2). The
+jobs are in `.github/workflows/compat.yml`, the images are pinned by digest, and
+`make test-compat` runs one locally. Nothing here is claimed from a vendor's
+documentation.
+
+| System | Version tested | Result | Caveats |
+| --- | --- | --- | --- |
+| PostgreSQL (bitnami `postgresql-repmgr`) | 17.5.0 | Pass (`test` job, every PR) | The reference. |
+| TimescaleDB (`timescale/timescaledb`) | 2.32.2 on PostgreSQL 17.12 | Pass (`compat (timescaledb)`) | `TestImport_RetreatedSlotIsRefused` is skipped: servers from 17.6 refuse to move a slot back, which that test needs (stock `postgres:17.12` skips it too). The suite uses plain tables; hypertables and compressed chunks are not exercised. |
+| pgvector (`pgvector/pgvector`) | 1.0.0 on PostgreSQL 17 | Pass (`compat (pgvector)`) | Same skip as above. The suite does not create `vector` columns; the connector's handling of that type is not claimed. |
+| Supabase (`supabase/postgres`) | 17.12.0.006 | **Fails, not supported** | The image sets `extra_float_digits = 0`, and CDC then delivers `float4` and `float8` values rounded (3.4028235e+38 as 3.40282e+38) with no error. Tracked in [#519](https://github.com/ConduitIO/conduit-connector-postgres/issues/519). It is not in the CI matrix; `make test-compat COMPAT_COMPOSE=supabase COMPAT_PG_IMAGE=<image>` reproduces it. |
+| Neon, Amazon Aurora, Google AlloyDB, Google Cloud SQL | | Untested, needs account | Not claimed. They need a cloud account, which CI does not have. |
+
+Tests that need extra infrastructure (`test/externalstate`, `test/failover`,
+`test/tls`) have their own compose files and are not part of this matrix.
+
 <!-- readmegen:description -->
 ## Connection and SCRAM authentication
 
