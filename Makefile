@@ -44,6 +44,31 @@ guardmut:
 			docker compose -p pgguardmut -f ../test/docker-compose.yml down --volumes; \
 		exit $$ret
 
+# Compatible systems (README, "Compatible systems"; .github/workflows/compat.yml).
+# Runs the whole `make test` suite against another Postgres-compatible image
+# instead of the bitnami repmgr one. COMPAT_COMPOSE picks the compose file
+# (official: docker-library images such as timescale/timescaledb and
+# pgvector/pgvector; supabase: supabase/postgres), COMPAT_PG_IMAGE the image,
+# pinned to a digest in the workflow. Own compose project (pgcompat) on its own
+# host ports, so it never touches the `make test` (5433) or chaos (5434) stacks;
+# only the pgcompat project is torn down.
+COMPAT_COMPOSE ?= official
+COMPAT_PG_PORT ?= 56250
+COMPAT_BOUNCER_PORT ?= 56251
+COMPAT_RUN = CONDUIT_PG_TEST_PORT=$(COMPAT_PG_PORT) CONDUIT_PG_TEST_BOUNCER_PORT=$(COMPAT_BOUNCER_PORT)
+.PHONY: test-compat
+test-compat:
+	@test -n "$(COMPAT_PG_IMAGE)" || { echo "set COMPAT_PG_IMAGE (an image pinned by digest) and COMPAT_COMPOSE (official or supabase)"; exit 1; }
+	@case "$(COMPAT_PG_PORT) $(COMPAT_BOUNCER_PORT)" in *5433*|*5434*|*6432*) echo "refusing ports 5433, 5434 and 6432: they belong to make test and make test-chaos"; exit 1;; esac
+	COMPAT_PG_IMAGE=$(COMPAT_PG_IMAGE) $(COMPAT_RUN) docker compose -p pgcompat -f test/compat/docker-compose.$(COMPAT_COMPOSE).yml up --force-recreate --quiet-pull -d --wait
+	env -u CONDUIT_PG_SLOT_INVALIDATION $(COMPAT_RUN) go test -count=1 -timeout 25m $(GOTEST_FLAGS) -race ./...; ret=$$?; \
+		if [ $$ret -eq 0 ]; then \
+			echo "slot invalidation test: alone, after the suite (it sets max_slot_wal_keep_size cluster-wide)"; \
+			CONDUIT_PG_SLOT_INVALIDATION=1 $(COMPAT_RUN) go test -count=1 -timeout 20m $(GOTEST_FLAGS) -race -p 1 -run '^TestCombinedIterator_InvalidatedSlot_FailsLoudly$$' ./source/logrepl/; ret=$$?; \
+		fi; \
+		COMPAT_PG_IMAGE=$(COMPAT_PG_IMAGE) $(COMPAT_RUN) docker compose -p pgcompat -f test/compat/docker-compose.$(COMPAT_COMPOSE).yml down --volumes; \
+		exit $$ret
+
 .PHONY: test-downgrade
 test-downgrade:
 	# A position version 6 resumed by the last release that writes version 5

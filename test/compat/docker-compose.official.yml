@@ -1,0 +1,41 @@
+# A stock docker-library style Postgres image (timescale/timescaledb,
+# pgvector/pgvector) behind the same service names and ports as
+# test/docker-compose.yml, so the suite and the PgBouncer test run unchanged.
+# Used by `make test-compat`; the image is passed as COMPAT_PG_IMAGE and is
+# pinned to a digest in .github/workflows/compat.yml.
+services:
+  pg-0:
+    image: ${COMPAT_PG_IMAGE:?set COMPAT_PG_IMAGE}
+    ports:
+      - "${CONDUIT_PG_TEST_PORT:-5433}:5432"
+    volumes:
+      - "./initdb-official.sql:/docker-entrypoint-initdb.d/zz-conduit.sql:ro"
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=5
+      - -c
+      - max_replication_slots=5
+      - -c
+      - max_prepared_transactions=10
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-q", "-d", "meroxadb", "-U", "repmgr" ]
+      timeout: 30s
+      interval: 5s
+      retries: 20
+    environment:
+      - POSTGRES_USER=repmgr
+      - POSTGRES_PASSWORD=repmgrmeroxa
+      - POSTGRES_DB=meroxadb
+  pgbouncer:
+    image: docker.io/edoburu/pgbouncer:v1.26.0-p0
+    entrypoint: [ "pgbouncer", "/etc/pgbouncer-test/pgbouncer.ini" ]
+    ports:
+      - "${CONDUIT_PG_TEST_BOUNCER_PORT:-6432}:6432"
+    volumes:
+      - "../pgbouncer/:/etc/pgbouncer-test/:ro"
+    depends_on:
+      pg-0:
+        condition: service_healthy

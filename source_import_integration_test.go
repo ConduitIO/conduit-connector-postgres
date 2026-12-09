@@ -768,6 +768,27 @@ func TestImport_PublicationTableNotCapturedIsRefused(t *testing.T) {
 	is.True(strings.Contains(err.Error(), other))
 }
 
+// skipIfServerRefusesSlotRetreat skips a test whose setup moves a logical slot
+// back below its restart_lsn. Servers from 14.19, 15.14, 16.10, 17.6 and 18
+// refuse that (START_REPLICATION ignores a confirmed position behind the slot),
+// so the state the test checks cannot be produced on them; the retreat never
+// applies and the test would time out. The CI database (bitnami 17.5.0) accepts
+// it, so the case stays covered there. Found by the compat matrix: stock
+// postgres:17.12 fails the same way, it is the server version and not a
+// Postgres-compatible product.
+func skipIfServerRefusesSlotRetreat(t *testing.T, f *importFixture) {
+	t.Helper()
+	var num int
+	if err := f.conn.QueryRow(f.ctx, "SELECT current_setting('server_version_num')::int").Scan(&num); err != nil {
+		t.Fatal(err)
+	}
+	major, minor := num/10000, num%10000
+	fixed := map[int]int{14: 19, 15: 14, 16: 10, 17: 6}
+	if fixedMinor, ok := fixed[major]; (ok && minor >= fixedMinor) || major >= 18 {
+		t.Skipf("server %d.%d refuses to move a logical slot back, so the retreated slot of this test cannot exist", major, minor)
+	}
+}
+
 // Review SHOULD (preflight level): Conduit's slot was advanced by another
 // consumer and then moved back by another client below its restart_lsn
 // (servers before 14.19, 15.14, 16.10, 17.6 accept that). F <= Lc holds, so
@@ -775,6 +796,7 @@ func TestImport_PublicationTableNotCapturedIsRefused(t *testing.T) {
 func TestImport_RetreatedSlotIsRefused(t *testing.T) {
 	is := is.New(t)
 	f := newImportFixture(t)
+	skipIfServerRefusesSlotRetreat(t, f)
 	commits, _ := f.workload(t)
 	// Move Conduit's slot well past the workload, then back to C.
 	for i := 0; i < 3; i++ {
