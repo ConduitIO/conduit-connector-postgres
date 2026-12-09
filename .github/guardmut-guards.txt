@@ -15,6 +15,7 @@ dbz-standalone-refused
 dbz-tuple-shape-skew
 destination-exact-codec-check
 destination-float-to-integer-exact
+float-digits-pinned
 import-delivery-unconfirmed-refused
 logrepl-ack-parses-history-for-pending-marker
 logrepl-ack-refuses-non-cdc

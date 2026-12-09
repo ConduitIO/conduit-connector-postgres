@@ -100,7 +100,10 @@ func DefaultSCRAMCompat(cfg *pgconn.Config) {
 	}
 }
 
-func afterConnectHook(_ context.Context, conn *pgx.Conn) error {
+func afterConnectHook(ctx context.Context, conn *pgx.Conn) error {
+	if err := pinFloatDigits(ctx, simpleRunner(conn.PgConn())); err != nil {
+		return err
+	}
 	// json and jsonb (and their arrays) decode to the exact text Postgres
 	// sent, not to unmarshalled maps, which would reorder keys and round
 	// numbers (invariant 6).
@@ -129,6 +132,11 @@ func beforeAcquireHook(ctx context.Context, conn *pgx.Conn) bool {
 
 // beforeConnectHook customizes the configuration of the new connection.
 func beforeConnectHook(ctx context.Context, config *pgx.ConnConfig) error {
+	// Invariant 6: float4/float8 text is only exact at extra_float_digits >= 1.
+	// The startup parameter wins over the server, database and role settings
+	// (Supabase ships 0). It also overrides one written in the URL: a value
+	// that rounds is never what the user wants from a data connector.
+	config.RuntimeParams[floatDigitsParam] = floatDigitsWant
 	if config.RuntimeParams["application_name"] == "" {
 		config.RuntimeParams["application_name"] = "conduit-connector-postgres"
 	}
