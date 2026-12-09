@@ -791,6 +791,20 @@ If the source halts with `postgres.source.temporal_not_representable`, set
 `logrepl.withAvroSchema` to `false`. Removing the row does not help a change that is
 already in the WAL, because it is read again after every restart.
 
+### Float Columns and `extra_float_digits`
+
+`real` (`float4`) and `double precision` (`float8`) values are exact in every record. Postgres
+writes a float as text with 6 (`float4`) or 15 (`float8`) digits when `extra_float_digits` is 0,
+which Supabase's image and some roles, databases and poolers set, and that text is not the stored
+value (`3.4028235e+38` becomes `3.40282e+38`). Change data capture always reads that text, and the
+snapshot does when the URL sets `default_query_exec_mode=simple_protocol`. So the connector starts
+every connection with `extra_float_digits=3`, overriding the server, database, role and a value in
+the URL, and reads the setting back. If the session still reports another value (a pooler that
+drops the startup parameter and swallows `SET`), the connection is refused with
+`postgres.source.float_digits_unpinned` instead of delivering rounded values, and a snapshot with
+text results checks the setting again inside its transaction. Connect to Postgres directly, or
+through a session-mode pooler, or run `ALTER ROLE <role> SET extra_float_digits = 3`.
+
 ### json and jsonb Columns
 
 > **Upgrade note: check consumers on a database that is not UTF8.** If the source

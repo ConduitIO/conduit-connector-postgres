@@ -27,6 +27,7 @@ import (
 	cschema "github.com/conduitio/conduit-commons/schema"
 	"github.com/conduitio/conduit-connector-postgres/internal"
 	"github.com/conduitio/conduit-connector-postgres/internal/chaospoint"
+	"github.com/conduitio/conduit-connector-postgres/source/cpool"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/schema"
 	"github.com/conduitio/conduit-connector-postgres/source/types"
@@ -235,6 +236,15 @@ func (f *FetchWorker) Run(ctx context.Context) error {
 				Msgf("error run tx rollback for %q", f.cursorName)
 		}
 	}()
+
+	// Invariant 6: float4/float8 text is formatted by this session, and which
+	// query exec modes return text results is pgx's business (exec and
+	// simple_protocol do, and a mode added later may), so the setting is
+	// checked for every snapshot, not by mode.
+	// guard: snapshot-float-digits-verified tests=Test_FetcherRun_ExecModesNeverRound
+	if err := cpool.VerifyFloatDigits(ctx, tx); err != nil {
+		return err
+	}
 
 	if err := f.withSnapshot(ctx, tx); err != nil {
 		return err
