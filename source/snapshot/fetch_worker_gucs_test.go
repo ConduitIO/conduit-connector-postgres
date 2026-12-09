@@ -106,6 +106,12 @@ func Test_FetcherRun_OutputIndependentOfSessionSettings(t *testing.T) {
 					// server as a session setting at connection start.
 					connString := test.RegularConnString + "&" + url.PathEscape(setting.name) + "=" + url.PathEscape(setting.value)
 					odd := test.ConnectPool(ctx, t, connString)
+					if setting.name == "extra_float_digits" {
+						// cpool pins extra_float_digits=3 on every connection it opens
+						// (#519), so this setting needs a pool that does not: the
+						// snapshot reads floats in binary and must not depend on it.
+						odd = unpinnedPool(ctx, t, connString)
+					}
 
 					// The setting is really in effect on the fetch connection.
 					var in string
@@ -124,6 +130,18 @@ func Test_FetcherRun_OutputIndependentOfSessionSettings(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unpinnedPool is a pool without cpool's session pins, for the one test that
+// proves the snapshot does not rely on them.
+func unpinnedPool(ctx context.Context, t *testing.T, connString string) *pgxpool.Pool {
+	t.Helper()
+	pool, err := pgxpool.New(ctx, connString) //nolint:forbidigo // see above: deliberately not cpool
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 // fetchAll runs a FetchWorker over table and returns every record it emits.
