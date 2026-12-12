@@ -121,12 +121,13 @@ func ParseSchemaDriftApprovals(entries []string) (map[string]string, error) {
 	return out, nil
 }
 
-// approvalHint is the sentence every halt error ends with: what to set to
-// accept the shape, and that nothing else will (#524).
+// approvalHint is what every halt error says right after its first clause:
+// the entry to set and that nothing else accepts the shape (#524). It comes
+// early because Conduit cuts a Recovering status at 512 bytes, most of them
+// its own wrapping.
 func approvalHint(key, hash string) string {
-	return fmt.Sprintf("To accept the new shape, add %q to logrepl.schemaDrift.approve and restart the pipeline,"+
-		" or revert the DDL. A restart without that setting halts again; nothing past this change is delivered.",
-		key+"@"+hash)
+	return fmt.Sprintf("to accept it, add %q to logrepl.schemaDrift.approve and restart, or revert the DDL"+
+		" (a restart alone halts again)", key+"@"+hash)
 }
 
 // Drift-marker metadata keys (D1). Keys follow the `postgres.snapshot.resumed`
@@ -173,8 +174,8 @@ func newDriftHaltError(
 ) error {
 	switch kind {
 	case driftInProcess:
-		return fmt.Errorf("%s: %s (schema hash %s -> %s); observed at LSN %s. %s",
-			ErrorCodeSchemaDriftHalt, diff.String(), prev.ColumnSetHash, hash, lsn.String(), approvalHint(key, hash))
+		return fmt.Errorf("%s: table %s changed; %s. %s; schema hash %s -> %s, observed at LSN %s",
+			ErrorCodeSchemaDriftHalt, key, approvalHint(key, hash), diff.String(), prev.ColumnSetHash, hash, lsn.String())
 	case driftAcrossRestart:
 		// The first-seen LSN lives in memory only (version 6 positions do not
 		// carry it), so after a restart from a version 6 position there is none
@@ -184,13 +185,11 @@ func newDriftHaltError(
 			seen = "; last durable shape first seen at LSN " + prev.FirstSeenLSN
 		}
 		return fmt.Errorf(
-			"%s: table %s changed while the connector was not running"+
-				" (schema hash %s -> %s%s);"+
-				" observed at LSN %s. Compare against your DDL history for the"+
-				" exact columns. %s",
-			ErrorCodeSchemaDriftHalt, key,
-			prev.ColumnSetHash, hash, seen,
-			lsn.String(), approvalHint(key, hash))
+			"%s: table %s changed while the connector was not running; %s."+
+				" Schema hash %s -> %s%s, observed at LSN %s; compare against your"+
+				" DDL history for the exact columns",
+			ErrorCodeSchemaDriftHalt, key, approvalHint(key, hash),
+			prev.ColumnSetHash, hash, seen, lsn.String())
 	default:
 		// driftNone/driftInitial never halt; this is defensive and unreachable.
 		return fmt.Errorf("%s: unexpected drift kind %d (this smells like a bug)",
