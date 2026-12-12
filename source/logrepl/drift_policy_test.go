@@ -154,7 +154,7 @@ func Test_HandleRelation_HaltEmitsMarker(t *testing.T) {
 	h.maybeArmDriftHalt(lsn, internal.ChangeKey{}, position.Position{})
 	is.True(h.driftHaltArmed.Load())
 	is.True(strings.HasPrefix(h.driftHaltError().Error(), ErrorCodeSchemaDriftHalt))
-	is.True(strings.Contains(h.driftHaltError().Error(), haltRevertTrap))
+	is.True(strings.Contains(h.driftHaltError().Error(), "logrepl.schemaDrift.approve"))
 	// #338: the boundary row is delivered after the restart, so the message
 	// no longer discloses a dropped record.
 	is.True(!strings.Contains(h.driftHaltError().Error(), "not delivered"))
@@ -255,7 +255,7 @@ func Test_HaltError_AcrossRestartMessage(t *testing.T) {
 	// is none to name (an in-run or version 5 resume names it: see
 	// Test_Upgrade_V0231).
 	is.True(!strings.Contains(msg, "first seen at LSN"))
-	is.True(strings.Contains(msg, haltRevertTrap))
+	is.True(strings.Contains(msg, "logrepl.schemaDrift.approve"))
 	is.True(!strings.Contains(msg, "not delivered")) // #338: no dropped boundary record to disclose
 	is.True(!strings.Contains(msg, "age"))           // AC7: never fabricates a column diff
 }

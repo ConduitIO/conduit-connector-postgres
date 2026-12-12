@@ -144,6 +144,10 @@ type CDCHandler struct {
 	// (decideDriftOnDelivery, emitDriftMarker) and nowhere else, so it needs
 	// no locking.
 	schemaDriftPolicy SchemaDriftPolicy
+	// driftApprovals is logrepl.schemaDrift.approve: table -> the one shape
+	// hash the operator accepted for it. A halting drift to exactly that shape
+	// is accepted; any other halts (#524). Read-only after construction.
+	driftApprovals map[string]string
 
 	// Drift-decision state (DBZ-3 B1; #335). Both maps are read and written
 	// only on the subscription goroutine (Handle), so they need no locking.
@@ -607,10 +611,12 @@ func (h *CDCHandler) handleInsert(
 	if h.skipAfterDriftMarker(ctx, msg.RelationID, lsn) {
 		return nil
 	}
-	if _, marker := h.decideDriftOnDelivery(ctx, msg.RelationID, lsn); marker {
-		// D4: the change that decided a halting drift carries the marker
-		// instead of its own record (the marker, then nothing).
-		return nil
+	if _, err := h.decideDriftOnDelivery(ctx, msg.RelationID, lsn); err != nil {
+		// Invariant 6 (#524): a halting drift the operator has not approved
+		// stops the stream before this change, or anything after it, is
+		// emitted. Nothing is written in its place: no marker record reaches
+		// any destination.
+		return err
 	}
 
 	rel, err := h.relationSet.Get(msg.RelationID)
@@ -662,8 +668,12 @@ func (h *CDCHandler) handleUpdate(
 	if h.skipAfterDriftMarker(ctx, msg.RelationID, lsn) {
 		return nil
 	}
-	if _, marker := h.decideDriftOnDelivery(ctx, msg.RelationID, lsn); marker {
-		return nil // D4: see handleInsert
+	if _, err := h.decideDriftOnDelivery(ctx, msg.RelationID, lsn); err != nil {
+		// Invariant 6 (#524): a halting drift the operator has not approved
+		// stops the stream before this change, or anything after it, is
+		// emitted. Nothing is written in its place: no marker record reaches
+		// any destination.
+		return err
 	}
 
 	rel, err := h.relationSet.Get(msg.RelationID)
@@ -781,8 +791,12 @@ func (h *CDCHandler) handleDelete(
 	if h.skipAfterDriftMarker(ctx, msg.RelationID, lsn) {
 		return nil
 	}
-	if _, marker := h.decideDriftOnDelivery(ctx, msg.RelationID, lsn); marker {
-		return nil // D4: see handleInsert
+	if _, err := h.decideDriftOnDelivery(ctx, msg.RelationID, lsn); err != nil {
+		// Invariant 6 (#524): a halting drift the operator has not approved
+		// stops the stream before this change, or anything after it, is
+		// emitted. Nothing is written in its place: no marker record reaches
+		// any destination.
+		return err
 	}
 
 	rel, err := h.relationSet.Get(msg.RelationID)
@@ -1331,20 +1345,34 @@ func (h *CDCHandler) skipAfterDriftMarker(ctx context.Context, relationID uint32
 // accepted by the configured policy. Invariant 3: deferring the decision
 // cannot drop a change; a change is skipped only by the resume point or, after
 // a marker, by D4.
-func (h *CDCHandler) decideDriftOnDelivery(ctx context.Context, relationID uint32, lsn pglogrepl.LSN) (driftKind, bool) {
+func (h *CDCHandler) decideDriftOnDelivery(ctx context.Context, relationID uint32, lsn pglogrepl.LSN) (driftKind, error) {
 	if _, undecided := h.undecidedRelations[relationID]; !undecided {
-		return driftNone, false
+		return driftNone, nil
 	}
 	rel, err := h.relationSet.Get(relationID)
 	if err != nil {
 		// Unreachable: a relation is marked undecided only after it is cached.
 		// The caller's own lookup reports the error.
-		return driftNone, false
+		return driftNone, nil
 	}
 	delete(h.undecidedRelations, relationID)
 
 	kind, diff, prev, hash := h.classifyDrift(ctx, rel, lsn)
-	if !h.haltsOnDrift(kind, diff) {
+	halts := h.haltsOnDrift(kind, diff)
+	if halts && h.driftApprovals[relationKey(rel)] == hash {
+		// The operator approved exactly this shape of this table in
+		// logrepl.schemaDrift.approve (#524): accept it like an evolve-compatible
+		// change. An approval names one hash, so it never admits a later,
+		// different change.
+		sdk.Logger(ctx).Info().
+			Str("table", relationKey(rel)).
+			Str("schema_hash", hash).
+			Str("previous_schema_hash", prev.ColumnSetHash).
+			Str("lsn", lsn.String()).
+			Msg("schema drift accepted: the shape is listed in logrepl.schemaDrift.approve")
+		halts = false
+	}
+	if !halts {
 		// Accepted shape (an unchanged or replayed shape, the first sighting,
 		// or an evolve-compatible change): commit it to the live history, so
 		// this change's position and every later one carry it.
@@ -1357,11 +1385,18 @@ func (h *CDCHandler) decideDriftOnDelivery(ctx context.Context, relationID uint3
 		}
 		// The accepted shape is the only diff base needed from here on.
 		h.seenShapes[relationID] = map[string]*pglogrepl.RelationMessage{hash: rel}
-		return kind, false
+		return kind, nil
 	}
 
-	h.emitDriftMarker(ctx, rel, lsn, kind, diff, prev, hash)
-	return kind, true
+	// Invariant 6 (#524): halt without a marker record and without committing
+	// the shape. The error returns before this change is emitted and nothing
+	// at or past it is acked, so the slot and the last position stay before
+	// it; a restart (Conduit's own recovery included) re-delivers the change,
+	// decides the same drift against the same durable shape and halts again,
+	// until the operator lists the shape in logrepl.schemaDrift.approve or
+	// reverts the DDL. Neither a restart nor the engine can approve it.
+	// guard: logrepl-drift-halt-unapproved tests=^TestDriftHalt_UnapprovedHaltsWithoutMarker$
+	return kind, newDriftHaltError(kind, relationKey(rel), diff, prev, hash, lsn)
 }
 
 // classifyDrift compares the shape a delivered change is decoded with against

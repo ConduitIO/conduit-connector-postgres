@@ -167,6 +167,13 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 	case source.CDCModeLogrepl:
 		cfg := s.logreplConfig(pos, imp)
 		cfg.SchemaDriftPolicy = driftPolicy
+		// Validated in Config.Validate, so the error cannot occur here; it is
+		// still returned rather than ignored.
+		approvals, err := logrepl.ParseSchemaDriftApprovals(s.config.LogreplSchemaDriftApprove)
+		if err != nil {
+			return err
+		}
+		cfg.SchemaDriftApprovals = approvals
 		cfg.Debezium = dbz
 		i, err := logrepl.NewCombinedIterator(ctx, s.pool, cfg)
 		if err != nil {

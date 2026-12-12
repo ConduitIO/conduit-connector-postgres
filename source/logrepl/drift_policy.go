@@ -16,6 +16,7 @@ package logrepl
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
@@ -86,7 +87,47 @@ const (
 	// for an unknown, empty (when the SDK default does not apply), or
 	// not-yet-supported schemaDrift.policy value.
 	ErrorCodeSchemaDriftPolicyUnsupported = "postgres.schema_drift.policy.unsupported"
+
+	// ErrorCodeSchemaDriftApproveInvalid prefixes config-validation errors for
+	// a logrepl.schemaDrift.approve entry that is not "<schema.table>@<hash>".
+	ErrorCodeSchemaDriftApproveInvalid = "postgres.schema_drift.approve_invalid"
 )
+
+// ParseSchemaDriftApprovals parses logrepl.schemaDrift.approve: entries of the
+// form "<schema.table>@<schema hash>", as a halt error prints them. It returns
+// table -> approved hash. A table may be listed once. An entry approves exactly
+// one shape of one table, so a setting left in place never approves a later,
+// different change (#524).
+func ParseSchemaDriftApprovals(entries []string) (map[string]string, error) {
+	out := make(map[string]string, len(entries))
+	for _, raw := range entries {
+		e := strings.TrimSpace(raw)
+		if e == "" {
+			continue
+		}
+		at := strings.LastIndex(e, "@")
+		if at <= 0 || at == len(e)-1 {
+			return nil, fmt.Errorf("%s: logrepl.schemaDrift.approve entry %q is not <schema.table>@<schema hash>; "+
+				"copy the value the postgres.schema_drift.halt error prints",
+				ErrorCodeSchemaDriftApproveInvalid, e)
+		}
+		table, hash := e[:at], e[at+1:]
+		if prev, dup := out[table]; dup && prev != hash {
+			return nil, fmt.Errorf("%s: logrepl.schemaDrift.approve lists table %q twice (%s and %s); keep the shape to accept",
+				ErrorCodeSchemaDriftApproveInvalid, table, prev, hash)
+		}
+		out[table] = hash
+	}
+	return out, nil
+}
+
+// approvalHint is the sentence every halt error ends with: what to set to
+// accept the shape, and that nothing else will (#524).
+func approvalHint(key, hash string) string {
+	return fmt.Sprintf("To accept the new shape, add %q to logrepl.schemaDrift.approve and restart the pipeline,"+
+		" or revert the DDL. A restart without that setting halts again; nothing past this change is delivered.",
+		key+"@"+hash)
+}
 
 // Drift-marker metadata keys (D1). Keys follow the `postgres.snapshot.resumed`
 // precedent. The marker record itself is OperationCreate with nil key and nil
@@ -114,15 +155,6 @@ const (
 	MetadataSchemaDriftDiff = "postgres.schema.drift.diff"
 )
 
-// haltRevertTrap is the D5 sentence that makes the escape hatch
-// self-explanatory. It is load-bearing, word for word: an operator who
-// approved by restarting and then reverted the DDL must learn from the second
-// halt message that the revert itself halts once more — the approved shape is
-// still the last checkpointed one. AC5 asserts both halt messages contain it.
-const haltRevertTrap = "Restart this pipeline to approve the change, or revert the DDL" +
-	" — a restart after reverting halts once more before resuming (the approved" +
-	" shape is still the last checkpointed one)."
-
 // newDriftHaltError builds the D5 terminal error for a halting drift kind.
 //
 // driftInProcess renders the full column diff (the diff exists — this process
@@ -141,8 +173,8 @@ func newDriftHaltError(
 ) error {
 	switch kind {
 	case driftInProcess:
-		return fmt.Errorf("%s: %s; observed at LSN %s. %s",
-			ErrorCodeSchemaDriftHalt, diff.String(), lsn.String(), haltRevertTrap)
+		return fmt.Errorf("%s: %s (schema hash %s -> %s); observed at LSN %s. %s",
+			ErrorCodeSchemaDriftHalt, diff.String(), prev.ColumnSetHash, hash, lsn.String(), approvalHint(key, hash))
 	case driftAcrossRestart:
 		// The first-seen LSN lives in memory only (version 6 positions do not
 		// carry it), so after a restart from a version 6 position there is none
@@ -154,11 +186,11 @@ func newDriftHaltError(
 		return fmt.Errorf(
 			"%s: table %s changed while the connector was not running"+
 				" (schema hash %s -> %s%s);"+
-				" observed at LSN %s. %s Compare against your DDL history for the"+
-				" exact columns",
+				" observed at LSN %s. Compare against your DDL history for the"+
+				" exact columns. %s",
 			ErrorCodeSchemaDriftHalt, key,
 			prev.ColumnSetHash, hash, seen,
-			lsn.String(), haltRevertTrap)
+			lsn.String(), approvalHint(key, hash))
 	default:
 		// driftNone/driftInitial never halt; this is defensive and unreachable.
 		return fmt.Errorf("%s: unexpected drift kind %d (this smells like a bug)",

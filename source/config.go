@@ -161,13 +161,21 @@ type Config struct {
 
 	// LogreplSchemaDriftPolicy determines how the connector handles schema
 	// drift (a DDL that changes a table's shape during CDC; DBZ-3 B1):
-	//   - "halt" (default): emit a drift marker record, checkpoint before it,
-	//     and stop with a terminal error until the pipeline is restarted to
-	//     approve the change.
+	//   - "halt" (default): stop with the error postgres.schema_drift.halt
+	//     before the first change in the new shape is delivered. Nothing is
+	//     written for it, and a restart halts again until the shape is listed
+	//     in logrepl.schemaDrift.approve or the DDL is reverted.
 	//   - "evolve": accept additive changes silently; incompatible (narrowing)
 	//     changes still halt.
 	// "dlq" is reserved for a future version and rejected at validation.
 	LogreplSchemaDriftPolicy logrepl.SchemaDriftPolicy `json:"logrepl.schemaDrift.policy" default:"halt"`
+
+	// LogreplSchemaDriftApprove lists the table shapes accepted after a
+	// schema-drift halt, as "<schema.table>@<schema hash>" entries separated
+	// by commas. Copy the entry from the postgres.schema_drift.halt error. An
+	// entry accepts exactly that shape of that table, so leaving it in place
+	// does not accept a later change. A restart alone never approves a halt.
+	LogreplSchemaDriftApprove []string `json:"logrepl.schemaDrift.approve"`
 
 	// JSONInvalidUTF8 is what the source does with a json or jsonb value
 	// (or an element of a json[] or jsonb[]) whose text is not valid UTF-8,
@@ -417,6 +425,9 @@ func (c *Config) Validate(ctx context.Context) error {
 	// (postgres.schema_drift.policy.unsupported); the SDK default fills in
 	// "halt" when the param is absent.
 	if _, err := logrepl.ParseSchemaDriftPolicy(string(c.LogreplSchemaDriftPolicy)); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := logrepl.ParseSchemaDriftApprovals(c.LogreplSchemaDriftApprove); err != nil {
 		errs = append(errs, err)
 	}
 

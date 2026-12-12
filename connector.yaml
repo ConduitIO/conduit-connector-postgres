@@ -1128,10 +1128,9 @@ specification:
       across a restart.
     - **Schema drift.** `debezium.schema.drift` replaces
       `logrepl.schemaDrift.policy` in this mode; only `evolve` is accepted for
-      now. A narrowing change still halts with a drift marker. The marker
-      carries no `debezium.*` metadata, and the `debezium.encode` processor does
-      not pass markers through yet, so such a halt stops at the processor and a
-      restart cannot approve it. `halt` is refused until that is fixed.
+      now. A narrowing change still halts with `postgres.schema_drift.halt`, at
+      the source and with no record written; list the shape in
+      `logrepl.schemaDrift.approve` to accept it (see "Schema drift halts").
     - **Catalog skew (`debezium.catalog_skew`).** Symptom: the pipeline stops
       with `debezium.catalog_skew` naming a table and column. Cause: the change
       being read was written before a DDL on that table (most often
@@ -1277,11 +1276,35 @@ specification:
     - `postgres.json.raw_bytes.before` is ignored: the destination does not write
       `payload.before`.
 
+    ### Schema drift halts
+
+    With `logrepl.schemaDrift.policy: halt` (the default), any change to a captured
+    table's columns stops the source with `postgres.schema_drift.halt` before the
+    first change in the new shape is delivered; with `evolve`, a narrowing change
+    (a dropped or retyped column) does. Nothing is written for that change: no
+    record reaches any destination, and the last saved position stays before it.
+
+    A restart does not approve the change. Conduit restarts a failed pipeline on its
+    own, and that restart, or one by an operator, reaches the same change and halts
+    again, so the pipeline keeps failing with the same error. To accept the new
+    shape, copy the `<schema.table>@<schema hash>` entry from the error into
+    `logrepl.schemaDrift.approve` (comma-separated, one entry per table) and restart
+    the pipeline. The entry names that one shape, so leaving it in place does not
+    accept a later change. To reject the change instead, revert the DDL; the
+    pipeline then resumes with the old shape.
+
+    Before v0.27.0 the source emitted a drift marker (below) and treated any
+    restart, including Conduit's automatic one a few seconds later, as approval
+    (#524). Every destination other than this connector's wrote the marker as a
+    record with no key and no payload.
+
     ### Schema-drift markers
 
-    When the Postgres source halts on schema drift it emits a drift marker: a create
-    record with no key and no payload, with the metadata `postgres.schema.drift=true`.
-    The destination skips and acknowledges a marker without writing a row, but only
+    Versions before v0.27.0 emitted a drift marker when the source halted on schema
+    drift: a create record with no key and no payload, with the metadata
+    `postgres.schema.drift=true`. The source no longer emits one, but a marker
+    written by an older version can still reach this destination, and the destination
+    skips and acknowledges a marker without writing a row, but only
     when the record's position proves the Postgres source produced it as a marker for
     the table named in `postgres.schema.drift.table`. The metadata alone is not proof,
     because any processor or upstream system can set it.
@@ -1693,13 +1716,24 @@ specification:
         type: string
         default: conduitpub
         validations: []
+      - name: logrepl.schemaDrift.approve
+        description: |-
+          LogreplSchemaDriftApprove lists the table shapes accepted after a
+          schema-drift halt, as "<schema.table>@<schema hash>" entries separated
+          by commas. Copy the entry from the postgres.schema_drift.halt error. An
+          entry accepts exactly that shape of that table, so leaving it in place
+          does not accept a later change. A restart alone never approves a halt.
+        type: string
+        default: ""
+        validations: []
       - name: logrepl.schemaDrift.policy
         description: |-
           LogreplSchemaDriftPolicy determines how the connector handles schema
           drift (a DDL that changes a table's shape during CDC; DBZ-3 B1):
-            - "halt" (default): emit a drift marker record, checkpoint before it,
-              and stop with a terminal error until the pipeline is restarted to
-              approve the change.
+            - "halt" (default): stop with the error postgres.schema_drift.halt
+              before the first change in the new shape is delivered. Nothing is
+              written for it, and a restart halts again until the shape is listed
+              in logrepl.schemaDrift.approve or the DDL is reverted.
             - "evolve": accept additive changes silently; incompatible (narrowing)
               changes still halt.
           "dlq" is reserved for a future version and rejected at validation.

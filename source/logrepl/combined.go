@@ -88,6 +88,8 @@ type Config struct {
 	// Zero means the snapshot package default (50000).
 	SnapshotFetchSize int
 	SchemaDriftPolicy SchemaDriftPolicy
+	// SchemaDriftApprovals is logrepl.schemaDrift.approve (#524). See CDCConfig.
+	SchemaDriftApprovals map[string]string
 	// AllowWALGap accepts the data loss of resuming from a saved position on a
 	// replication slot that no longer exists (see checkSlotCoversPosition).
 	AllowWALGap bool
@@ -393,6 +395,7 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		// and every subsequent CDC restart.
 		StartPosition:        pos,
 		SchemaDriftPolicy:    c.conf.SchemaDriftPolicy,
+		SchemaDriftApprovals: c.conf.SchemaDriftApprovals,
 		Import:               c.conf.Import,
 		AllowWALGap:          c.conf.AllowWALGap,
 		AllowTruncateSkip:    c.conf.AllowTruncateSkip,

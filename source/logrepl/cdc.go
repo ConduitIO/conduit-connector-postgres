@@ -59,6 +59,10 @@ type CDCConfig struct {
 	// SchemaDriftPolicy is what the connector does on schema drift (halt by
 	// default). Validated via ParseSchemaDriftPolicy in Config.Validate.
 	SchemaDriftPolicy SchemaDriftPolicy
+	// SchemaDriftApprovals is logrepl.schemaDrift.approve, parsed by
+	// ParseSchemaDriftApprovals: table -> the one shape hash accepted for it
+	// when its drift would halt (#524).
+	SchemaDriftApprovals map[string]string
 	// JSON is what to do with json text that is not valid UTF-8 (nil: the
 	// default, base64). The source shares it with the snapshot.
 	JSON *types.JSONPolicy
@@ -1058,6 +1062,7 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	handler.SetJSONPolicy(c.JSON)
 	handler.SetTableNamespaces(namespaces)
 	handler.allowTruncateSkip = c.AllowTruncateSkip
+	handler.driftApprovals = c.SchemaDriftApprovals
 	if c.Debezium != nil {
 		// Gated: the default mode builds records from pgx values and opens
 		// no catalog connection.

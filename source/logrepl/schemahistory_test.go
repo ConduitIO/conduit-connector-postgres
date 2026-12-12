@@ -64,7 +64,8 @@ func relate(ctx context.Context, t *testing.T, h *CDCHandler, r *pglogrepl.Relat
 	if _, err := h.Handle(ctx, r, 0); err != nil {
 		t.Fatalf("handle relation message: %v", err)
 	}
-	return h.decideDriftOnDelivery(ctx, r.RelationID, lsn)
+	kind, err := h.decideDriftOnDelivery(ctx, r.RelationID, lsn)
+	return kind, err != nil
 }
 
 var (
@@ -138,11 +139,13 @@ func Test_HandleRelation_InProcessDrift(t *testing.T) {
 	is.Equal(h.basePosition.SchemaHistory["public.users"], []position.SchemaVersion{{ColumnSetHash: v1}}) // undecided: live history stays v1
 	is.True(!h.driftMarkerPending())
 
-	kind, marker := h.decideDriftOnDelivery(ctx, 1, 200)
+	kind, haltErr := h.decideDriftOnDelivery(ctx, 1, 200)
 	is.Equal(kind, driftInProcess)
-	is.True(marker)
-	// Committed with the marker: the entry is replaced, not appended to.
-	is.Equal(h.basePosition.SchemaHistory["public.users"], []position.SchemaVersion{{ColumnSetHash: v2}})
+	is.True(haltErr != nil)
+	// #524: an unapproved halt commits nothing; the history keeps v1, so a
+	// restart halts again.
+	is.Equal(h.basePosition.SchemaHistory["public.users"], []position.SchemaVersion{{ColumnSetHash: v1}})
+	_ = v2
 }
 
 // Test_HandleRelation_DriftAcrossRestart is the whole point of this change.
