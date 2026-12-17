@@ -184,7 +184,7 @@ Four additive, `omitempty` fields on `Position`:
 
 ```json
 "key_columns":         {"orders": ["id"], "work_order_parts": ["part_id", "work_order_id"]},
-"pk_constraints":      {"work_order_parts": 16454},
+"pk_constraints":      {"orders": 16410, "work_order_parts": 16454},
 "composite_snapshots": {"work_order_parts": {"last_read": [4, 17], "snapshot_end": [900, 3]}}
 ```
 
@@ -195,14 +195,15 @@ Four additive, `omitempty` fields on `Position`:
   `schema_history`'s one entry per table (#482); the ack scanner learns the key so acks stay on
   the fast path. v0.26.0 ignores it (plain `json.Unmarshal`, `position.go:69-76`).
 - `pk_constraints` is the OID of the primary key **constraint** (`pg_constraint`, `contype =
-  'p'`) of every composite table, carried like `key_columns`. The columns say what the key is;
-  the OID says it is the same key object. A PK dropped and re-added, even with identical
-  columns, gets a new constraint OID, and a `REINDEX CONCURRENTLY` keeps it (verified,
-  premise 10), so the OID, unlike the index OID, does not change on routine maintenance. It
-  closes the change-and-revert window of section 7, including while the pipeline is stopped.
-  Single-column tables are not stamped with it: the window needs two rows that collide on the
-  old key, which a single-column PK change reverted does not make more likely than today, and
-  their position bytes stay small.
+  'p'`) of **every** captured table, single-column included (one integer per table), carried
+  like `key_columns` and decoded as `uint32`. The columns say what the key is; the OID says it
+  is the same key object. A PK dropped and re-added, even with identical columns, gets a new
+  constraint OID, and a `REINDEX CONCURRENTLY` keeps it (verified, premise 10), so the OID,
+  unlike the index OID, does not change on routine maintenance. It closes the change-and-revert
+  window of section 7 for every table, including while the pipeline is stopped. A dump and
+  restore into another cluster changes every OID; the slot does not survive it either, and the
+  slot-identity refusal (`20261021-slot-identity.md`) fires first, so that false positive is
+  pre-empted.
 - `composite_snapshots` exists while the snapshot of a composite table runs, like `snapshots`.
   Its arrays are in `key_columns` order and have that length (`// guard: composite-entry-arity`).
   They are decoded into `[]int64`, never `[]any`, which would pass through `float64` and lose
@@ -224,7 +225,8 @@ On `Open`, for every captured table, with the catalog's key columns and the posi
 | --- | --- |
 | a stamp equal to the catalog's columns (same names, same order) | resume |
 | a stamp that differs (a column added, dropped, reordered, or single to composite or back) | refuse `postgres.source.primary_key_changed` |
-| a composite table whose `pk_constraints` entry differs from the catalog's constraint OID (columns equal: the PK was dropped and re-added, or changed and reverted, while stopped) | refuse `postgres.source.primary_key_changed`; dropping and re-adding an identical PK is a false positive that fails closed with the same fix |
+| a `pk_constraints` entry that differs from the catalog's constraint OID (columns equal: the PK was dropped and re-added, or changed and reverted, while stopped), any table | refuse `postgres.source.primary_key_changed`; dropping and re-adding an identical PK is a false positive that fails closed with the same fix |
+| columns stamped, no `pk_constraints` entry (a position of version 6 or below, or one v0.26.0 rewrote) | adopt the current OID and stamp it. Not silent: the stamped columns, when there are any, still match the catalog, and a v6 position has none, so this is exactly what v0.26.0 did |
 | no stamp, the position is the empty start position | adopt |
 | no stamp, the position is version 7 and stamps other tables | the table is new to the run: adopt (see Upgrade: for a CDC position nothing is snapshotted, as for any table added today) |
 | no stamp, the position is version 6 or earlier and not empty, the table is single-column | adopt (what v0.26.0 does) |
@@ -268,22 +270,25 @@ change `(a,c)` to `(a,b)` under a covering index re-sends the same flags), and u
 column is flagged. The flag check (`// guard: relation-key-flags-match`) stays because, under
 `d`, it is point-in-time (it comes from the WAL) where the catalog read is "as of now".
 
-The catalog read also compares the PK **constraint OID** with the stamped one
-(`pk_constraints`), at Open and on every Relation message, and a mismatch is
-`primary_key_changed` too (`// guard: relation-pk-oid-matches`). That closes the window a
-columns-only read leaves: a PK changed and changed back gets a new constraint OID, so the
-re-read sees it is not the key the run started with, whichever replica identity is in use
-(verified under `d`, `i` and `f`: the Relation message is re-sent on each PK change, and the
-re-read runs on each). The loss it prevents: PK `(a,b)` to `(a,c)`, a row colliding with row Y
-on `(a,b)` is inserted (the destination's upsert overwrites Y), then deleted (the destination
+The catalog read compares the columns and the PK **constraint OID** with the run's
+(`pk_constraints`), at Open and on the Relation message of **every** captured table, single-column
+included, and a mismatch is `primary_key_changed` (`// guard: relation-pk-oid-matches`). That
+closes the window a columns-only read leaves: a PK changed and changed back gets a new constraint
+OID, so the re-read sees it is not the key the run started with, whichever replica identity is in
+use (verified under `d`, `i` and `f`: the Relation message is re-sent on each PK change, and the
+re-read runs on each). The loss it prevents: PK `(a,b)` to `(a,c)`, a row colliding with row Y on
+`(a,b)` is inserted (the destination's upsert overwrites Y), then deleted (the destination
 deletes Y's key), then the PK goes back to `(a,b)`; Y would be in the source and gone from the
 destination. It also catches the same sequence while the pipeline is stopped, which a
 columns-only stamp misses, because the WAL replay re-sends the intermediate rows and the catalog
 looks unchanged. The false positive: dropping and re-adding an identical PK halts with the
 `primary_key_changed` fix (re-snapshot), which is safe.
 
-The single-column path does not run this check, so existing pipelines see no new halt while
-they run (they are refused at the next Open, section 6).
+For a single-column table this is a new halt for existing pipelines: a PK that changes while the
+pipeline runs (`(id)` to `(id, ver)`, say) stopped nothing before and the stream kept keying on
+`id`. It is the same invariant (3 and 6) and the same code, so it is not left to composite
+tables; it halts before any record under the new shape is emitted. The identity-flag
+cross-check stays composite-only.
 
 ### 8. Key-changing UPDATE (Open question 1)
 
@@ -342,7 +347,7 @@ read by CDC but refused by the snapshot.
 | PK columns added, dropped or reordered between runs | Open refuses (`primary_key_changed`, section 6), for single and composite tables. Reordered counts: the order is the pagination order. |
 | Single-column PK becomes composite between runs | Open refuses: the position's stamp is the old single column (version 7), or the table is composite with no stamp in a version 6 position (section 6). v0.26.0 refused it at Open too. |
 | PK changed between Open's catalog read and the snapshot's first read | Open reads the catalog on a pool connection; the worker takes its lock later. The window is harmless: the snapshot reads the rows of the exported snapshot of the slot's consistent point (first run) or under the stored end (resume), whatever key they are paged by, and a PK change after the slot's creation reaches the CDC check of section 7 as a Relation message. |
-| PK changed while CDC runs | Section 7: catalog re-read on every Relation message of a composite table, flags as a cross-check, and the PK constraint OID closes the change-and-revert window. |
+| PK changed while CDC runs | Section 7: catalog re-read (columns and constraint OID) on every Relation message of every table, flags as a cross-check for composite tables; the constraint OID closes the change-and-revert window. |
 | Replica identity not covering all key columns | Open refuses (`excludes_key`, section 3). Changed while running: `requireDeleteKey` refuses the delete (section 2). Verified: a `USING INDEX` on one of the key columns delivers a delete with that column only. |
 | An UPDATE that changes a key column | Detected by value comparison (section 8). Composite table: fail closed by default (`key_change_unsupported`), swappable by Open question 1. Single-column table: unchanged, #386 as documented. |
 | Mixed single and composite tables in one source | Per-table `[]string`; each table follows its row of the section 6 table. One composite table does not change the shape of another table's records. |
@@ -493,7 +498,10 @@ Integration (repo compose, own project and port, as `external-state.yml` does):
   index at Open and mid-run, PK changed between runs (add, drop, reorder, single to composite),
   PK changed while CDC runs under `d`, `i` with a covering index (the case the flags miss) and
   `f`, a PK changed and reverted (new constraint OID, same columns) while running under `i`
-  and `f` and while stopped, a `REINDEX CONCURRENTLY` that must not halt, unstamped composite table on a v6 position, key-changing UPDATE (and the non-changing
+  and `f` and while stopped, a `REINDEX CONCURRENTLY` that must not halt, and on a
+  **single-column** table: (a) the PK goes `(id)` to `(id, ver)` while running and halts before
+  any record under the new shape is emitted, (b) `(id)` to composite and back to `(id)`, while
+  running and while stopped, (c) the PK dropped and re-added with the same column, unstamped composite table on a v6 position, key-changing UPDATE (and the non-changing
   updates that must not halt, under `d`, `i` and `f`).
 
 Chaos (`test/chaos`, SIGKILL, race, x3 as the required job does): kill mid-batch, between
