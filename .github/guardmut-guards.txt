@@ -23,6 +23,12 @@ destination-old-key-delete
 destination-old-key-invalid
 destination-old-key-mismatch
 destination-old-key-type
+drift-marker-position-case-variant
+drift-marker-position-change-key
+drift-marker-position-lsn
+drift-marker-position-table
+drift-marker-position-type
+drift-marker-unproven-refused
 float-digits-pinned
 import-delivery-unconfirmed-refused
 key-change-deferrable-pk

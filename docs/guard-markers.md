@@ -77,6 +77,14 @@ takes a scalar float only when it is whole and in range (`destination-float-to-i
 times below a microsecond for timestamp, timestamptz and time columns (`destination-exact-codec-check`). Each is
 killed by a unit test, and by an integration test that writes in all five exec modes.
 
+## Drift markers at the destination (#418)
+
+Six guards in `destination.go` keep a record from being acknowledged unwritten as a schema-drift marker unless the source's position proves it
+is one: the refusal of a marker-shaped record without proof (`drift-marker-unproven-refused`, in `driftMarkerDisposition`) and the
+five checks of `hasMarkerPosition` (`drift-marker-position-case-variant`, `-type`, `-lsn`, `-change-key`, `-table`). All are killed by a case of
+`TestDestination_UnverifiedDriftMarkerIsRefused`. Three cases were added with the markers, because the existing ones were refused by an
+earlier check and left those guards surviving.
+
 ## TRUNCATE (#344)
 
 Two guards: the refusal of a TRUNCATE in `CDCHandler.Handle` (`logrepl-truncate-refused`, killed by

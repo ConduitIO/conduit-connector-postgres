@@ -1027,6 +1027,9 @@ func driftMarkerDisposition(rec opencdc.Record) (skip bool, added string, err er
 		}
 		return true, added, nil
 	}
+	// Invariant 3: a marker-shaped record whose position does not prove the
+	// source wrote it is neither written nor acknowledged.
+	// guard: drift-marker-unproven-refused tests=^TestDestination_UnverifiedDriftMarkerIsRefused$
 	if isDriftMarker(rec) {
 		// Marker-shaped, but not provably a marker: it cannot be written as a
 		// row (FM6) and must not be acked unwritten.
@@ -1066,6 +1069,7 @@ func hasMarkerPosition(rec opencdc.Record) bool {
 	}
 	for k := range raw {
 		for _, want := range known {
+			// guard: drift-marker-position-case-variant tests=^TestDestination_UnverifiedDriftMarkerIsRefused$
 			if k != want && strings.EqualFold(k, want) {
 				return false
 			}
@@ -1077,9 +1081,11 @@ func hasMarkerPosition(rec opencdc.Record) bool {
 		}
 	}
 	p, err := position.ParseSDKPosition(rec.Position)
+	// guard: drift-marker-position-type tests=^TestDestination_UnverifiedDriftMarkerIsRefused$
 	if err != nil || p.Type != position.TypeCDC || p.SchemaDriftMarker == "" {
 		return false
 	}
+	// guard: drift-marker-position-lsn tests=^TestDestination_UnverifiedDriftMarkerIsRefused$
 	if lsn, err := p.LSN(); err != nil || lsn == 0 {
 		return false
 	}
@@ -1088,10 +1094,15 @@ func hasMarkerPosition(rec opencdc.Record) bool {
 	}
 	_, hasSeq := raw["tx_seq"]
 	_, hasSeqM := raw["tx_seq_m"]
+	// guard: drift-marker-position-change-key tests=^TestDestination_UnverifiedDriftMarkerIsRefused$
 	if !hasSeq && !hasSeqM {
 		return false
 	}
-	return p.SchemaDriftMarker == rec.Metadata[logrepl.MetadataSchemaDriftTable]
+	// guard: drift-marker-position-table tests=^TestDestination_UnverifiedDriftMarkerIsRefused$
+	if p.SchemaDriftMarker != rec.Metadata[logrepl.MetadataSchemaDriftTable] {
+		return false
+	}
+	return true
 }
 
 // markerAdditions describes what a processor added to a proven marker, for

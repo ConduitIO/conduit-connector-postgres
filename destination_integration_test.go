@@ -662,8 +662,15 @@ func TestDestination_UnverifiedDriftMarkerIsRefused(t *testing.T) {
 	}
 	for name, pos := range map[string]opencdc.Position{
 		// conduit-connector-kafka's source position, as it writes it.
-		"foreign position (Kafka source)":       opencdc.Position(`{"GroupID":"conduit","Topic":"dbz.public.orders","Partition":0,"Offset":17}`),
-		"case-variant keys":                     opencdc.Position(`{"version":3,"TYPE":2,"last_lsn":"0/16B3748","tx_commit_lsn":"0/16B3747","tx_seq":1,"schema_drift_marker":"` + tableName + `"}`),
+		"foreign position (Kafka source)": opencdc.Position(`{"GroupID":"conduit","Topic":"dbz.public.orders","Partition":0,"Offset":17}`),
+		"case-variant keys":               opencdc.Position(`{"version":3,"TYPE":2,"last_lsn":"0/16B3748","tx_commit_lsn":"0/16B3747","tx_seq":1,"schema_drift_marker":"` + tableName + `"}`),
+		// A lower-case key and a case-variant copy of it: encoding/json would let the
+		// copy win, so the position is refused even though every required key is there.
+		"case-variant duplicate of a required key": opencdc.Position(`{"version":3,"type":2,"last_lsn":"0/16B3748","LAST_LSN":"0/16B3748","tx_commit_lsn":"0/16B3747","tx_seq":1,"schema_drift_marker":"` + tableName + `"}`),
+		// Every key of a marker position, but not the CDC type.
+		"snapshot type with every marker key": opencdc.Position(`{"version":3,"type":1,"last_lsn":"0/16B3748","tx_commit_lsn":"0/16B3747","tx_seq":1,"schema_drift_marker":"` + tableName + `"}`),
+		// Both LSNs and the marker, but no tx_seq or tx_seq_m.
+		"commit LSN without a change key":       opencdc.Position(`{"version":3,"type":2,"last_lsn":"0/16B3748","tx_commit_lsn":"0/16B3747","schema_drift_marker":"` + tableName + `"}`),
 		"no last_lsn":                           opencdc.Position(`{"version":3,"type":2,"tx_commit_lsn":"0/16B3747","tx_seq":1,"schema_drift_marker":"` + tableName + `"}`),
 		"unparseable last_lsn":                  opencdc.Position(`{"version":3,"type":2,"last_lsn":"nope","tx_commit_lsn":"0/16B3747","tx_seq":1,"schema_drift_marker":"` + tableName + `"}`),
 		"no change key":                         opencdc.Position(`{"version":3,"type":2,"last_lsn":"0/16B3748","schema_drift_marker":"` + tableName + `"}`),
