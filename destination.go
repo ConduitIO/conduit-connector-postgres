@@ -1394,7 +1394,18 @@ const keyTypeCheckSQL = `SELECT CASE WHEN (
 		FROM pg_attribute a
 		WHERE a.attrelid = $2::text::regclass AND a.attnum > 0 AND NOT a.attisdropped
 	) h ON h.col = w.col AND h.typ = ANY (w.types) AND h.base = ANY (w.bases)
-) = $3::int THEN 1 ELSE (SELECT 1 / count(*) FROM pg_class WHERE false) END`
+) = $3::int AND (SELECT count(*) FROM %s WHERE false) = 0 THEN 1 ELSE (SELECT 1 / count(*) FROM pg_class WHERE false) END`
+
+// keyTypeCheckQuery is keyTypeCheckSQL for a destination table (quoted). The
+// check reads only catalogs, which take no lock on the table; the reference to the
+// table in it (a scan that returns no row) takes ACCESS SHARE on it for the rest
+// of the transaction, so an ALTER of a key column waits for the batch to commit
+// instead of landing between the check and the delete. In the caching query modes
+// the schema guard at the end of the batch rolls such a batch back; in exec and
+// simple_protocol there is no guard, and this lock is what closes the window.
+func keyTypeCheckQuery(quotedTable string) string {
+	return fmt.Sprintf(keyTypeCheckSQL, quotedTable)
+}
 
 // planKeyTypeCheck queues keyTypeCheckSQL for the record's old key. Nothing is
 // read during planning: the comparison is made by the database in the batch.
@@ -1410,7 +1421,7 @@ func (d *Destination) planKeyTypeCheck(idx int, tableName string, check types.Ke
 		wants[i] = want{Col: c, Types: types.AllowedKeyTypes(check.Types[c]), Bases: types.AllowedKeyTypes(check.Bases[c])}
 	}
 	raw, _ := json.Marshal(wants) // slices of strings: it cannot fail
-	p.add(idx, tableName, keyTypeCheckSQL, []any{string(raw), quoteIdent(tableName), len(cols)}, nil)
+	p.add(idx, tableName, keyTypeCheckQuery(quoteIdent(tableName)), []any{string(raw), quoteIdent(tableName), len(cols)}, nil)
 	p.writes[len(p.writes)-1].keyTypeCheck = true
 }
 

@@ -378,6 +378,14 @@ catalog read made while the plan is built: it runs in the write's transaction, o
 `ensureConn` has just checked and `withConn` runs on a context pgx cannot watch, and it reads the
 column types as the batch will write them, so a type altered between planning and the batch, or a
 connection that was closed and replaced, are handled (`TestDestination_KeyChangeTypeCheckRunsInTheBatch`).
+The statement also scans the destination table (a scan that returns no row), which takes
+ACCESS SHARE on it for the rest of the transaction: the check itself reads only catalogs, so
+without it an `ALTER ... TYPE` of a key column could commit between the check and the delete in the
+`exec` and `simple_protocol` modes, which have no schema guard (the caching modes roll such a
+batch back at the guard). With it the ALTER waits for the batch to commit
+(`TestDestination_KeyTypeCheckHoldsTheTableLockUntilCommit`: the check runs in an open
+transaction, an ALTER from another connection fails on `lock_timeout`, and succeeds after the
+commit; it fails without the scan).
 A **domain** is compared by name *and* by its base type, resolved through any number of domains with
 its modifier (`KeyCheck.Bases`, read at the source and at the destination by a recursive query over
 `pg_type`): a destination domain of the source's name over `timestamp` is not the source's over

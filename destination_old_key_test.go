@@ -16,6 +16,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/types"
 	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/matryer/is"
 )
 
@@ -575,4 +577,58 @@ func TestDestination_KeyChangeTypeCheckRunsInTheBatch(t *testing.T) {
 		is.True(strings.Contains(err.Error(), ErrorCodeDestinationOldKeyTypeMismatch+": "))
 		is.Equal(rows(table), []string{"5.00", "7.00"}) // nothing deleted, nothing written
 	})
+}
+
+// The key type check holds ACCESS SHARE on the destination table until the batch
+// commits, so an ALTER of a key column cannot land between the check and the delete
+// in exec and simple_protocol modes, which have no schema guard. Deterministic:
+// the check runs in an open transaction, a second connection tries the ALTER with
+// a short lock_timeout and must fail on the lock, and succeeds after the commit.
+func TestDestination_KeyTypeCheckHoldsTheTableLockUntilCommit(t *testing.T) {
+	ctx := test.Context(t)
+	is := is.New(t)
+	admin := test.ConnectSimple(ctx, t, test.RegularConnString)
+	other := test.ConnectSimple(ctx, t, test.RegularConnString)
+	table := test.RandomIdentifier(t)
+	ckExecf(ctx, t, admin, "CREATE TABLE %s (id int PRIMARY KEY, v text)", table)
+	ckExecf(ctx, t, admin, "INSERT INTO %s VALUES (5, 'c')", table)
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
+
+	tx, err := admin.Begin(ctx)
+	is.NoErr(err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	want := `[{"col":"id","types":["integer","bigint"],"bases":["integer","bigint"]}]`
+	_, err = tx.Exec(ctx, keyTypeCheckQuery(quoteIdent(table)), want, quoteIdent(table), 1)
+	is.NoErr(err) // the check passes, and its transaction is still open
+
+	_, err = other.Exec(ctx, "SET lock_timeout = '300ms'")
+	is.NoErr(err)
+	_, err = other.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN id TYPE numeric(10,2)", table))
+	var pgErr *pgconn.PgError
+	is.True(errors.As(err, &pgErr))
+	is.Equal(pgErr.Code, "55P03") // lock_not_available: the ALTER waited for the batch's transaction
+
+	is.NoErr(tx.Commit(ctx))
+	_, err = other.Exec(ctx, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN id TYPE numeric(10,2)", table))
+	is.NoErr(err) // after the commit it goes through
+}
+
+// A key-change batch in exec and simple_protocol modes, which cache nothing and
+// have no schema guard, applies.
+func TestDestination_KeyChangeInExecModes(t *testing.T) {
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	for _, mode := range []string{"exec", "simple_protocol"} {
+		t.Run(mode, func(t *testing.T) {
+			is := is.New(t)
+			table := test.RandomIdentifier(t)
+			ckExecf(ctx, t, conn, "CREATE TABLE %s (id int PRIMARY KEY, v text)", table)
+			ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (5, 'c'), (7, 'd')", table)
+			t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
+			d := newRawDestinationURL(ctx, t, table, test.RegularConnString+"&default_query_exec_mode="+mode)
+			_, err := d.Write(ctx, []opencdc.Record{keyChangeRec(table, `{"id":"5"}`, opencdc.StructuredData{"id": 20}, "c")})
+			is.NoErr(err)
+			is.Equal(dstRows(ctx, t, conn, table, "id"), []string{"7", "20"})
+		})
+	}
 }
