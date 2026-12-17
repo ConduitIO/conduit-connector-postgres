@@ -118,11 +118,23 @@ func (h *CDCHandler) keyTypeCarried(ctx context.Context, oid uint32) bool {
 }
 
 // keyCheckOf is the value of types.MetadataKeyCheck for the new key: the text of
-// each key column as pgoutput sent it.
-func keyCheckOf(cols []string, text func(int) string) (string, error) {
+// each key column as pgoutput sent it, and its source type.
+func keyCheckOf(cols []string, text func(int) string, typeName func(int) string) (string, error) {
 	values := make(map[string]string, len(cols))
+	names := make(map[string]string, len(cols))
 	for i, c := range cols {
-		values[c] = text(i)
+		values[c], names[c] = text(i), typeName(i)
 	}
-	return types.NewKeyCheck(values).Encode()
+	return types.NewKeyCheck(values, names).Encode()
+}
+
+// keyTypeName is the source type of a key column as format_type writes it, which
+// is what the destination compares its own column's type with
+// (types.SameKeyType). Without a database (a unit test) it is the OID and
+// modifier.
+func (h *CDCHandler) keyTypeName(ctx context.Context, oid uint32, typmod int32) (string, error) {
+	if h.loadTypeName == nil {
+		return fmt.Sprintf("oid %d typmod %d", oid, typmod), nil
+	}
+	return h.loadTypeName(ctx, oid, typmod)
 }

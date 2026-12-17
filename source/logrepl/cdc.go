@@ -1073,6 +1073,11 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	}
 	handler.SetCompositeKeys(c.CompositeKeys, c.PKConstraints)
 	handler.deferrablePK = c.DeferrablePK
+	handler.loadTypeName = func(ctx context.Context, oid uint32, typmod int32) (string, error) {
+		var name string
+		err := pool.QueryRow(ctx, "SELECT format_type($1::oid, $2::int4)", oid, typmod).Scan(&name)
+		return name, err
+	}
 	handler.loadTypeKind = func(ctx context.Context, oid uint32) (typeKind, error) {
 		return readTypeKind(ctx, pool, oid)
 	}

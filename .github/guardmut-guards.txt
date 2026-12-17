@@ -22,6 +22,7 @@ destination-old-key-check-refuses
 destination-old-key-delete
 destination-old-key-invalid
 destination-old-key-mismatch
+destination-old-key-type
 float-digits-pinned
 import-delivery-unconfirmed-refused
 key-change-deferrable-pk

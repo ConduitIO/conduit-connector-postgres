@@ -68,6 +68,9 @@ type CDCHandler struct {
 	// only. typeKinds caches it.
 	loadTypeKind func(ctx context.Context, oid uint32) (typeKind, error)
 	typeKinds    map[uint32]typeKind
+	// loadTypeName writes a column type as format_type does ("timestamp with
+	// time zone", "numeric(10,2)"); nil without a database.
+	loadTypeName func(ctx context.Context, oid uint32, typmod int32) (string, error)
 	// keyErrs holds, by relation, the verdict of checkRelationKey that stops the
 	// source at the relation's next change.
 	keyErrs map[uint32]error
@@ -527,6 +530,14 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 				fmt.Sprintf("the new row has no value for the column %q (an unchanged TOASTed value, which only REPLICA IDENTITY FULL backfills)", rc.Name))
 		}
 	}
+	typeNames := make([]string, len(cols))
+	for n := range cols {
+		rc := rel.Columns[idx[n]]
+		if typeNames[n], err = h.keyTypeName(ctx, rc.DataType, rc.TypeModifier); err != nil {
+			return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
+				fmt.Sprintf("the type of the key column %q cannot be read: %v", cols[n], err))
+		}
+	}
 	check, err = keyCheckOf(cols, func(n int) string {
 		// The new tuple's text for the column; an unchanged TOASTed key column is
 		// read from the old tuple (it did not change).
@@ -535,7 +546,7 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 			col = msg.OldTuple.Columns[idx[n]]
 		}
 		return string(col.Data)
-	})
+	}, func(n int) string { return typeNames[n] })
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to encode the key check: %w", err)
 	}

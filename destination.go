@@ -884,7 +884,10 @@ func (d *Destination) execBatch(ctx context.Context, b *pgx.Batch, p *writePlan)
 		// Invariant 3: a key that is not the one the old key was emitted with
 		// rolls the whole batch back, and nothing was deleted.
 		// guard: destination-old-key-check-refuses tests=^TestDestination_KeyChangeCheckPerType$
-		if w.keyCheck && errors.As(firstErr, &pgErr) && pgErr.Code == "22012" {
+		// A data exception (class 22) of the check statement is the same refusal: a
+		// rewritten value that does not parse as the column's type (22P02, 22007), a
+		// text that does not fit it (22003, 22001), or the division by zero itself.
+		if w.keyCheck && errors.As(firstErr, &pgErr) && strings.HasPrefix(pgErr.Code, "22") {
 			return "", fmt.Errorf("%s: the update record %d for table %q has a Key that is not the key its %s was emitted with "+
 				"(the values differ from %s), as after a processor that rewrote the key. Nothing in the batch was written. "+
 				"A processor that changes the key must rewrite or drop both metadata fields",
@@ -1311,7 +1314,7 @@ const keyCheckSQL = "SELECT CASE WHEN EXISTS (SELECT 1 FROM json_populate_record
 // check's text parses to (in the database, keyCheckSQL, in the batch's
 // transaction before any delete). Anything else is
 // ErrorCodeDestinationOldKeyMismatch.
-func (d *Destination) verifyOldKey(idx int, r opencdc.Record, tableName string, p *writePlan) error {
+func (d *Destination) verifyOldKey(ctx context.Context, idx int, r opencdc.Record, tableName string, p *writePlan) error {
 	mismatch := func(why string) error {
 		return fmt.Errorf("%s: the update record's %s is not bound to its key: %s. "+
 			"A processor that changes the key must rewrite or drop the %s and %s metadata fields. "+
@@ -1330,6 +1333,9 @@ func (d *Destination) verifyOldKey(idx int, r opencdc.Record, tableName string, 
 	if err := check.VerifyColumns(key); err != nil {
 		return mismatch(err.Error())
 	}
+	if err := d.checkKeyTypes(ctx, tableName, check); err != nil {
+		return err
+	}
 	text, err := json.Marshal(check.New)
 	if err != nil {
 		return mismatch(err.Error())
@@ -1344,6 +1350,52 @@ func (d *Destination) verifyOldKey(idx int, r opencdc.Record, tableName string, 
 	}
 	p.add(idx, tableName, fmt.Sprintf(keyCheckSQL, quoteIdent(tableName), strings.Join(conds, " AND ")), args, nil)
 	p.writes[len(p.writes)-1].keyCheck = true
+	return nil
+}
+
+// ErrorCodeDestinationOldKeyTypeMismatch prefixes the error for an update whose
+// old key was made from columns of other types than the destination's: the text of
+// a timestamptz is not the same key in a timestamp column (the offset is dropped),
+// a timetz in a time column, a numeric(10,2) value rounds into numeric(10,0), a
+// bigint overflows an integer. The check and the delete would both read the text
+// through the destination column's input function and could agree on the wrong
+// row, so the record is refused (types.SameKeyType lists the exact equivalences).
+const ErrorCodeDestinationOldKeyTypeMismatch = "postgres.destination.old_key_type_mismatch"
+
+// checkKeyTypes refuses the record unless every key column of the destination
+// table has the source's type or an exactly equivalent one (types.SameKeyType).
+func (d *Destination) checkKeyTypes(ctx context.Context, tableName string, check types.KeyCheck) error {
+	cols := check.Columns()
+	rows, err := d.conn.Query(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a
+		WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY($2)`,
+		quoteIdent(tableName), cols)
+	if err != nil {
+		return fmt.Errorf("failed to read the key column types of table %q: %w", tableName, err)
+	}
+	have := make(map[string]string, len(cols))
+	for rows.Next() {
+		var col, typ string
+		if err := rows.Scan(&col, &typ); err != nil {
+			rows.Close()
+			return fmt.Errorf("failed to read the key column types of table %q: %w", tableName, err)
+		}
+		have[col] = typ
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to read the key column types of table %q: %w", tableName, err)
+	}
+	for _, c := range cols {
+		// Invariant 3: a key column of another type is not matched by text.
+		// guard: destination-old-key-type tests=^TestDestination_KeyChangeCheckPerType$
+		if dst, ok := have[c]; !ok || !types.SameKeyType(check.Types[c], dst) {
+			return fmt.Errorf("%s: the key column %q of table %q is %q at the destination and the old key was made from %q, "+
+				"so its text does not name the same value (a timestamptz is not a timestamp, a timetz is not a time, numeric(10,2) is not numeric(10,0), "+
+				"bigint is not integer). Nothing was written. "+
+				"Fix: give the destination column the source's type, or drop the %s and %s metadata fields (the update is then written as a plain upsert, which leaves the row under its old key)",
+				ErrorCodeDestinationOldKeyTypeMismatch, c, tableName, have[c], check.Types[c], types.MetadataOldKey, types.MetadataKeyCheck)
+		}
+	}
 	return nil
 }
 
@@ -1369,7 +1421,7 @@ func (d *Destination) planOldKeyDelete(ctx context.Context, idx int, r opencdc.R
 	}
 	// Invariant 3: an old key that is not the record's own is not applied.
 	// guard: destination-old-key-mismatch tests=^TestDestination_KeyChange$
-	if err := d.verifyOldKey(idx, r, tableName, p); err != nil {
+	if err := d.verifyOldKey(ctx, idx, r, tableName, p); err != nil {
 		return err
 	}
 	del := r

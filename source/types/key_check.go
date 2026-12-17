@@ -42,11 +42,20 @@ const MetadataKeyCheck = "postgres.key.check"
 type KeyCheck struct {
 	// New is the text of each key column of the new key.
 	New map[string]string `json:"new"`
+	// Types is the source type of each key column, as format_type writes it
+	// ("timestamp with time zone", "numeric(10,2)", "integer"). The text of a
+	// value is only the same value in a column of the same type: timestamptz text
+	// loses its offset in a timestamp column, a timetz in a time column, and a
+	// numeric(10,2) value rounds into numeric(10,0), so the destination refuses a
+	// key change when its column's type is not the source's, or one of the exact
+	// equivalences (SameKeyType).
+	Types map[string]string `json:"types"`
 }
 
-// NewKeyCheck builds the check of a key from the text of its columns.
-func NewKeyCheck(text map[string]string) KeyCheck {
-	return KeyCheck{New: maps.Clone(text)}
+// NewKeyCheck builds the check of a key from the text and the source type of
+// its columns.
+func NewKeyCheck(text, typeNames map[string]string) KeyCheck {
+	return KeyCheck{New: maps.Clone(text), Types: maps.Clone(typeNames)}
 }
 
 // Encode returns the JSON of the check.
@@ -55,14 +64,29 @@ func (k KeyCheck) Encode() (string, error) {
 	return string(b), err
 }
 
-// ParseKeyCheck decodes the value of MetadataKeyCheck.
+// ParseKeyCheck decodes the value of MetadataKeyCheck. A JSON null for a text or
+// a type, a column without a type, and a check without columns are errors.
 func ParseKeyCheck(s string) (KeyCheck, error) {
-	var k KeyCheck
-	if err := json.Unmarshal([]byte(s), &k); err != nil {
+	var raw struct {
+		New   map[string]*string `json:"new"`
+		Types map[string]*string `json:"types"`
+	}
+	if err := json.Unmarshal([]byte(s), &raw); err != nil {
 		return KeyCheck{}, fmt.Errorf("not a key check: %w", err)
 	}
-	if len(k.New) == 0 {
+	if len(raw.New) == 0 {
 		return KeyCheck{}, errors.New("a key check names no columns")
+	}
+	k := KeyCheck{New: make(map[string]string, len(raw.New)), Types: make(map[string]string, len(raw.Types))}
+	for c, v := range raw.New {
+		t := raw.Types[c]
+		if v == nil || t == nil || *t == "" {
+			return KeyCheck{}, fmt.Errorf("the key column %q has no text or no type in the check", c)
+		}
+		k.New[c], k.Types[c] = *v, *t
+	}
+	if len(raw.Types) != len(raw.New) {
+		return KeyCheck{}, errors.New("the check's types and columns differ")
 	}
 	return k, nil
 }
@@ -85,4 +109,32 @@ func (k KeyCheck) VerifyColumns(key map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// SameKeyType reports whether a key value of the source type, written as text,
+// means exactly the same value in a destination column of the other type, so that
+// deleting by it removes the row it names and no other. Both are format_type
+// names. The types are the same, or the pair is one of these, each exact:
+//
+//   - smallint to integer or bigint, and integer to bigint: a widening, every
+//     value is the same number;
+//   - character varying(n) (or character varying) to text: no padding and no
+//     truncation, the string is the string.
+//
+// Everything else is not: timestamptz to timestamp drops the offset, timetz to
+// time too, numeric(10,2) to numeric(10,0) rounds, bigint to integer overflows,
+// text to character varying(n) can be cut, and character(n) pads.
+func SameKeyType(source, destination string) bool {
+	if source == destination {
+		return true
+	}
+	switch destination {
+	case "integer":
+		return source == "smallint"
+	case "bigint":
+		return source == "smallint" || source == "integer"
+	case "text":
+		return source == "character varying" || (len(source) > 18 && source[:18] == "character varying(")
+	}
+	return false
 }

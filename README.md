@@ -585,6 +585,12 @@ no destination setting.
   unchanged TOASTed column the new row lacks,
   [#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530); see "Update That
   Changes a Primary Key").
+  - **The destination's key column types** must be the source's, or an exact equivalent
+    (`smallint` into `integer` or `bigint`, `integer` into `bigint`, `character varying` into
+    `text`): the old key is text, and a `timestamptz` read into a `timestamp` column loses its
+    offset, a `timetz` into `time` too, `numeric(10,2)` rounds into `numeric(10,0)`, so the delete
+    could remove another row. The destination refuses the update with
+    `postgres.destination.old_key_type_mismatch` and writes nothing.
   - **Other destinations** ignore the two fields and keep the old row under its old key. Only
     the Postgres destination moves the row.
   - **Processors.** A processor that changes the key (a rename, a hash, a prefix, a cast, a time

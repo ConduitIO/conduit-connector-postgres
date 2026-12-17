@@ -53,20 +53,59 @@ func TestParseOldKey(t *testing.T) {
 
 func TestKeyCheck(t *testing.T) {
 	is := is.New(t)
-	kc := NewKeyCheck(map[string]string{"b": "x", "a": "5"})
+	kc := NewKeyCheck(map[string]string{"b": "x", "a": "5"}, map[string]string{"b": "text", "a": "integer"})
 	enc, err := kc.Encode()
 	is.NoErr(err)
 	got, err := ParseKeyCheck(enc)
 	is.NoErr(err)
 	is.Equal(got.Columns(), []string{"a", "b"})
+	is.Equal(got.Types["a"], "integer")
 
 	is.NoErr(got.VerifyColumns(map[string]any{"a": int32(5), "b": "x"}))
 	is.True(got.VerifyColumns(map[string]any{"a": 5, "uts": "x"}) != nil)       // a column renamed
 	is.True(got.VerifyColumns(map[string]any{"a": 5, "b": "x", "c": 1}) != nil) // a column added
 	is.True(got.VerifyColumns(map[string]any{"a": 5}) != nil)                   // a column dropped
 
-	_, err = ParseKeyCheck("")
-	is.True(err != nil)
-	_, err = ParseKeyCheck(`{"new":{}}`)
-	is.True(err != nil)
+	for _, bad := range []string{
+		"", "null", `{"new":{}}`, `{"new":{"a":"1"}}`, // no types
+		`{"new":{"a":null},"types":{"a":"integer"}}`,           // a null text
+		`{"new":{"a":"1"},"types":{"a":null}}`,                 // a null type
+		`{"new":{"a":"1"},"types":{"a":""}}`,                   // an empty type
+		`{"new":{"a":"1"},"types":{"a":"integer","b":"text"}}`, // a type for a column that is not there
+	} {
+		_, err := ParseKeyCheck(bad)
+		is.True(err != nil)
+	}
+}
+
+func TestSameKeyType(t *testing.T) {
+	for _, tc := range []struct {
+		source, destination string
+		same                bool
+	}{
+		{"integer", "integer", true},
+		{"timestamp with time zone", "timestamp with time zone", true},
+		{"numeric(10,2)", "numeric(10,2)", true},
+		{"smallint", "integer", true},
+		{"smallint", "bigint", true},
+		{"integer", "bigint", true},
+		{"character varying(10)", "text", true},
+		{"character varying", "text", true},
+		{"timestamp with time zone", "timestamp without time zone", false},
+		{"time with time zone", "time without time zone", false},
+		{"numeric(10,2)", "numeric(10,0)", false},
+		{"numeric(10,0)", "numeric(10,2)", false},
+		{"bigint", "integer", false},
+		{"integer", "smallint", false},
+		{"text", "character varying(5)", false},
+		{"text", "character varying", false},
+		{"character(3)", "text", false},
+		{"text", "character(3)", false},
+		{"integer", "numeric", false},
+		{"date", "timestamp without time zone", false},
+	} {
+		t.Run(tc.source+" to "+tc.destination, func(t *testing.T) {
+			is.New(t).Equal(SameKeyType(tc.source, tc.destination), tc.same)
+		})
+	}
 }

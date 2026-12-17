@@ -362,6 +362,27 @@ fields, which the README says, but a processor that does not is refused, not tru
 dead-letter-queue record out of order can delete a row that was later re-inserted under the old
 key, which is the replay's nature; the README says so.
 
+**The destination's column types must be the source's.** The check compares through the
+*destination* column's input function, and so does the delete, so they can agree on the wrong row
+when that type reads the source's text differently. Verified by the reviewer on Postgres 17.5: a
+`timestamptz` source key `2026-07-01 11:00:00+01` into a `timestamp` destination column drops the
+offset and the delete removed an unrelated row (`2026-07-01 11:00:00`), while the check, whose new
+key's offset is `+00` in winter, passed. The same holds for `timetz` into `time`, a `numeric(10,2)`
+value rounding into `numeric(10,0)`, and a `bigint` overflowing an `integer`. So `postgres.key.check`
+also carries each key column's source type, as `format_type` writes it (`"timestamp with time
+zone"`, `"numeric(10,2)"`; `types.KeyCheck.Types`, read through `pg_type` with the typmod), and the
+destination reads its own key columns' types from the catalog and refuses the key change with
+`postgres.destination.old_key_type_mismatch`, before anything is queued, unless each column's type
+is the source's or one of these exact equivalences (`types.SameKeyType`): `smallint` into `integer`
+or `bigint` and `integer` into `bigint` (a widening: every value is the same number), and
+`character varying(n)` or `character varying` into `text` (no padding and no cut: the string is the
+string). Not equivalent: `text` into `character varying(n)` (can be cut), `character(n)` in either
+direction (pads), a narrowing integer, any other pair. The type check closes the class. **`TimeZone`
+is not pinned to UTC on the replication session** (the reviewer proposed it as well): it would
+change how existing pipelines render `timestamptz` values (`Z` against `+05:30`), and with the type
+check it is not needed, because the old key's text is only ever compared in a column of the same
+type, where its offset is part of the value.
+
 **Destination.** `handleUpdate` reads `postgres.key.old` (`types.ParseOldKey`: a non-empty JSON
 object of strings; a number, `null`, an array or an empty object is an error), verifies the check,
 plans a `DELETE ... WHERE <old key>` and then the record's usual upsert. Both statements are in the
@@ -369,8 +390,10 @@ write's one `pgx.Batch`, one implicit transaction: a failure between them rolls 
 (`TestDestination_KeyChangeRollsBackAndReplays`) and a replay converges, since the delete of an
 absent key is a no-op and the upsert is idempotent. An update without the metadata is written
 exactly as before. An unreadable value refuses the record with
-`postgres.destination.old_key_invalid`. The three refusals are guarded
-(`destination-old-key-delete`, `-invalid`, `-mismatch`).
+`postgres.destination.old_key_invalid`. The refusals are guarded
+(`destination-old-key-delete`, `-invalid`, `-mismatch`, `-type`, `-check-refuses`). A data exception
+(SQLSTATE class 22: a rewritten value that does not parse as the column's type, a text that does
+not fit it, the division by zero) of the check statement is reported as `old_key_mismatch` too.
 
 **An in-place `UPDATE ... SET <key and present columns> WHERE <old key>` instead of delete and
 insert** would keep an unchanged TOASTed value the new tuple does not send, and so would avoid
