@@ -291,7 +291,7 @@ func TestDestination_KeyChangeRollsBackAndReplays(t *testing.T) {
 // operation (a key-changing update carries its old key and its key check), the
 // batch boundaries are random, and a replay of the whole sequence from an empty
 // destination ends the same.
-func TestDestination_KeyChangeConvergesProperty(t *testing.T) {
+func TestDestination_KeyChangeConvergesProperty(t *testing.T) { //nolint:gocyclo // one generator, one case per operation
 	ctx := test.Context(t)
 	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
 	table, model := test.RandomIdentifier(t), test.RandomIdentifier(t)

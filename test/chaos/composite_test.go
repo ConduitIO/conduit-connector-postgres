@@ -194,10 +194,14 @@ func compositeKillScenario(t *testing.T, fetchSize int, park string, acked int) 
 	cp.sigkill(t)
 	first := ledgerKeys(t, ledgerPath)
 	is.True(len(first) >= acked)
-	is.Equal(first[:acked], want[:acked])
+	if acked > 0 {
+		is.Equal(first[:acked], want[:acked])
+	}
 
 	cp2 := spawn(2, len(want)-len(first), "")
-	cp2.waitForMarker(t, "RESUME ", 30*time.Second)
+	if len(first) > 0 { // with nothing acked there is no position to resume from
+		cp2.waitForMarker(t, "RESUME ", 30*time.Second)
+	}
 	cp2.waitForMarker(t, "DONE", 60*time.Second)
 	cp2.waitExit(t, 30*time.Second)
 

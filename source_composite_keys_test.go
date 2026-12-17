@@ -635,7 +635,7 @@ func TestSource_KeyChange_ConvergesToTheSource(t *testing.T) {
 			is.NoErr(err)
 			d := newKeyDestination(ctx, t, dst)
 
-			keyVals := func() (int, string) { return rng.Intn(6), string(rune('x' + rng.Intn(3))) }
+			keyVals := func() (int, string) { return rng.Intn(6), "xyz"[rng.Intn(3):][:1] }
 			insertCols := func(a int, b string) string {
 				return fmt.Sprintf("INSERT INTO %s (a, b, v) VALUES (%d, '%s', %d)", src, a, b, rng.Intn(1000))
 			}
