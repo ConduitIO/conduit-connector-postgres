@@ -67,7 +67,7 @@ func keyChangeRec(table string, oldKey string, key opencdc.StructuredData, v str
 			typeNames[c] = "integer"
 		}
 	}
-	check, err := types.NewKeyCheck(values, typeNames).Encode()
+	check, err := types.NewKeyCheck(values, typeNames, typeNames).Encode()
 	if err != nil {
 		panic(err)
 	}
@@ -416,11 +416,13 @@ func TestDestination_KeyChangeConvergesToTheModel(t *testing.T) { //nolint:gocyc
 func TestDestination_KeyChangeCheckPerType(t *testing.T) {
 	ctx := test.Context(t)
 	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
-	enum, domain := test.RandomIdentifier(t), test.RandomIdentifier(t)
+	enum, domain, domainTS := test.RandomIdentifier(t), test.RandomIdentifier(t), test.RandomIdentifier(t)
 	ckExecf(ctx, t, conn, "CREATE TYPE %s AS ENUM ('sad', 'ok', 'happy')", enum)
 	ckExecf(ctx, t, conn, "CREATE DOMAIN %s AS int", domain)
+	ckExecf(ctx, t, conn, "CREATE DOMAIN %s AS timestamp", domainTS)
 	t.Cleanup(func() {
 		_, _ = conn.Exec(context.Background(), "DROP DOMAIN IF EXISTS "+domain)
+		_, _ = conn.Exec(context.Background(), "DROP DOMAIN IF EXISTS "+domainTS)
 		_, _ = conn.Exec(context.Background(), "DROP TYPE IF EXISTS "+enum)
 	})
 
@@ -429,40 +431,43 @@ func TestDestination_KeyChangeCheckPerType(t *testing.T) {
 		good                        any
 		bad                         any    // the key after a processor rewrote it
 		src                         string // the source's type, when it is not the destination's
+		srcBase                     string // the base type the source's type resolves to, when it is a domain
 		typeRefused                 bool   // the types do not name the same value: refused whatever the Key
 	}{
-		{"int2", "int2", "1", "2", int64(2), int64(3), "", false},
-		{"int4", "int4", "1", "2", float64(2), float64(3), "", false}, // a JSON number
-		{"int8", "int8", "9223372036854775806", "9223372036854775807", "9223372036854775807", "9223372036854775805", "", false},
-		{"text", "text", "a b", "c d", "c d", "c e", "", false},
-		{"varchar", "varchar(10)", "a", "b", "b", "c", "", false},
-		{"bpchar", "char(3)", "abc", "abd", "abd", "abe", "", false},
-		{"uuid", "uuid", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333", "", false},
-		{"bool", "bool", "f", "t", true, false, "", false},
-		{"bytea", "bytea", `\x01`, `\x02`, []byte{2}, []byte{3}, "", false},
-		{"numeric", "numeric", "1.50", "2.50", "2.50", "3.50", "", false},
-		{"numeric as a number", "numeric", "1.50", "2.50", float64(2.5), float64(25), "", false}, // rescaled by a processor
-		{"date", "date", "2026-05-06", "2026-05-07", "2026-05-07", "2026-05-06", "", false},      // truncated back onto the neighbour
-		{"time", "time", "10:11:12.5", "11:11:12.5", "11:11:12.5", "10:11:12.5", "", false},
-		{"timetz", "timetz", "10:11:12.5+03", "11:11:12.5+03", "11:11:12.5+03", "11:11:12.5+04", "", false},
-		{"timestamp", "timestamp", "2026-05-06 10:00:00.5", "2026-05-07 10:00:00.5", "2026-05-07T10:00:00.5Z", "2026-05-07T11:00:00.5Z", "", false},
-		{"timestamptz", "timestamptz", "2026-05-06 15:30:00+05:30", "2026-05-07 01:00:00+00", time.Date(2026, 5, 7, 1, 0, 0, 0, time.UTC), time.Date(2026, 5, 7, 2, 0, 0, 0, time.UTC), "", false},
-		{"timestamptz as text", "timestamptz", "2026-05-06 15:30:00+05:30", "2026-05-07 01:00:00+00", "2026-05-07T06:30:00+05:30", "2026-05-07T01:00:00+05:30", "", false}, // the same instant, written in another zone
-		{"interval", "interval", "-1 days -02:00:00", "1 day", "1 day", "2 days", "", false},
-		{"enum", enum, "sad", "ok", "ok", "happy", "", false},
-		{"domain", domain, "1", "2", int64(2), int64(3), "", false},
+		{"int2", "int2", "1", "2", int64(2), int64(3), "", "", false},
+		{"int4", "int4", "1", "2", float64(2), float64(3), "", "", false}, // a JSON number
+		{"int8", "int8", "9223372036854775806", "9223372036854775807", "9223372036854775807", "9223372036854775805", "", "", false},
+		{"text", "text", "a b", "c d", "c d", "c e", "", "", false},
+		{"varchar", "varchar(10)", "a", "b", "b", "c", "", "", false},
+		{"bpchar", "char(3)", "abc", "abd", "abd", "abe", "", "", false},
+		{"uuid", "uuid", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333", "", "", false},
+		{"bool", "bool", "f", "t", true, false, "", "", false},
+		{"bytea", "bytea", `\x01`, `\x02`, []byte{2}, []byte{3}, "", "", false},
+		{"numeric", "numeric", "1.50", "2.50", "2.50", "3.50", "", "", false},
+		{"numeric as a number", "numeric", "1.50", "2.50", float64(2.5), float64(25), "", "", false}, // rescaled by a processor
+		{"date", "date", "2026-05-06", "2026-05-07", "2026-05-07", "2026-05-06", "", "", false},      // truncated back onto the neighbour
+		{"time", "time", "10:11:12.5", "11:11:12.5", "11:11:12.5", "10:11:12.5", "", "", false},
+		{"timetz", "timetz", "10:11:12.5+03", "11:11:12.5+03", "11:11:12.5+03", "11:11:12.5+04", "", "", false},
+		{"timestamp", "timestamp", "2026-05-06 10:00:00.5", "2026-05-07 10:00:00.5", "2026-05-07T10:00:00.5Z", "2026-05-07T11:00:00.5Z", "", "", false},
+		{"timestamptz", "timestamptz", "2026-05-06 15:30:00+05:30", "2026-05-07 01:00:00+00", time.Date(2026, 5, 7, 1, 0, 0, 0, time.UTC), time.Date(2026, 5, 7, 2, 0, 0, 0, time.UTC), "", "", false},
+		{"timestamptz as text", "timestamptz", "2026-05-06 15:30:00+05:30", "2026-05-07 01:00:00+00", "2026-05-07T06:30:00+05:30", "2026-05-07T01:00:00+05:30", "", "", false}, // the same instant, written in another zone
+		{"interval", "interval", "-1 days -02:00:00", "1 day", "1 day", "2 days", "", "", false},
+		{"enum", enum, "sad", "ok", "ok", "happy", "", "", false},
+		{"domain", domain, "1", "2", int64(2), int64(3), "", "integer", false},
+		// A destination domain of the source's name over another base type is another type.
+		{"same-named domain over timestamp for one over timestamptz", domainTS, "2026-07-01 11:00:00+01", "2026-01-15 10:00:00+00", time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC), nil, domainTS, "timestamp with time zone", true},
 		// Source and destination types differ.
-		{"timestamptz to timestamp", "timestamp", "2026-07-01 11:00:00+01", "2026-01-15 10:00:00+00", time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC), nil, "timestamp with time zone", true},
-		{"timetz to time", "time", "11:00:00+01", "10:00:00+00", "10:00:00", nil, "time with time zone", true},
-		{"numeric(10,2) to numeric(10,0)", "numeric(10,0)", "2.00", "3.00", "3", nil, "numeric(10,2)", true},
-		{"bigint to integer", "int4", "1", "2", int64(2), nil, "bigint", true},
-		{"text to varchar(n)", "varchar(5)", "a", "b", "b", nil, "text", true},
-		{"character(n) to text", "text", "abc", "abd", "abd", nil, "character(3)", true},
-		{"integer to smallint", "int2", "1", "2", int64(2), nil, "integer", true},
+		{"timestamptz to timestamp", "timestamp", "2026-07-01 11:00:00+01", "2026-01-15 10:00:00+00", time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC), nil, "timestamp with time zone", "", true},
+		{"timetz to time", "time", "11:00:00+01", "10:00:00+00", "10:00:00", nil, "time with time zone", "", true},
+		{"numeric(10,2) to numeric(10,0)", "numeric(10,0)", "2.00", "3.00", "3", nil, "numeric(10,2)", "", true},
+		{"bigint to integer", "int4", "1", "2", int64(2), nil, "bigint", "", true},
+		{"text to varchar(n)", "varchar(5)", "a", "b", "b", nil, "text", "", true},
+		{"character(n) to text", "text", "abc", "abd", "abd", nil, "character(3)", "", true},
+		{"integer to smallint", "int2", "1", "2", int64(2), nil, "integer", "", true},
 		// Exact equivalences.
-		{"smallint to bigint", "int8", "1", "2", int64(2), int64(3), "smallint", false},
-		{"integer to bigint", "int8", "1", "2", int64(2), int64(3), "integer", false},
-		{"varchar(n) to text", "text", "a", "b", "b", "c", "character varying(10)", false},
+		{"smallint to bigint", "int8", "1", "2", int64(2), int64(3), "smallint", "", false},
+		{"integer to bigint", "int8", "1", "2", int64(2), int64(3), "integer", "", false},
+		{"varchar(n) to text", "text", "a", "b", "b", "c", "character varying(10)", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			is := is.New(t)
@@ -488,7 +493,11 @@ func TestDestination_KeyChangeCheckPerType(t *testing.T) {
 			}
 			mk := func(key any) opencdc.Record {
 				r := keyChangeRec(table, oldKey, opencdc.StructuredData{"k": key}, "v")
-				check, err := types.NewKeyCheck(map[string]string{"k": tc.newText}, map[string]string{"k": srcType}).Encode()
+				srcBase := tc.srcBase
+				if srcBase == "" {
+					srcBase = srcType
+				}
+				check, err := types.NewKeyCheck(map[string]string{"k": tc.newText}, map[string]string{"k": srcType}, map[string]string{"k": srcBase}).Encode()
 				is.NoErr(err)
 				r.Metadata[types.MetadataKeyCheck] = check
 				return r
@@ -525,4 +534,45 @@ func TestDestination_KeyChangeCheckPerType(t *testing.T) {
 			is.Equal(rowsText(), []string{"v"})
 		})
 	}
+}
+
+// The key type check is a statement of the batch, not a read made while the plan
+// is built, so it runs on the batch's connection, in its transaction, after
+// ensureConn.
+func TestDestination_KeyChangeTypeCheckRunsInTheBatch(t *testing.T) {
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+
+	setup := func(t *testing.T, typ string) (string, *Destination) {
+		table := test.RandomIdentifier(t)
+		ckExecf(ctx, t, conn, "CREATE TABLE %s (id %s PRIMARY KEY, v text)", table, typ)
+		ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (5, 'c'), (7, 'd')", table)
+		t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
+		return table, newRawDestinationURL(ctx, t, table, test.RegularConnString)
+	}
+	rows := func(table string) []string { return dstRows(ctx, t, conn, table, "id") }
+
+	t.Run("a closed connection is replaced before a key-change batch", func(t *testing.T) {
+		is := is.New(t)
+		table, d := setup(t, "int")
+		is.NoErr(d.conn.Close(ctx)) // as pgx leaves it after an error it cannot recover from
+		_, err := d.Write(ctx, []opencdc.Record{keyChangeRec(table, `{"id":"5"}`, opencdc.StructuredData{"id": 20}, "c")})
+		is.NoErr(err)
+		is.Equal(d.stats.reconnects.Load(), uint64(1))
+		is.Equal(rows(table), []string{"7", "20"})
+	})
+
+	t.Run("a type changed after the plan was made is judged by the batch", func(t *testing.T) {
+		is := is.New(t)
+		table, d := setup(t, "int")
+		p, err := d.planWrites(ctx, []opencdc.Record{keyChangeRec(table, `{"id":"5"}`, opencdc.StructuredData{"id": 20}, "c")})
+		is.NoErr(err)
+		// The destination column becomes a type the source's integer may not be read
+		// into, between planning and the batch.
+		ckExecf(ctx, t, conn, "ALTER TABLE %s ALTER COLUMN id TYPE numeric(10,2)", table)
+		_, err = d.attemptWrite(ctx, p)
+		is.True(err != nil)
+		is.True(strings.Contains(err.Error(), ErrorCodeDestinationOldKeyTypeMismatch+": "))
+		is.Equal(rows(table), []string{"5.00", "7.00"}) // nothing deleted, nothing written
+	})
 }

@@ -51,12 +51,17 @@ type KeyCheck struct {
 	// key change when its column's type is not the source's, or one of the exact
 	// equivalences (SameKeyType).
 	Types map[string]string `json:"types"`
+	// Bases is the base type of each key column: the type itself for a built-in
+	// or an enum, the non-domain type a domain resolves to (through any number of
+	// domains, with its modifier) for a domain. A domain is only the same type at
+	// the destination when its base is, not by its name alone.
+	Bases map[string]string `json:"bases"`
 }
 
 // NewKeyCheck builds the check of a key from the text and the source type of
 // its columns.
-func NewKeyCheck(text, typeNames map[string]string) KeyCheck {
-	return KeyCheck{New: maps.Clone(text), Types: maps.Clone(typeNames)}
+func NewKeyCheck(text, typeNames, bases map[string]string) KeyCheck {
+	return KeyCheck{New: maps.Clone(text), Types: maps.Clone(typeNames), Bases: maps.Clone(bases)}
 }
 
 // Encode returns the JSON of the check.
@@ -71,6 +76,7 @@ func ParseKeyCheck(s string) (KeyCheck, error) {
 	var raw struct {
 		New   map[string]*string `json:"new"`
 		Types map[string]*string `json:"types"`
+		Bases map[string]*string `json:"bases"`
 	}
 	if err := json.Unmarshal([]byte(s), &raw); err != nil {
 		return KeyCheck{}, fmt.Errorf("not a key check: %w", err)
@@ -78,15 +84,15 @@ func ParseKeyCheck(s string) (KeyCheck, error) {
 	if len(raw.New) == 0 {
 		return KeyCheck{}, errors.New("a key check names no columns")
 	}
-	k := KeyCheck{New: make(map[string]string, len(raw.New)), Types: make(map[string]string, len(raw.Types))}
+	k := KeyCheck{New: make(map[string]string, len(raw.New)), Types: make(map[string]string, len(raw.Types)), Bases: make(map[string]string, len(raw.Bases))}
 	for c, v := range raw.New {
-		t := raw.Types[c]
-		if v == nil || t == nil || *t == "" {
-			return KeyCheck{}, fmt.Errorf("the key column %q has no text or no type in the check", c)
+		t, b := raw.Types[c], raw.Bases[c]
+		if v == nil || t == nil || *t == "" || b == nil || *b == "" {
+			return KeyCheck{}, fmt.Errorf("the key column %q has no text, type or base type in the check", c)
 		}
-		k.New[c], k.Types[c] = *v, *t
+		k.New[c], k.Types[c], k.Bases[c] = *v, *t, *b
 	}
-	if len(raw.Types) != len(raw.New) {
+	if len(raw.Types) != len(raw.New) || len(raw.Bases) != len(raw.New) {
 		return KeyCheck{}, errors.New("the check's types and columns differ")
 	}
 	return k, nil
@@ -112,10 +118,10 @@ func (k KeyCheck) VerifyColumns(key map[string]any) error {
 	return nil
 }
 
-// SameKeyType reports whether a key value of the source type, written as text,
-// means exactly the same value in a destination column of the other type, so that
-// deleting by it removes the row it names and no other. Both are format_type
-// names. The types are the same, or the pair is one of these, each exact:
+// AllowedKeyTypes returns the destination types (format_type names) in which a
+// key value of the source type, written as text, means exactly the same value, so
+// that deleting by it removes the row it names and no other: the type itself, and
+// these exact equivalences, each exact:
 //
 //   - smallint to integer or bigint, and integer to bigint: a widening, every
 //     value is the same number;
@@ -124,23 +130,28 @@ func (k KeyCheck) VerifyColumns(key map[string]any) error {
 //
 // Everything else is not: timestamptz to timestamp drops the offset, timetz to
 // time too, numeric(10,2) to numeric(10,0) rounds, bigint to integer overflows,
-// text to character varying(n) can be cut, and character(n) pads.
-func SameKeyType(source, destination string) bool {
-	if source == destination {
-		return true
+// text to character varying(n) can be cut, and character(n) pads. A domain is
+// only itself (by name) and, separately, its base type must be allowed: the
+// destination compares both (the key type check statement).
+func AllowedKeyTypes(source string) []string {
+	switch {
+	case source == typeSmallint:
+		return []string{typeSmallint, typeInteger, typeBigint}
+	case source == typeInteger:
+		return []string{typeInteger, typeBigint}
+	case source == typeVarchar || strings.HasPrefix(source, typeVarchar+"("):
+		return []string{source, typeText}
 	}
-	switch destination {
-	case typeInteger:
-		return source == typeSmallint
-	case typeBigint:
-		return source == typeSmallint || source == typeInteger
-	case typeText:
-		return source == typeVarchar || strings.HasPrefix(source, typeVarchar+"(")
-	}
-	return false
+	return []string{source}
 }
 
-// The format_type names SameKeyType compares.
+// SameKeyType reports whether a destination type is one of AllowedKeyTypes of
+// the source type.
+func SameKeyType(source, destination string) bool {
+	return slices.Contains(AllowedKeyTypes(source), destination)
+}
+
+// The format_type names AllowedKeyTypes compares.
 const (
 	typeSmallint = "smallint"
 	typeInteger  = "integer"

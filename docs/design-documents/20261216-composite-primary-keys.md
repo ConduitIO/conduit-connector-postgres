@@ -371,9 +371,17 @@ key's offset is `+00` in winter, passed. The same holds for `timetz` into `time`
 value rounding into `numeric(10,0)`, and a `bigint` overflowing an `integer`. So `postgres.key.check`
 also carries each key column's source type, as `format_type` writes it (`"timestamp with time
 zone"`, `"numeric(10,2)"`; `types.KeyCheck.Types`, read through `pg_type` with the typmod), and the
-destination reads its own key columns' types from the catalog and refuses the key change with
-`postgres.destination.old_key_type_mismatch`, before anything is queued, unless each column's type
-is the source's or one of these exact equivalences (`types.SameKeyType`): `smallint` into `integer`
+destination refuses the key change with `postgres.destination.old_key_type_mismatch`, before
+anything is deleted, unless each column's type is the source's or one of these exact equivalences
+(`types.AllowedKeyTypes`). The comparison is a statement of the batch (`keyTypeCheckSQL`), not a
+catalog read made while the plan is built: it runs in the write's transaction, on the connection
+`ensureConn` has just checked and `withConn` runs on a context pgx cannot watch, and it reads the
+column types as the batch will write them, so a type altered between planning and the batch, or a
+connection that was closed and replaced, are handled (`TestDestination_KeyChangeTypeCheckRunsInTheBatch`).
+A **domain** is compared by name *and* by its base type, resolved through any number of domains with
+its modifier (`KeyCheck.Bases`, read at the source and at the destination by a recursive query over
+`pg_type`): a destination domain of the source's name over `timestamp` is not the source's over
+`timestamptz`, and is refused. The equivalences: `smallint` into `integer`
 or `bigint` and `integer` into `bigint` (a widening: every value is the same number), and
 `character varying(n)` or `character varying` into `text` (no padding and no cut: the string is the
 string). Not equivalent: `text` into `character varying(n)` (can be cut), `character(n)` in either

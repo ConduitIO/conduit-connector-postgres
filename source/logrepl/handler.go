@@ -70,7 +70,10 @@ type CDCHandler struct {
 	typeKinds    map[uint32]typeKind
 	// loadTypeName writes a column type as format_type does ("timestamp with
 	// time zone", "numeric(10,2)"); nil without a database.
-	loadTypeName func(ctx context.Context, oid uint32, typmod int32) (string, error)
+	loadTypeName func(ctx context.Context, oid uint32, typmod int32) (keyTypeNames, error)
+	// typeNames caches loadTypeName by (type OID, modifier); a Relation message
+	// empties it, since a column's type may have been altered.
+	typeNames map[[2]int64]keyTypeNames
 	// keyErrs holds, by relation, the verdict of checkRelationKey that stops the
 	// source at the relation's next change.
 	keyErrs map[uint32]error
@@ -528,7 +531,7 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 		return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
 			fmt.Sprintf("the new row has no value for the column %q (an unchanged TOASTed value, which only REPLICA IDENTITY FULL backfills)", missing))
 	}
-	typeNames, err := h.keyTypeNames(ctx, rel, idx)
+	typeNames, err := h.keyTypeNamesOf(ctx, rel, idx)
 	if err != nil {
 		return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN, fmt.Sprintf("the type of a key column cannot be read: %v", err))
 	}
@@ -540,7 +543,7 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 			col = msg.OldTuple.Columns[idx[n]]
 		}
 		return string(col.Data)
-	}, func(n int) string { return typeNames[n] })
+	}, func(n int) keyTypeNames { return typeNames[n] })
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to encode the key check: %w", err)
 	}
@@ -559,8 +562,8 @@ func columnMissingFrom(rel *pglogrepl.RelationMessage, values map[string]any) st
 }
 
 // keyTypeNames is the source type of each key column (rel.Columns[idx[n]]).
-func (h *CDCHandler) keyTypeNames(ctx context.Context, rel *pglogrepl.RelationMessage, idx []int) ([]string, error) {
-	names := make([]string, len(idx))
+func (h *CDCHandler) keyTypeNamesOf(ctx context.Context, rel *pglogrepl.RelationMessage, idx []int) ([]keyTypeNames, error) {
+	names := make([]keyTypeNames, len(idx))
 	for n, i := range idx {
 		var err error
 		if names[n], err = h.keyTypeName(ctx, rel.Columns[i].DataType, rel.Columns[i].TypeModifier); err != nil {
@@ -733,6 +736,7 @@ func (h *CDCHandler) Handle(ctx context.Context, m pglogrepl.Message, lsn pglogr
 		} else {
 			delete(h.keyErrs, m.RelationID)
 		}
+		h.typeNames = nil // a column's type may have changed
 		h.handleRelation(m)
 		if h.dbz != nil {
 			h.dbz.Relation(m)

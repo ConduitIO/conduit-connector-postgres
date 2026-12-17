@@ -1073,10 +1073,16 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	}
 	handler.SetCompositeKeys(c.CompositeKeys, c.PKConstraints)
 	handler.deferrablePK = c.DeferrablePK
-	handler.loadTypeName = func(ctx context.Context, oid uint32, typmod int32) (string, error) {
-		var name string
-		err := pool.QueryRow(ctx, "SELECT format_type($1::oid, $2::int4)", oid, typmod).Scan(&name)
-		return name, err
+	handler.loadTypeName = func(ctx context.Context, oid uint32, typmod int32) (keyTypeNames, error) {
+		var n keyTypeNames
+		// The base is the type a domain resolves to, through any number of domains.
+		err := pool.QueryRow(ctx, `WITH RECURSIVE d(oid, md, depth) AS (
+				SELECT $1::oid, $2::int4, 0
+				UNION ALL
+				SELECT t.typbasetype, t.typtypmod, d.depth + 1 FROM d JOIN pg_type t ON t.oid = d.oid AND t.typtype = 'd')
+			SELECT format_type($1::oid, $2::int4), (SELECT format_type(oid, md) FROM d ORDER BY depth DESC LIMIT 1)`,
+			oid, typmod).Scan(&n.Name, &n.Base)
+		return n, err
 	}
 	handler.loadTypeKind = func(ctx context.Context, oid uint32) (typeKind, error) {
 		return readTypeKind(ctx, pool, oid)

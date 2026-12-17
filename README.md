@@ -587,7 +587,7 @@ no destination setting.
   Changes a Primary Key").
   - **The destination's key column types** must be the source's, or an exact equivalent
     (`smallint` into `integer` or `bigint`, `integer` into `bigint`, `character varying` into
-    `text`): the old key is text, and a `timestamptz` read into a `timestamp` column loses its
+    `text`; a domain needs the same name and the same base type): the old key is text, and a `timestamptz` read into a `timestamp` column loses its
     offset, a `timetz` into `time` too, `numeric(10,2)` rounds into `numeric(10,0)`, so the delete
     could remove another row. The destination refuses the update with
     `postgres.destination.old_key_type_mismatch` and writes nothing.

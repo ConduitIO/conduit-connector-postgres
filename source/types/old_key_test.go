@@ -53,13 +53,14 @@ func TestParseOldKey(t *testing.T) {
 
 func TestKeyCheck(t *testing.T) {
 	is := is.New(t)
-	kc := NewKeyCheck(map[string]string{"b": "x", "a": "5"}, map[string]string{"b": "text", "a": "integer"})
+	kc := NewKeyCheck(map[string]string{"b": "x", "a": "5"}, map[string]string{"b": "text", "a": "integer"}, map[string]string{"b": "text", "a": "integer"})
 	enc, err := kc.Encode()
 	is.NoErr(err)
 	got, err := ParseKeyCheck(enc)
 	is.NoErr(err)
 	is.Equal(got.Columns(), []string{"a", "b"})
 	is.Equal(got.Types["a"], "integer")
+	is.Equal(got.Bases["b"], "text")
 
 	is.NoErr(got.VerifyColumns(map[string]any{"a": int32(5), "b": "x"}))
 	is.True(got.VerifyColumns(map[string]any{"a": 5, "uts": "x"}) != nil)       // a column renamed
@@ -76,6 +77,15 @@ func TestKeyCheck(t *testing.T) {
 		_, err := ParseKeyCheck(bad)
 		is.True(err != nil)
 	}
+}
+
+func TestAllowedKeyTypes(t *testing.T) {
+	is := is.New(t)
+	is.Equal(AllowedKeyTypes("smallint"), []string{"smallint", "integer", "bigint"})
+	is.Equal(AllowedKeyTypes("integer"), []string{"integer", "bigint"})
+	is.Equal(AllowedKeyTypes("character varying(10)"), []string{"character varying(10)", "text"})
+	is.Equal(AllowedKeyTypes("timestamp with time zone"), []string{"timestamp with time zone"})
+	is.Equal(AllowedKeyTypes("mydomain"), []string{"mydomain"}) // a domain is itself; its base is compared separately
 }
 
 func TestSameKeyType(t *testing.T) {

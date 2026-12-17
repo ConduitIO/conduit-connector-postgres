@@ -119,22 +119,41 @@ func (h *CDCHandler) keyTypeCarried(ctx context.Context, oid uint32) bool {
 
 // keyCheckOf is the value of types.MetadataKeyCheck for the new key: the text of
 // each key column as pgoutput sent it, and its source type.
-func keyCheckOf(cols []string, text func(int) string, typeName func(int) string) (string, error) {
+func keyCheckOf(cols []string, text func(int) string, typeName func(int) keyTypeNames) (string, error) {
 	values := make(map[string]string, len(cols))
 	names := make(map[string]string, len(cols))
+	bases := make(map[string]string, len(cols))
 	for i, c := range cols {
-		values[c], names[c] = text(i), typeName(i)
+		n := typeName(i)
+		values[c], names[c], bases[c] = text(i), n.Name, n.Base
 	}
-	return types.NewKeyCheck(values, names).Encode()
+	return types.NewKeyCheck(values, names, bases).Encode()
 }
+
+// keyTypeNames is the source type of a key column and the base type it resolves
+// to (the same for anything that is not a domain), as format_type writes them.
+type keyTypeNames struct{ Name, Base string }
 
 // keyTypeName is the source type of a key column as format_type writes it, which
 // is what the destination compares its own column's type with
 // (types.SameKeyType). Without a database (a unit test) it is the OID and
 // modifier.
-func (h *CDCHandler) keyTypeName(ctx context.Context, oid uint32, typmod int32) (string, error) {
+func (h *CDCHandler) keyTypeName(ctx context.Context, oid uint32, typmod int32) (keyTypeNames, error) {
 	if h.loadTypeName == nil {
-		return fmt.Sprintf("oid %d typmod %d", oid, typmod), nil
+		n := fmt.Sprintf("oid %d typmod %d", oid, typmod)
+		return keyTypeNames{n, n}, nil
 	}
-	return h.loadTypeName(ctx, oid, typmod)
+	k := [2]int64{int64(oid), int64(typmod)}
+	if n, ok := h.typeNames[k]; ok {
+		return n, nil
+	}
+	n, err := h.loadTypeName(ctx, oid, typmod)
+	if err != nil {
+		return keyTypeNames{}, err
+	}
+	if h.typeNames == nil {
+		h.typeNames = make(map[[2]int64]keyTypeNames)
+	}
+	h.typeNames[k] = n
+	return n, nil
 }
