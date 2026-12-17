@@ -880,10 +880,10 @@ func (d *Destination) execBatch(ctx context.Context, b *pgx.Batch, p *writePlan)
 		return "", fmt.Errorf("failed to verify the schema of table %q: %w", p.tables[firstIdx-nWrites], scrubExecError(firstErr))
 	default:
 		w := p.writes[firstIdx]
+		var pgErr *pgconn.PgError
 		// Invariant 3: a key that is not the one the old key was emitted with
 		// rolls the whole batch back, and nothing was deleted.
 		// guard: destination-old-key-check-refuses tests=^TestDestination_KeyChangeCheckPerType$
-		var pgErr *pgconn.PgError
 		if w.keyCheck && errors.As(firstErr, &pgErr) && pgErr.Code == "22012" {
 			return "", fmt.Errorf("%s: the update record %d for table %q has a Key that is not the key its %s was emitted with "+
 				"(the values differ from %s), as after a processor that rewrote the key. Nothing in the batch was written. "+
