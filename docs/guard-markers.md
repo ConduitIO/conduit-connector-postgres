@@ -79,8 +79,9 @@ killed by a unit test, and by an integration test that writes in all five exec m
 
 ## Drift markers at the destination (#418)
 
-Six guards in `destination.go` keep a record from being acknowledged unwritten as a schema-drift marker unless the source's position proves it
-is one: the refusal of a marker-shaped record without proof (`drift-marker-unproven-refused`, in `driftMarkerDisposition`) and the
+Seven guards in `destination.go` keep a record from being acknowledged unwritten as a schema-drift marker unless the source's position proves it
+is one, and keep a proven marker that a processor added data to from being skipped (`drift-marker-modified-refused`, killed by
+`TestDestination_ModifiedDriftMarkerIsRefused`): the refusal of a marker-shaped record without proof (`drift-marker-unproven-refused`, in `driftMarkerDisposition`) and the
 five checks of `hasMarkerPosition` (`drift-marker-position-case-variant`, `-type`, `-lsn`, `-change-key`, `-table`). All are killed by a case of
 `TestDestination_UnverifiedDriftMarkerIsRefused`. Three cases were added with the markers, because the existing ones were refused by an
 earlier check and left those guards surviving.
