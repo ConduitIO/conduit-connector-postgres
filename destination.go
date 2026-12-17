@@ -1157,22 +1157,9 @@ func markerAdditions(rec opencdc.Record) string {
 	if rec.Operation != opencdc.OperationCreate {
 		parts = append(parts, "operation="+rec.Operation.String())
 	}
-	for name, d := range map[string]opencdc.Data{"key": rec.Key, "before": rec.Payload.Before, "after": rec.Payload.After} {
-		if isEmptyData(d) {
-			continue
-		}
-		if sd, ok := d.(opencdc.StructuredData); ok {
-			fields := make([]string, 0, len(sd))
-			for f := range sd {
-				fields = append(fields, f)
-			}
-			slices.Sort(fields)
-			parts = append(parts, name+"{"+strings.Join(fields, ",")+"}")
-		} else {
-			parts = append(parts, name+"(raw)")
-		}
+	if data := markerDataAdditions(rec); data != "" {
+		parts = append(parts, data)
 	}
-	slices.Sort(parts)
 	return rec.Metadata[logrepl.MetadataSchemaDriftTable] + ": " + strings.Join(parts, " ")
 }
 
