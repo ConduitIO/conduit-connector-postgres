@@ -1345,9 +1345,7 @@ func (d *Destination) verifyOldKey(idx int, r opencdc.Record, tableName string, 
 	}
 	// Invariant 3: a key column of another type is not matched by text.
 	// guard: destination-old-key-type tests=^TestDestination_KeyChangeCheckPerType$
-	if err := d.planKeyTypeCheck(idx, tableName, check, p); err != nil {
-		return err
-	}
+	d.planKeyTypeCheck(idx, tableName, check, p)
 	text, err := json.Marshal(check.New)
 	if err != nil {
 		return mismatch(err.Error())
@@ -1400,7 +1398,7 @@ const keyTypeCheckSQL = `SELECT CASE WHEN (
 
 // planKeyTypeCheck queues keyTypeCheckSQL for the record's old key. Nothing is
 // read during planning: the comparison is made by the database in the batch.
-func (d *Destination) planKeyTypeCheck(idx int, tableName string, check types.KeyCheck, p *writePlan) error {
+func (d *Destination) planKeyTypeCheck(idx int, tableName string, check types.KeyCheck, p *writePlan) {
 	type want struct {
 		Col   string   `json:"col"`
 		Types []string `json:"types"`
@@ -1411,13 +1409,9 @@ func (d *Destination) planKeyTypeCheck(idx int, tableName string, check types.Ke
 	for i, c := range cols {
 		wants[i] = want{Col: c, Types: types.AllowedKeyTypes(check.Types[c]), Bases: types.AllowedKeyTypes(check.Bases[c])}
 	}
-	raw, err := json.Marshal(wants)
-	if err != nil {
-		return err
-	}
+	raw, _ := json.Marshal(wants) // slices of strings: it cannot fail
 	p.add(idx, tableName, keyTypeCheckSQL, []any{string(raw), quoteIdent(tableName), len(cols)}, nil)
 	p.writes[len(p.writes)-1].keyTypeCheck = true
-	return nil
 }
 
 // planOldKeyDelete adds the delete of the row under the record's old key
