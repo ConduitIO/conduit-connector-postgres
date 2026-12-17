@@ -1363,12 +1363,12 @@ func (d *Destination) planOldKeyDelete(ctx context.Context, idx int, r opencdc.R
 			"Fix: send the old key as a JSON object of the key columns' values, or remove the metadata field",
 			ErrorCodeDestinationOldKeyInvalid, types.MetadataOldKey, err)
 	}
-	// Invariant 3: an old key that is not the record's own is not applied.
-	// guard: destination-old-key-mismatch tests=^TestDestination_KeyChange$
 	tableName, err := d.getTableName(r)
 	if err != nil {
 		return fmt.Errorf("failed to get table name for update: %w", err)
 	}
+	// Invariant 3: an old key that is not the record's own is not applied.
+	// guard: destination-old-key-mismatch tests=^TestDestination_KeyChange$
 	if err := d.verifyOldKey(idx, r, tableName, p); err != nil {
 		return err
 	}
