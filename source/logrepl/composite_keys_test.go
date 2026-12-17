@@ -371,6 +371,30 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 		})
 	}
 
+	// When the catalog cannot name the type, the reason names its OID and the
+	// update still stops (the type is not carried either way).
+	for name, hook := range map[string]func(context.Context, uint32, int32) (keyTypeNames, error){
+		"the type name lookup fails": func(context.Context, uint32, int32) (keyTypeNames, error) {
+			return keyTypeNames{}, errors.New("catalog unavailable")
+		},
+		"the type name is empty": func(context.Context, uint32, int32) (keyTypeNames, error) {
+			return keyTypeNames{}, nil
+		},
+	} {
+		t.Run("an unnamed type is reported by OID: "+name, func(t *testing.T) {
+			is := is.New(t)
+			h := newHandler()
+			h.loadTypeName = hook
+			r := &pglogrepl.RelationMessage{RelationName: "c", Columns: []*pglogrepl.RelationMessageColumn{
+				{Name: "a", Flags: 1, DataType: 700}, {Name: "b", Flags: 1, DataType: 25},
+			}}
+			_, _, err := h.oldKeyOf(context.Background(), r, &pglogrepl.UpdateMessage{OldTuple: tup("0.5", "q", "n"), NewTuple: tup("0.6", "q", "x")}, full, 10)
+			is.True(err != nil)
+			is.True(strings.HasPrefix(err.Error(), ErrorCodeKeyChangeUnsupported+": "))
+			is.True(strings.Contains(err.Error(), "has the type with OID 700,"))
+		})
+	}
+
 	t.Run("a single-column table is carried too", func(t *testing.T) {
 		is := is.New(t)
 		h := &CDCHandler{tableKeys: map[string]string{"c": "a"}}
