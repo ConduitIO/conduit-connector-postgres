@@ -521,22 +521,16 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 		}
 		old[c] = string(msg.OldTuple.Columns[i].Data)
 	}
-	for _, rc := range rel.Columns {
-		// Invariant 6: the delete of the old row and the insert of the new one
-		// must not lose an unchanged value the new tuple did not send.
-		// guard: key-change-toast-omitted tests=^TestCDCHandler_KeyChangeOldKey$
-		if _, present := newValues[rc.Name]; !present {
-			return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
-				fmt.Sprintf("the new row has no value for the column %q (an unchanged TOASTed value, which only REPLICA IDENTITY FULL backfills)", rc.Name))
-		}
+	// Invariant 6: the delete of the old row and the insert of the new one must
+	// not lose an unchanged value the new tuple did not send.
+	// guard: key-change-toast-omitted tests=^TestCDCHandler_KeyChangeOldKey$
+	if missing := columnMissingFrom(rel, newValues); missing != "" {
+		return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
+			fmt.Sprintf("the new row has no value for the column %q (an unchanged TOASTed value, which only REPLICA IDENTITY FULL backfills)", missing))
 	}
-	typeNames := make([]string, len(cols))
-	for n := range cols {
-		rc := rel.Columns[idx[n]]
-		if typeNames[n], err = h.keyTypeName(ctx, rc.DataType, rc.TypeModifier); err != nil {
-			return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
-				fmt.Sprintf("the type of the key column %q cannot be read: %v", cols[n], err))
-		}
+	typeNames, err := h.keyTypeNames(ctx, rel, idx)
+	if err != nil {
+		return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN, fmt.Sprintf("the type of a key column cannot be read: %v", err))
 	}
 	check, err = keyCheckOf(cols, func(n int) string {
 		// The new tuple's text for the column; an unchanged TOASTed key column is
@@ -551,6 +545,29 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 		return nil, "", fmt.Errorf("failed to encode the key check: %w", err)
 	}
 	return old, check, nil
+}
+
+// columnMissingFrom returns the first column of rel that values has no entry for,
+// or "".
+func columnMissingFrom(rel *pglogrepl.RelationMessage, values map[string]any) string {
+	for _, rc := range rel.Columns {
+		if _, present := values[rc.Name]; !present {
+			return rc.Name
+		}
+	}
+	return ""
+}
+
+// keyTypeNames is the source type of each key column (rel.Columns[idx[n]]).
+func (h *CDCHandler) keyTypeNames(ctx context.Context, rel *pglogrepl.RelationMessage, idx []int) ([]string, error) {
+	names := make([]string, len(idx))
+	for n, i := range idx {
+		var err error
+		if names[n], err = h.keyTypeName(ctx, rel.Columns[i].DataType, rel.Columns[i].TypeModifier); err != nil {
+			return nil, fmt.Errorf("column %q: %w", rel.Columns[i].Name, err)
+		}
+	}
+	return names, nil
 }
 
 // stopOnKeyChange stops the source with a code and says how to go on, because
