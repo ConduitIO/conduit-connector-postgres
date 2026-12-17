@@ -238,6 +238,7 @@ func (d *Destination) Open(ctx context.Context) error {
 	}
 	d.conn = conn
 	registerExactCodecs(conn.TypeMap())
+	registerRatCodecs(conn.TypeMap())
 
 	d.getTableName, err = d.config.TableFunction()
 	if err != nil {
@@ -500,6 +501,7 @@ func (d *Destination) ensureConn(ctx context.Context) error {
 	}
 	d.conn = conn
 	registerExactCodecs(conn.TypeMap())
+	registerRatCodecs(conn.TypeMap())
 	d.schemaFingerprint = nil
 	total := d.stats.reconnects.Add(1)
 	d.recoveryLog(ctx, "reconnect").
@@ -636,6 +638,9 @@ func (d *Destination) locateEncodeFailure(ctx context.Context, p *writePlan) (in
 				return 0, nil
 			}
 			descs[w.sql] = sd
+		}
+		if err := d.refusedDecimal(ctx, sd, w.args); err != nil {
+			return i, err
 		}
 		if err := eqb.Build(d.conn.TypeMap(), sd, w.args); err != nil {
 			return i, err
@@ -903,6 +908,9 @@ func (d *Destination) execBatch(ctx context.Context, b *pgx.Batch, p *writePlan)
 				"A processor that changes the key must rewrite or drop both metadata fields",
 				ErrorCodeDestinationOldKeyMismatch, w.record, w.table, types.MetadataOldKey, types.MetadataKeyCheck)
 		}
+		if err := unresolvedDecimalError(w, firstErr); err != nil {
+			return "", err
+		}
 		return "", fmt.Errorf("failed to execute query for record %d (table %q): %w", w.record, w.table, scrubExecError(firstErr))
 	}
 }
@@ -935,6 +943,10 @@ func withholdEncodeError(err error) error {
 	var vnr *ValueNotRepresentableError
 	if errors.As(err, &vnr) {
 		return &scrubbedExecError{msg: vnr.Error(), err: err}
+	}
+	var nct *NumericColumnTypeError
+	if errors.As(err, &nct) {
+		return &scrubbedExecError{msg: nct.Error(), err: err}
 	}
 	return &scrubbedExecError{msg: withheldEncodeMessage, err: err}
 }
@@ -1920,9 +1932,9 @@ func (d *Destination) structuredDataFormatter(data opencdc.Data) (opencdc.Struct
 func (d *Destination) formatValue(col string, val interface{}) interface{} {
 	switch v := val.(type) {
 	case *big.Rat:
-		return d.formatBigRat(v)
+		return ratArg{column: col, r: v}
 	case big.Rat:
-		return d.formatBigRat(&v)
+		return ratArg{column: col, r: &v}
 	case float64:
 		return floatArg{column: col, f: v, bits: 64}
 	case float32:
@@ -2033,17 +2045,6 @@ func (v floatArg) Value() (driver.Value, error) {
 		return float32(v.f), nil
 	}
 	return v.f, nil
-}
-
-// formatBigRat formats a big.Rat into a string that can be written into a
-// NUMERIC/DECIMAL column. The column's scale is intentionally not applied
-// here, Postgres applies the live column definition on assignment (see
-// internal.RatToDecimalString).
-func (d *Destination) formatBigRat(v *big.Rat) string {
-	if v == nil {
-		return ""
-	}
-	return internal.RatToDecimalString(v)
 }
 
 // interruptOnDone makes a blocked read or write on conn fail once ctx is done,
@@ -2217,3 +2218,22 @@ const ErrorCodeDestinationKeyColumnMissing = "postgres.destination.key_column_mi
 // ErrorCodeDestinationKeyValueNotScalar prefixes the error for a key value that
 // is a list or an object.
 const ErrorCodeDestinationKeyValueNotScalar = "postgres.destination.key_value_not_scalar"
+
+// unresolvedDecimalError is the error for a write that failed to encode a
+// decimal because its query exec mode (exec, simple_protocol) describes no
+// parameter types, so pgx has no plan for it (#540). It returns nil for any
+// other failure.
+func unresolvedDecimalError(w plannedWrite, firstErr error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(firstErr, &pgErr) || !strings.Contains(firstErr.Error(), "ratArg") {
+		return nil
+	}
+	for _, a := range w.args {
+		if ra, ok := a.(ratArg); ok {
+			nct := &NumericColumnTypeError{Column: ra.column}
+			return fmt.Errorf("failed to execute query for record %d (table %q): %w", w.record, w.table,
+				&scrubbedExecError{msg: nct.Error(), err: nct})
+		}
+	}
+	return nil
+}

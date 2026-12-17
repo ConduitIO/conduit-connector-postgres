@@ -92,6 +92,18 @@ specification:
       `default_query_exec_mode=exec` or `simple_protocol` the destination does not know the
       column type, so a time with a part below a microsecond is refused for every column,
       `json`, `jsonb` and `text` included. See "Keys, columns and acknowledgements" below.
+    - **`postgres.destination.numeric_column_type`** (destination): a decimal (`big.Rat`)
+      value written to a column whose type does not store a number as a number
+      (`boolean`, `date`, `timestamp`, `timestamptz`, `interval`, `bytea`, `money`,
+      `json`, `jsonb`, `bit`, `inet` and others), or whose type cannot be resolved.
+      Earlier versions stored it silently (`1` as `true`, `20261012` as a date). The
+      error names the column and its type, and nothing in the batch is written or
+      acknowledged. Fix: change the column to `numeric`, an integer, `real` or
+      `double precision` type (or `text`, `varchar`, `char` or `oid` for a value that
+      fits), or convert the field before the destination, for example with a
+      processor. With `default_query_exec_mode=exec` or `simple_protocol` no column
+      type is described, so every decimal is refused: use `describe_exec`. See
+      "Numeric columns" below.
 
     ## Source
 
@@ -1522,7 +1534,7 @@ specification:
 
     ### Numeric columns
 
-    Decimal values (`big.Rat`) are sent to Postgres as exact decimal strings, and
+    Decimal values (`big.Rat`) are sent to Postgres as exact decimals, and
     Postgres applies the column's precision and scale itself when it stores the
     value. The destination never reads or caches a column's scale, so an
     `ALTER TABLE ... ALTER COLUMN ... TYPE numeric(p,s)` takes effect on the next
@@ -1540,34 +1552,34 @@ specification:
     truncation never changes the result of the column's rounding. An unconstrained
     `numeric` column stores all 1001 digits.
 
-    The destination no longer checks that the target column is numeric. The general
-    rule: any column whose text input accepts the decimal string stores it.
-    Postgres converts the string, and the examples below were checked on
-    Postgres 17.5:
+    A decimal is bound by the type of the column it is written to, which the
+    destination takes from the statement's described parameter types. These
+    column types take it:
 
-    - `integer`, `smallint`, `bigint`: stored if the value is whole. A fractional
-      value is rejected, also on a destination that was already running when the
-      column was changed to an integer type (see "Column type changes on a running
-      pipeline").
-    - `real`, `float8`: stored as the nearest binary float.
-    - `money`: rounded to the locale's fraction digits (1/3 is stored as `$0.33`).
-    - `oid`: stored if the value is a whole number (7 is stored as `7`).
-    - `text`: stored as the decimal string. `varchar(n)` and `char(n)`: rejected
-      with 22001 if the string is longer than `n`.
-    - `boolean`: 1 is stored as `true` and 0 as `false`; other values are rejected.
-    - `date`: 20261012 is stored as `2026-10-12`.
-    - `timestamp`: 20261012 is stored as `2026-10-12 00:00:00`.
-    - `timestamptz`: 20261012 is stored as `2026-10-12 00:00:00+00` (session time
-      zone UTC).
-    - `interval`: 12345 is stored as `03:25:45`.
-    - `json`, `jsonb`: 1/4 is stored as the JSON number `0.25`.
-    - `bytea`: 5/2 is stored as `\x322e35`, the ASCII bytes of `2.5`.
-    - `bit(n)`: stored if the decimal string is exactly `n` binary digits (101 is
-      stored as `101` in a `bit(3)`).
-    - `time`, `inet`: rejected.
+    - `numeric`: stored with the column's precision and scale, as above.
+    - `smallint`, `integer`, `bigint`: only a whole number in range. A fraction is
+      refused with `postgres.destination.value_not_representable`, never truncated.
+    - `real`, `double precision`: only a value the float holds unchanged, which is
+      a value that reads back as the same decimal text (0.1 and 2.5 qualify, 1/3
+      and 16777217 in a `real` do not). Anything else is refused with
+      `postgres.destination.value_not_representable`.
+    - `text`, `varchar(n)`, `char(n)`: the exact decimal text. A decimal without a
+      finite expansion (1/3) is refused with
+      `postgres.destination.value_not_representable` instead of being truncated;
+      a value longer than `n` is rejected by Postgres.
+    - `oid`: a whole number from 0 to 4294967295.
 
-    Every accepted conversion to a non-numeric type is a silent coercion if the
-    schema maps a numeric field to the wrong column, so check the mapping.
+    Every other column type is refused with `postgres.destination.numeric_column_type`:
+    `boolean`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `bytea`,
+    `money`, `json`, `jsonb`, `bit`, `inet` and the rest. The error names the column
+    and its type, and nothing in the batch is written or acknowledged. Fix the
+    column's type, or convert the field before the destination, for example with a
+    processor. A decimal is also refused when the parameter type cannot be resolved:
+    with `default_query_exec_mode` set to `exec` or `simple_protocol` the server
+    describes no parameter types, so use `describe_exec` (the default). Until
+    v0.28.0 these were stored silently (`1` in a boolean column became `true`,
+    `20261012` in a date column became a date, `5/2` in a `bytea` column became the
+    bytes of `2.5`).
   version: v0.27.0
   author: Meroxa, Inc.
   source:

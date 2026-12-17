@@ -32,12 +32,19 @@ import (
 // search_path ("" leaves the server default).
 func openNumericDestination(ctx context.Context, t *testing.T, searchPath string) sdk.Destination {
 	t.Helper()
+	if searchPath != "" {
+		return openNumericDestinationWith(ctx, t, "&search_path="+searchPath)
+	}
+	return openNumericDestinationWith(ctx, t, "")
+}
+
+// openNumericDestinationWith opens a destination whose url is the test
+// connection string plus extra (connection parameters, starting with "&").
+func openNumericDestinationWith(ctx context.Context, t *testing.T, extra string) sdk.Destination {
+	t.Helper()
 	is := is.New(t)
 
-	url := test.RegularConnString
-	if searchPath != "" {
-		url += "&search_path=" + searchPath
-	}
+	url := test.RegularConnString + extra
 
 	d := NewDestination()
 	err := sdk.Util.ParseConfig(
