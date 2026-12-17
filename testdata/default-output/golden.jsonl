@@ -1,7 +1,7 @@
 {"after":{"active":true,"created_at":"2000-01-01T00:00:00.000001Z","email":"ew@example.com","id":10,"name":"Edsger","score":"9999999999/100","updated_at":"2000-01-01T00:00:00.000001Z"},"before":null,"key":{"id":10},"metadata":{"opencdc.collection":"customers"},"operation":"create"}
 {"after":{"active":true,"created_at":"2000-01-01T00:00:00.000001Z","email":null,"id":10,"name":"Edsger","score":"11/10","updated_at":"2000-01-01T00:00:00.000001Z"},"before":null,"key":{"id":10},"metadata":{"opencdc.collection":"customers"},"operation":"update"}
 {"after":null,"before":null,"key":{"id":3},"metadata":{"opencdc.collection":"customers"},"operation":"delete"}
-{"after":{"active":true,"created_at":"2000-01-01T00:00:00.000001Z","email":null,"id":11,"name":"Edsger","score":"11/10","updated_at":"2000-01-01T00:00:00.000001Z"},"before":null,"key":{"id":11},"metadata":{"opencdc.collection":"customers"},"operation":"update"}
+{"after":{"active":true,"created_at":"2000-01-01T00:00:00.000001Z","email":null,"id":11,"name":"Edsger","score":"11/10","updated_at":"2000-01-01T00:00:00.000001Z"},"before":null,"key":{"id":11},"metadata":{"opencdc.collection":"customers","postgres.key.old":"{\"id\":\"10\"}"},"operation":"update"}
 {"after":{"active":true,"created_at":"2024-01-01T00:00:00Z","email":"bl@example.com","id":20,"name":"Barbara","score":"0","updated_at":"2024-01-01T00:00:00Z"},"before":null,"key":{"id":20},"metadata":{"opencdc.collection":"customers"},"operation":"create"}
 {"after":{"active":true,"created_at":null,"email":null,"id":21,"name":"Ken","score":null,"updated_at":null},"before":null,"key":{"id":21},"metadata":{"opencdc.collection":"customers"},"operation":"create"}
 {"after":{"id":1,"qty":10,"val":"uno"},"before":{"id":1,"qty":1,"val":"one"},"key":{"id":1},"metadata":{"opencdc.collection":"full_ident"},"operation":"update"}
@@ -16,8 +16,8 @@
 {"after":null,"before":null,"key":{"id":4},"metadata":{"opencdc.collection":"types"},"operation":"delete"}
 {"after":{"counter":1,"id":1},"before":null,"key":{"id":1},"metadata":{"opencdc.collection":"toasty"},"operation":"update"}
 {"after":{"big_text":"small now","counter":2,"id":1},"before":null,"key":{"id":1},"metadata":{"opencdc.collection":"toasty"},"operation":"update"}
-{"after":{"id":"-1/4","val":"n"},"before":null,"key":{"id":"-1/4"},"metadata":{"opencdc.collection":"numkey"},"operation":"update"}
-{"after":{"at":"2024-01-01T00:00:00.5Z","id":"ffffffff-ffff-ffff-ffff-ffffffffffff","val":"u"},"before":null,"key":{"id":"ffffffff-ffff-ffff-ffff-ffffffffffff"},"metadata":{"opencdc.collection":"uuidkey"},"operation":"update"}
+{"after":{"id":"-1/4","val":"n"},"before":null,"key":{"id":"-1/4"},"metadata":{"opencdc.collection":"numkey","postgres.key.old":"{\"id\":\"1.50\"}"},"operation":"update"}
+{"after":{"at":"2024-01-01T00:00:00.5Z","id":"ffffffff-ffff-ffff-ffff-ffffffffffff","val":"u"},"before":null,"key":{"id":"ffffffff-ffff-ffff-ffff-ffffffffffff"},"metadata":{"opencdc.collection":"uuidkey","postgres.key.old":"{\"id\":\"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\"}"},"operation":"update"}
 {"after":{"id":1,"label":"keep","note":"n1b","qty":1},"before":null,"key":{"id":1},"metadata":{"opencdc.collection":"default_ident"},"operation":"update"}
 {"after":null,"before":null,"key":{"id":2},"metadata":{"opencdc.collection":"default_ident"},"operation":"delete"}
 {"after":{"active":true,"created_at":null,"email":"\b\f\r","id":30,"name":"tab\there\nnl\u0001\u001f \"q\" \\ / \u003c\u0026\u003e \u2028 😀 ","score":null,"updated_at":null},"before":null,"key":{"id":30},"metadata":{"opencdc.collection":"customers"},"operation":"create"}

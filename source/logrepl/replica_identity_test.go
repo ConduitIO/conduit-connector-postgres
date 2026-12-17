@@ -113,3 +113,62 @@ func TestCheckReplicaIdentity_ServerVersions(t *testing.T) {
 		})
 	}
 }
+
+// A composite key needs every key column in the old tuple of a delete: an
+// identity index that holds only some of them is refused, with the missing
+// columns named.
+func TestCheckReplicaIdentity_CompositePartialIndexRefused(t *testing.T) {
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, test.RegularConnString)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+
+	for _, c := range []struct {
+		name    string
+		ddl     []string // %[1]s table, %[2]s index
+		wantErr bool
+		minVer  int
+	}{
+		{name: "default", ddl: nil},
+		{name: "full", ddl: []string{`ALTER TABLE %[1]s REPLICA IDENTITY FULL`}},
+		{name: "index_with_whole_key", ddl: []string{
+			`CREATE UNIQUE INDEX %[2]s ON %[1]s (c, b, a)`,
+			`ALTER TABLE %[1]s REPLICA IDENTITY USING INDEX %[2]s`,
+		}},
+		{name: "index_with_part_of_key", wantErr: true, ddl: []string{
+			`CREATE UNIQUE INDEX %[2]s ON %[1]s (c, a)`,
+			`ALTER TABLE %[1]s REPLICA IDENTITY USING INDEX %[2]s`,
+		}},
+		{name: "index_with_key_in_include", wantErr: true, minVer: 110000, ddl: []string{
+			`CREATE UNIQUE INDEX %[2]s ON %[1]s (c, a) INCLUDE (b)`,
+			`ALTER TABLE %[1]s REPLICA IDENTITY USING INDEX %[2]s`,
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			is := is.New(t)
+			var versionNum int
+			is.NoErr(conn.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&versionNum))
+			if versionNum < c.minVer {
+				t.Skipf("needs server_version_num >= %d", c.minVer)
+			}
+			table := fmt.Sprintf("ric_%s_%d", c.name, time.Now().UnixNano())
+			index := "ux_" + table
+			t.Cleanup(func() { _, _ = conn.Exec(context.Background(), `DROP TABLE IF EXISTS `+table) })
+			ddl := append([]string{`CREATE TABLE %[1]s (a int, b int, c int NOT NULL, PRIMARY KEY (a, b))`}, c.ddl...)
+			for _, q := range ddl {
+				_, err := conn.Exec(ctx, fmt.Sprintf(q, table, index))
+				is.NoErr(err)
+			}
+			err := CheckReplicaIdentity(ctx, conn, table, "a", "b")
+			if !c.wantErr {
+				is.NoErr(err)
+				return
+			}
+			is.True(err != nil)
+			is.True(strings.HasPrefix(err.Error(), ErrorCodeReplicaIdentityExcludesKey+": "))
+			is.True(strings.Contains(err.Error(), `"b"`)) // the missing column is named
+		})
+	}
+}

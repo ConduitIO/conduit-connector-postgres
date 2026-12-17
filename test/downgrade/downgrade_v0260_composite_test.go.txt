@@ -1,0 +1,69 @@
+// Copyright © 2022 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package position
+
+// This file is NOT compiled in this tree. test/downgrade/run-composite.sh
+// copies it into a checkout of the v0.26.0 tag (the last release before
+// composite primary keys) as source/position/downgrade_v0260_composite_test.go
+// and runs it there. See docs/design-documents/20261216-composite-primary-keys.md,
+// "Upgrade and rollback".
+//
+// It checks what the design promises for a rollback to v0.26.0: a position
+// written with key columns, constraint OIDs and composite snapshot progress
+// (version 7) is read without error, its composite entry is not read as an
+// integer entry of any table (v0.26.0 refuses a composite table at start in any
+// case), and the position v0.26.0 writes next has none of the new fields, which
+// is what makes the roll-forward refuse a composite table once.
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/conduitio/conduit-commons/opencdc"
+)
+
+func TestDowngrade_V7CompositePositionReadByV0260(t *testing.T) {
+	v7 := opencdc.Position(`{"version":7,"type":1,"snapshots":{"orders":{"last_read":4,"snapshot_end":9,"from_min":true}},`+
+		`"key_columns":{"orders":["id"],"parts":["part_id","work_order_id"]},"pk_constraints":{"orders":16410,"parts":16454},`+
+		`"composite_snapshots":{"parts":{"last_read":[4,17],"snapshot_end":[900,3]}},"last_lsn":"0/1"}`)
+
+	p, err := ParseSDKPosition(v7)
+	if err != nil {
+		t.Fatalf("v0.26.0 refused a version 7 position: %v", err)
+	}
+	if p.Version != 7 {
+		t.Fatalf("version %d, want 7 (a higher version is read, not rejected)", p.Version)
+	}
+	if _, ok := p.Snapshots["parts"]; ok {
+		t.Fatal("the composite table has an integer snapshot entry: v0.26.0 would read it as key 0")
+	}
+	if e, ok := p.Snapshots["orders"]; !ok || e.LastRead != 4 || e.SnapshotEnd != 9 {
+		t.Fatalf("the single-column entry changed: %+v", e)
+	}
+
+	// What v0.26.0 writes next: the new fields are gone.
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(p.ToSDKPosition(), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"key_columns", "pk_constraints", "composite_snapshots"} {
+		if _, ok := m[k]; ok {
+			t.Fatalf("v0.26.0 kept %q when it rewrote the position", k)
+		}
+	}
+	if string(m["version"]) != "6" {
+		t.Fatalf("v0.26.0 wrote version %s", m["version"])
+	}
+}

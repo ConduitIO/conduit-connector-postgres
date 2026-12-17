@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,9 +48,21 @@ var supportedKeyTypes = []string{
 	"bigint",
 }
 
+// ErrorCodeCompositeKeyTypeUnsupported prefixes the error returned when a
+// snapshot would read a table whose composite primary key has a column that is
+// not smallint, integer or bigint. The snapshot keeps its position as integers
+// and lets Postgres compare them; a type with a collation or another text
+// form needs its own position encoding and ordering (design document
+// 20261216-composite-primary-keys.md, section 4). CDC does not need it.
+const ErrorCodeCompositeKeyTypeUnsupported = "postgres.snapshot.composite_key_type_unsupported"
+
 type FetchConfig struct {
-	Table          string
-	Key            string
+	Table string
+	Key   string
+	// KeyColumns is the primary key of a table whose key has more than one
+	// column, in key order. It is empty for a single-column table, which
+	// uses Key and takes exactly the paths it took before composite keys.
+	KeyColumns     []string
 	TXSnapshotID   string
 	FetchSize      int
 	Position       position.Position
@@ -77,7 +90,7 @@ func (c FetchConfig) Validate() error {
 		errs = append(errs, errTableRequired)
 	}
 
-	if c.Key == "" {
+	if c.Key == "" && len(c.KeyColumns) < 2 {
 		errs = append(errs, errKeyRequired)
 	}
 
@@ -95,12 +108,16 @@ func (c FetchConfig) Validate() error {
 }
 
 type FetchData struct {
-	Key           opencdc.StructuredData
-	Payload       opencdc.StructuredData
-	Position      position.SnapshotPosition
-	Table         string
-	PayloadSchema cschema.Schema
-	KeySchema     cschema.Schema
+	Key     opencdc.StructuredData
+	Payload opencdc.StructuredData
+	// Position is the table's progress, for a single-column key.
+	Position position.SnapshotPosition
+	// CompositePosition is the table's progress for a composite key, in
+	// place of Position.
+	CompositePosition *position.CompositeSnapshotPosition
+	Table             string
+	PayloadSchema     cschema.Schema
+	KeySchema         cschema.Schema
 	// RawJSON lists the json, jsonb, json[] and jsonb[] columns whose text
 	// was not valid UTF-8 and is emitted as base64 (types.JSONPolicy). The
 	// iterator puts it in the record metadata types.MetadataJSONRawBytes.
@@ -127,6 +144,12 @@ type FetchWorker struct {
 
 	snapshotEnd int64
 	lastRead    int64
+	// compositeEnd and compositeLast are snapshotEnd and lastRead of a
+	// composite key: one value per key column, in key order. emptyTable is
+	// true when a new composite snapshot found no row to end at.
+	compositeEnd  []int64
+	compositeLast []int64
+	emptyTable    bool
 	// resumed is true when the position holds this table's progress, so
 	// lastRead and snapshotEnd are real key values. Without it the zero
 	// values of those fields cannot be told apart from a read key 0: a new
@@ -147,6 +170,10 @@ type FetchWorker struct {
 
 // scanPass is one ordered scan over a part of the table's key range.
 type scanPass struct {
+	// afterKey and throughKey are after and through of a composite key, one
+	// value per key column. Only the composite worker sets them.
+	afterKey, throughKey []int64
+
 	// low marks the low pass, the catch-up scan of the keys at or below zero
 	// that a legacy entry still owes.
 	low bool
@@ -168,7 +195,18 @@ func NewFetchWorker(db *pgxpool.Pool, out chan<- []FetchData, c FetchConfig) *Fe
 		f.conf.FetchSize = defaultFetchSize
 	}
 
-	if c.Position.Type == position.TypeInitial || c.Position.Snapshots == nil {
+	if c.Position.Type == position.TypeInitial {
+		return f
+	}
+	if f.composite() {
+		// A composite table's entry exists only once one of its rows was
+		// read. No entry predates format version 5, so there is no low pass.
+		if e, ok := c.Position.CompositeSnapshots[c.Table]; ok && e.Validate(len(c.KeyColumns)) == nil {
+			f.compositeEnd, f.compositeLast, f.resumed = e.SnapshotEnd, e.LastRead, true
+		}
+		return f
+	}
+	if c.Position.Snapshots == nil {
 		return f
 	}
 
@@ -186,6 +224,31 @@ func NewFetchWorker(db *pgxpool.Pool, out chan<- []FetchData, c FetchConfig) *Fe
 	}
 
 	return f
+}
+
+// composite reports whether the table's primary key has more than one column.
+func (f *FetchWorker) composite() bool { return len(f.conf.KeyColumns) > 1 }
+
+// keyNames returns the key columns, in key order.
+func (f *FetchWorker) keyNames() []string {
+	if f.composite() {
+		return f.conf.KeyColumns
+	}
+	return []string{f.conf.Key}
+}
+
+func (f *FetchWorker) isKeyColumn(name string) bool {
+	return slices.Contains(f.keyNames(), name)
+}
+
+// quotedKey returns the key columns quoted and joined for a SQL list.
+func (f *FetchWorker) quotedKey() string {
+	names := f.keyNames()
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = internal.WrapSQLIdent(n)
+	}
+	return strings.Join(q, ", ")
 }
 
 // Validate will ensure the config is correct.
@@ -210,6 +273,25 @@ func (f *FetchWorker) Validate(ctx context.Context) error {
 
 	if err := f.validateTable(ctx, f.conf.Table, tx); err != nil {
 		return fmt.Errorf("failed to validate table: %w", err)
+	}
+
+	if f.composite() {
+		for _, col := range f.conf.KeyColumns {
+			err := f.validateKey(ctx, f.conf.Table, col, tx)
+			var ut *unsupportedKeyTypeError
+			// Invariant 3: a table whose key the snapshot cannot page by is
+			// refused before any row is read, with a code, not skipped.
+			// guard: snapshot-composite-key-type tests=^TestFetchWorker_CompositeNonIntegerMemberRefused$
+			if errors.As(err, &ut) {
+				return fmt.Errorf("%s: column %q (type %q) of the composite primary key of table %q is not smallint, integer or bigint, "+
+					"the types the snapshot can page by. Fix: set snapshotMode to never (CDC only), or use a primary key of integer columns",
+					ErrorCodeCompositeKeyTypeUnsupported, ut.key, ut.dataType, f.conf.Table)
+			}
+			if err != nil {
+				return fmt.Errorf("failed to validate key: %w", err)
+			}
+		}
+		return nil
 	}
 
 	if err := f.validateKey(ctx, f.conf.Table, f.conf.Key, tx); err != nil {
@@ -287,6 +369,20 @@ func (f *FetchWorker) Run(ctx context.Context) error {
 //     some, then the main pass after LastRead. The low pass leaves LastRead
 //     unchanged in its positions, so a crash in it resumes it.
 func (f *FetchWorker) passes() []scanPass {
+	if f.composite() {
+		// One pass, no low pass: a composite entry has always been written
+		// by a scan that started at the lowest key. A new snapshot has no
+		// lower bound and ends at the table's largest key; a resumed one
+		// reads after the last row and ends where it ended.
+		if f.emptyTable {
+			return nil
+		}
+		p := scanPass{throughKey: f.compositeEnd}
+		if f.resumed {
+			p.afterKey = f.compositeLast
+		}
+		return []scanPass{p}
+	}
 	// Invariant 3: a new snapshot has no lower bound. It used to start at
 	// "key > 0", the zero value of lastRead, which silently skipped the rows
 	// keyed 0 or below; nothing delivers them later, since the slot streams
@@ -351,17 +447,22 @@ func (f *FetchWorker) logProgress(ctx context.Context, nfetched int, start time.
 
 // createCursor declares the cursor of the current pass (f.pass).
 func (f *FetchWorker) createCursor(ctx context.Context, tx pgx.Tx) (func(), error) {
-	lower := ""
-	if f.pass.after != nil {
-		lower = fmt.Sprintf("%s > %d AND ", internal.WrapSQLIdent(f.conf.Key), *f.pass.after)
+	var selectQuery string
+	if f.composite() {
+		selectQuery = f.compositeSelect()
+	} else {
+		lower := ""
+		if f.pass.after != nil {
+			lower = fmt.Sprintf("%s > %d AND ", internal.WrapSQLIdent(f.conf.Key), *f.pass.after)
+		}
+		selectQuery = fmt.Sprintf(
+			"SELECT * FROM %s WHERE %s%s <= %d ORDER BY %s",
+			internal.WrapSQLIdent(f.conf.Table),
+			lower,                                             // range start
+			internal.WrapSQLIdent(f.conf.Key), f.pass.through, // range end
+			internal.WrapSQLIdent(f.conf.Key), // order by
+		)
 	}
-	selectQuery := fmt.Sprintf(
-		"SELECT * FROM %s WHERE %s%s <= %d ORDER BY %s",
-		internal.WrapSQLIdent(f.conf.Table),
-		lower,                                             // range start
-		internal.WrapSQLIdent(f.conf.Key), f.pass.through, // range end
-		internal.WrapSQLIdent(f.conf.Key), // order by
-	)
 
 	cursorQuery := fmt.Sprintf("DECLARE %s CURSOR FOR(%s)", f.cursorName, selectQuery)
 
@@ -379,12 +480,74 @@ func (f *FetchWorker) createCursor(ctx context.Context, tx pgx.Tx) (func(), erro
 	}, nil
 }
 
+// compositeSelect is the query of the composite pass: the row comparison
+// "(k1, k2) > (l1, l2) AND (k1, k2) <= (e1, e2) ORDER BY k1, k2". Postgres
+// evaluates it with the columns' own ordering, so the connector never
+// compares two keys, and it is an index condition on the primary key's index
+// (design document 20261216-composite-primary-keys.md, verified premises 3
+// and 4). The bounds are integer literals because a cursor query takes no
+// parameters; they are int64s read from rows, never text.
+func (f *FetchWorker) compositeSelect() string {
+	lower := ""
+	if f.pass.afterKey != nil {
+		lower = fmt.Sprintf("(%s) > (%s) AND ", f.quotedKey(), intList(f.pass.afterKey))
+	}
+	return fmt.Sprintf("SELECT * FROM %s WHERE %s(%s) <= (%s) ORDER BY %s",
+		internal.WrapSQLIdent(f.conf.Table), lower, f.quotedKey(), intList(f.pass.throughKey), f.quotedKey())
+}
+
+func intList(v []int64) string {
+	s := make([]string, len(v))
+	for i, n := range v {
+		s[i] = strconv.FormatInt(n, 10)
+	}
+	return strings.Join(s, ", ")
+}
+
+// updateCompositeSnapshotEnd reads the largest key tuple of the table, in the
+// snapshot's transaction. An empty table has none and no pass.
+func (f *FetchWorker) updateCompositeSnapshotEnd(ctx context.Context, tx pgx.Tx) error {
+	desc := make([]string, 0, len(f.conf.KeyColumns))
+	for _, c := range f.conf.KeyColumns {
+		desc = append(desc, internal.WrapSQLIdent(c)+" DESC")
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s ORDER BY %s LIMIT 1",
+		f.quotedKey(), internal.WrapSQLIdent(f.conf.Table), strings.Join(desc, ", "))
+	rows, err := tx.Query(ctx, query)
+	if err != nil {
+		return fmt.Errorf("failed to get snapshot end with query %q: %w", query, err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("failed to get snapshot end with query %q: %w", query, err)
+		}
+		f.emptyTable = true
+		return nil
+	}
+	values, err := rows.Values()
+	if err != nil {
+		return fmt.Errorf("failed to get snapshot end: %w", err)
+	}
+	end := make([]int64, len(values))
+	for i, v := range values {
+		if end[i], err = keyInt64(v); err != nil {
+			return fmt.Errorf("failed to parse snapshot end: %w", err)
+		}
+	}
+	f.compositeEnd = end
+	return nil
+}
+
 func (f *FetchWorker) updateSnapshotEnd(ctx context.Context, tx pgx.Tx) error {
 	// A resumed snapshot keeps the end it started with, even one at or below
 	// zero; recomputing it would widen the range to rows inserted since. A
 	// new one has no end yet: snapshotEnd is set only from a position entry.
 	if f.resumed {
 		return nil
+	}
+	if f.composite() {
+		return f.updateCompositeSnapshotEnd(ctx, tx)
 	}
 
 	query := fmt.Sprintf("SELECT COALESCE(max(%s), 0) FROM %s",
@@ -406,6 +569,24 @@ func (f *FetchWorker) logStart(ctx context.Context) {
 		Str("tx.snapshot", f.conf.TXSnapshotID).
 		Bool("resumed", f.resumed).
 		Bool("low_pass", f.lowPass)
+	if f.composite() {
+		last, end := map[string]any{}, map[string]any{}
+		for i, c := range f.conf.KeyColumns {
+			if f.resumed {
+				last[c] = f.compositeLast[i]
+			}
+			if i < len(f.compositeEnd) {
+				end[c] = f.compositeEnd[i]
+			}
+		}
+		if f.resumed {
+			ev = ev.Str("startAtHash", internal.KeyHash(last))
+		}
+		ev.Strs("keyColumns", f.conf.KeyColumns).
+			Str("snapshotEndHash", internal.KeyHash(end)).
+			Msgf("starting fetcher %s", f.cursorName)
+		return
+	}
 	if f.resumed {
 		ev = ev.Str("startAtHash", internal.KeyHash(map[string]any{f.conf.Key: f.lastRead}))
 	}
@@ -503,9 +684,13 @@ func (f *FetchWorker) send(ctx context.Context, d []FetchData) error {
 }
 
 func (f *FetchWorker) buildFetchData(fields []pgconn.FieldDescription, values []any) (FetchData, error) {
-	pos, err := f.buildSnapshotPosition(fields, values)
-	if err != nil {
-		return FetchData{}, fmt.Errorf("failed to build snapshot position: %w", err)
+	var pos position.SnapshotPosition
+	if !f.composite() {
+		var err error
+		pos, err = f.buildSnapshotPosition(fields, values)
+		if err != nil {
+			return FetchData{}, fmt.Errorf("failed to build snapshot position: %w", err)
+		}
 	}
 
 	key, payload, rawJSON, err := f.buildRecordData(fields, values)
@@ -520,11 +705,43 @@ func (f *FetchWorker) buildFetchData(fields []pgconn.FieldDescription, values []
 		Table:    f.conf.Table,
 		RawJSON:  rawJSON,
 	}
+	if f.composite() {
+		cp, err := f.buildCompositePosition(fields, values)
+		if err != nil {
+			return FetchData{}, fmt.Errorf("failed to build snapshot position: %w", err)
+		}
+		fd.CompositePosition = &cp
+	}
 	if f.conf.WithAvroSchema {
 		fd.PayloadSchema = *f.payloadSchema
 		fd.KeySchema = *f.keySchema
 	}
 	return fd, nil
+}
+
+// buildCompositePosition is the progress of a composite table after the row:
+// its key values in key order, and the end of the range. Rows are read in
+// ascending key order, so each position is past the one before it (invariant 2).
+func (f *FetchWorker) buildCompositePosition(fields []pgconn.FieldDescription, values []any) (position.CompositeSnapshotPosition, error) {
+	last := make([]int64, len(f.conf.KeyColumns))
+	for i, col := range f.conf.KeyColumns {
+		found := false
+		for j, fd := range fields {
+			if fd.Name != col {
+				continue
+			}
+			n, err := keyInt64(values[j])
+			if err != nil {
+				return position.CompositeSnapshotPosition{}, fmt.Errorf("failed to parse key column %q: %w", col, err)
+			}
+			last[i], found = n, true
+			break
+		}
+		if !found {
+			return position.CompositeSnapshotPosition{}, fmt.Errorf("key column %q not found in fields", col)
+		}
+	}
+	return position.CompositeSnapshotPosition{LastRead: last, SnapshotEnd: slices.Clone(f.compositeEnd)}, nil
 }
 
 func (f *FetchWorker) buildSnapshotPosition(fields []pgconn.FieldDescription, values []any) (position.SnapshotPosition, error) {
@@ -561,6 +778,15 @@ func (f *FetchWorker) buildSnapshotPosition(fields []pgconn.FieldDescription, va
 
 // rowID names the row being formatted by its key column, for error messages.
 func (f *FetchWorker) rowID(fields []pgconn.FieldDescription, values []any) string {
+	if f.composite() {
+		m := make(map[string]any, len(f.conf.KeyColumns))
+		for i, fd := range fields {
+			if f.isKeyColumn(fd.Name) {
+				m[fd.Name] = values[i]
+			}
+		}
+		return internal.RowRef(m)
+	}
 	for i, fd := range fields {
 		if fd.Name == f.conf.Key {
 			return internal.RowRef(map[string]any{fd.Name: values[i]})
@@ -579,18 +805,18 @@ func (f *FetchWorker) buildRecordData(fields []pgconn.FieldDescription, values [
 	enc := types.EncodingFor(f.conf.WithAvroSchema)
 
 	for i, fd := range fields {
-		if fd.Name == f.conf.Key {
+		if f.isKeyColumn(fd.Name) {
 			k, _, err := f.conf.JSON.FormatColumn(enc, fd.DataTypeOID, fd.TypeModifier, values[i])
 			if err != nil {
 				if located, ok := types.LocateErrorSnapshot(err, f.conf.Table, fd.Name); ok {
 					return key, payload, nil, types.WithRow(located, f.rowID(fields, values))
 				}
-				return key, payload, nil, fmt.Errorf("failed to format key %q: %w", f.conf.Key, err)
+				return key, payload, nil, fmt.Errorf("failed to format key %q: %w", fd.Name, err)
 			}
 
 			// Invariant 6: the key owns its value; FormatColumn can hand back
 			// the scanned value itself, which the payload gets too (#425).
-			key[f.conf.Key] = f.avroShape(fd, types.CloneValue(k))
+			key[fd.Name] = f.avroShape(fd, types.CloneValue(k))
 		}
 
 		v, raw, err := f.conf.JSON.FormatColumn(enc, fd.DataTypeOID, fd.TypeModifier, values[i])
@@ -639,14 +865,22 @@ func (f *FetchWorker) withSnapshot(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
+// unsupportedKeyTypeError is the error of a key column whose type the snapshot
+// cannot page by.
+type unsupportedKeyTypeError struct{ key, dataType string }
+
+func (e *unsupportedKeyTypeError) Error() string {
+	return fmt.Sprintf("key %q of type %q is unsupported", e.key, e.dataType)
+}
+
 func (*FetchWorker) validateKey(ctx context.Context, table, key string, tx pgx.Tx) error {
 	var dataType string
 
 	if err := tx.QueryRow(
 		ctx,
 		`SELECT a.atttypid::regtype AS type FROM pg_class c JOIN pg_attribute a ON c.oid = a.attrelid
-			WHERE c.relkind = 'r' AND a.attname = $1 AND c.relname = $2`,
-		key, table,
+			WHERE c.relkind = 'r' AND a.attname = $1 AND c.oid = $2::regclass`,
+		key, internal.WrapSQLIdent(table),
 	).Scan(&dataType); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("key %q not present on table %q", key, table)
@@ -655,7 +889,7 @@ func (*FetchWorker) validateKey(ctx context.Context, table, key string, tx pgx.T
 	}
 
 	if !slices.Contains(supportedKeyTypes, dataType) {
-		return fmt.Errorf("key %q of type %q is unsupported", key, dataType)
+		return &unsupportedKeyTypeError{key: key, dataType: dataType}
 	}
 
 	var isPK bool
@@ -737,9 +971,9 @@ func (f *FetchWorker) extractSchemas(ctx context.Context, fields []pgconn.FieldD
 
 	if f.keySchema == nil {
 		sdk.Logger(ctx).Debug().
-			Msgf("extracting schema for key %v in %v", f.conf.Key, f.conf.Table)
+			Msgf("extracting schema for key %v in %v", f.keyNames(), f.conf.Table)
 
-		avroKeySch, err := schema.Avro.Extract(f.conf.Table+"_key", fields, notNull, f.conf.Key)
+		avroKeySch, err := schema.Avro.Extract(f.conf.Table+"_key", fields, notNull, f.keyNames()...)
 		if err != nil {
 			return fmt.Errorf("failed to extract key schema for table %v: %w", f.conf.Table, err)
 		}

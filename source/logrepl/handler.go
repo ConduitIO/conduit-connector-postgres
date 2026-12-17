@@ -16,6 +16,7 @@ package logrepl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -27,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	cschema "github.com/conduitio/conduit-commons/schema"
@@ -46,6 +48,22 @@ import (
 // converting them to a record and sending them to a channel.
 type CDCHandler struct {
 	tableKeys map[string]string
+	// compositeKeys holds the key columns, in key order, of the tables whose
+	// primary key has more than one column; such a table is not in tableKeys.
+	// Set before the subscription starts (SetCompositeKeys); nil for a source
+	// without one, which then takes exactly the single-column paths.
+	compositeKeys map[string][]string
+	// pkConstraints is the primary key constraint OID of each composite table
+	// the run started with.
+	pkConstraints map[string]uint32
+	// loadPrimaryKey reads the current primary key of a relation (columns in
+	// key order and constraint OID) from the catalog; set by
+	// newCDCIteratorHandler. nil in a unit test that has no database, which
+	// then relies on the replica identity flags alone.
+	loadPrimaryKey func(ctx context.Context, relationID uint32) (pginternal.PrimaryKey, error)
+	// keyErrs holds, by relation, the verdict of checkRelationKey that stops the
+	// source at the relation's next change.
+	keyErrs map[uint32]error
 	// tableNamespaces maps each configured table to the relation (OID and
 	// schema) it resolved to at iterator start, tableOIDs the OID back to the
 	// configured name (SetTableNamespaces). tableName uses them to tell a
@@ -279,6 +297,252 @@ type CDCHandler struct {
 	dbz *debezium.Builder
 }
 
+// SetCompositeKeys sets the composite primary keys of the captured tables, by
+// table name as tableName gives it. It must be called before the
+// subscription starts.
+func (h *CDCHandler) SetCompositeKeys(keys map[string][]string, pkConstraints map[string]uint32) {
+	h.compositeKeys = keys
+	h.pkConstraints = pkConstraints
+}
+
+// avroKeyColumns returns the columns of the Avro key schema of table. A table
+// with no key resolved keeps the one empty name it always had.
+func (h *CDCHandler) avroKeyColumns(table string) []string {
+	if cols, ok := h.compositeKeys[table]; ok {
+		return cols
+	}
+	return []string{h.tableKeys[table]}
+}
+
+// ErrorCodeKeyChangeUnsupported prefixes the error returned when an UPDATE
+// changes a key column of a composite table and the configured remedy is the
+// default, to stop (CDCHandler.keyChange). See the design document
+// 20261216-composite-primary-keys.md, section 8.
+const ErrorCodeKeyChangeUnsupported = "postgres.source.key_change_unsupported"
+
+// checkRelationKey stops the source when the primary key of a composite table
+// is no longer the one the pipeline keys on. It runs for every RelationMessage
+// of such a table, before the first change of the new shape is built, and
+// Postgres re-sends the message after a PK-only change.
+//
+// The catalog read is the check (loadKeyColumns, the current catalog): the
+// replica identity flags of pgoutput are the primary key under DEFAULT but the
+// index's columns under USING INDEX, so a PK change under a covering index
+// leaves them as they were (verified on Postgres 17.5). The flags are a
+// cross-check, and the only point-in-time one: under DEFAULT they come from
+// the WAL, where the catalog read is "as of now". A PK changed and changed
+// back before the pipeline reads the first row of the intermediate shape
+// passes the catalog read, so the constraint OID is compared too. It runs for
+// every captured table, single-column included; only the flag cross-check is
+// composite-only.
+func (h *CDCHandler) checkRelationKey(ctx context.Context, rel *pglogrepl.RelationMessage) error {
+	table := h.tableName(rel)
+	cols, composite := h.compositeKeys[table]
+	if !composite {
+		if k := h.tableKeys[table]; k != "" {
+			cols = []string{k}
+		}
+	}
+	if len(cols) == 0 {
+		return nil
+	}
+	var flagged []string
+	var mismatch bool
+	if composite {
+		for _, c := range rel.Columns {
+			if c.Flags&1 != 0 {
+				flagged = append(flagged, c.Name)
+			}
+		}
+		switch rel.ReplicaIdentity {
+		case 'd':
+			mismatch = len(flagged) != len(cols) || !containsAll(flagged, cols)
+		case 'i':
+			mismatch = !containsAll(flagged, cols)
+		}
+	}
+	current := flagged
+	if h.loadPrimaryKey != nil {
+		pk, err := h.loadPrimaryKey(ctx, rel.RelationID)
+		current = pk.Columns
+		if err != nil {
+			// Invariant 3: a key that cannot be verified is not assumed.
+			return fmt.Errorf("%s: cannot verify the primary key of table %q: %w", ErrorCodePrimaryKeyChanged, table, err)
+		}
+		// Invariant 3: records keyed by columns that are not the table's
+		// key cannot be applied downstream.
+		// guard: relation-pk-matches-catalog tests=^TestCDCHandler_CompositeKeyCatalogReread$
+		if !slices.Equal(current, cols) {
+			mismatch = true
+		}
+		// Invariant 3: the same columns are not the same key when the
+		// constraint was dropped and added again; a change and a revert
+		// leaves a new constraint OID that no replica identity flag shows.
+		// guard: relation-pk-oid-matches tests=^TestCDCHandler_CompositeKeyCatalogReread$
+		if want, stamped := h.pkConstraints[table]; stamped && pk.ConstraintOID != want {
+			mismatch = true
+		}
+	}
+	// Invariant 3: the identity key flags, point-in-time under DEFAULT.
+	// guard: relation-key-flags-match tests=^TestCDCHandler_CompositeKeyChangedMidRunHalts$
+	if mismatch {
+		return fmt.Errorf("%s: the primary key of table %q is now %q (replica identity key %q), or is not the constraint the pipeline started with, "+
+			"and the pipeline's key for it is %q. "+
+			"The primary key was changed while the pipeline ran. "+
+			"Fix: restore the primary key, or re-snapshot the table (a new pipeline, or reset the position); "+
+			"the destination upserts, so re-delivery is idempotent",
+			ErrorCodePrimaryKeyChanged, table, current, flagged, cols)
+	}
+	return nil
+}
+
+// backfillFromOldRow copies into newValues the columns of the full old row that
+// the new tuple left out, and returns rawJSON with the ones that were base64.
+func backfillFromOldRow(oldValues, newValues map[string]any, rawJSON, rawJSONBefore []string) []string {
+	for col, oldVal := range oldValues {
+		if _, ok := newValues[col]; !ok {
+			// Invariant 6: a copy, so After does not share the value with
+			// Before (#425).
+			newValues[col] = types.CloneValue(oldVal)
+			// Invariant 6: a base64 value taken from the old row stays
+			// named as one in After.
+			// guard: logrepl-json-backfill-named tests=^TestHandler_JSONRawBytes_Base64$
+			if slices.Contains(rawJSONBefore, col) {
+				rawJSON = append(rawJSON, col)
+			}
+		}
+	}
+	return rawJSON
+}
+
+// updateMetadata is the metadata of an update record: the usual fields and,
+// for a key-changing update, the old key (types.MetadataOldKey). One record, one
+// position: the update says which key it replaces.
+func (h *CDCHandler) updateMetadata(rel *pglogrepl.RelationMessage, rawJSON, rawJSONBefore []string, oldKey map[string]string) (opencdc.Metadata, error) {
+	md := h.buildRecordMetadata(rel, rawJSON, rawJSONBefore)
+	if oldKey == nil {
+		return md, nil
+	}
+	b, err := json.Marshal(oldKey) // a map[string]string: sorted by column name
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode the old key: %w", err)
+	}
+	md[types.MetadataOldKey] = string(b)
+	return md, nil
+}
+
+// oldKeyTypes are the key column types whose text, as pgoutput sends it,
+// the destination parses back to the same value whatever its session settings:
+// bool, bytea, name, int8, int2, int4, text, oid, float4 and float8 (the source
+// pins extra_float_digits=3), bpchar, varchar, numeric and uuid. Dates, times,
+// intervals, enums, arrays and domains are left out: their text depends on
+// DateStyle, IntervalStyle and the type's own settings, and a key that parses
+// to another value would delete another row.
+var oldKeyTypes = map[uint32]bool{16: true, 17: true, 19: true, 20: true, 21: true, 23: true, 25: true, 26: true, 700: true, 701: true, 1042: true, 1043: true, 1700: true, 2950: true}
+
+// oldKeyOf returns the old key, in the form carried in the record metadata
+// (types.MetadataOldKey: key column to the text of its old value, as pgoutput
+// sent it), of an UPDATE that changes a primary key column, or nil when the key
+// is unchanged. It compares the key columns' values (the comparison the Debezium
+// mode uses), not the presence of an old tuple: USING INDEX sends a K tuple and
+// FULL an O tuple for updates that leave the key alone. It runs for
+// single-column and composite tables alike.
+//
+// The record then carries the old key, so the destination deletes the row under
+// it and upserts the new one in one transaction (#386). Where the old key cannot
+// be carried the source stops with ErrorCodeKeyChangeUnsupported instead of
+// emitting an update that leaves the row under its old key:
+//
+//   - the old tuple has no text value for a key column (NULL, unchanged, binary).
+//     Postgres sends the old key whenever it changes under DEFAULT (K), USING
+//     INDEX (K, the index covers the key, checked at Open) and FULL (O), and
+//     rejects UPDATE under NOTHING on a published table, so this is a guard, not
+//     a case that arises;
+//   - a key column's type is not in oldKeyTypes, or its text is not valid UTF-8
+//     (a JSON string cannot carry it exactly);
+//   - the new row lacks a column (an unchanged TOASTed value that DEFAULT and
+//     USING INDEX do not send and FULL backfills): deleting the old row and
+//     inserting the new one would lose that value.
+func (h *CDCHandler) oldKeyOf(rel *pglogrepl.RelationMessage, msg *pglogrepl.UpdateMessage, newValues map[string]any, lsn pglogrepl.LSN) (map[string]string, error) {
+	table := h.tableName(rel)
+	cols := h.compositeKeys[table]
+	if len(cols) == 0 {
+		if k := h.tableKeys[table]; k != "" {
+			cols = []string{k}
+		}
+	}
+	if len(cols) == 0 || msg.OldTuple == nil || msg.NewTuple == nil {
+		return nil, nil
+	}
+	idx := make([]int, 0, len(cols))
+	for _, c := range cols {
+		i := slices.IndexFunc(rel.Columns, func(rc *pglogrepl.RelationMessageColumn) bool { return rc.Name == c })
+		if i < 0 {
+			return nil, nil // the relation check reports a key that is not in the table
+		}
+		idx = append(idx, i)
+	}
+	if !debezium.TupleKeyChanged(idx, msg.OldTuple, msg.NewTuple) {
+		return nil, nil
+	}
+	old := make(map[string]string, len(cols))
+	for n, c := range cols {
+		i := idx[n]
+		reason := ""
+		switch {
+		case i >= len(msg.OldTuple.Columns) || msg.OldTuple.Columns[i].DataType != pglogrepl.TupleDataTypeText:
+			reason = fmt.Sprintf("the old tuple carries no text value for the key column %q", c)
+		case !oldKeyTypes[rel.Columns[i].DataType]:
+			reason = fmt.Sprintf("the key column %q has a type (OID %d) whose text is not carried (only integers, numeric, text, uuid, bool, bytea and floats are)", c, rel.Columns[i].DataType)
+		case !utf8.Valid(msg.OldTuple.Columns[i].Data):
+			reason = fmt.Sprintf("the old value of the key column %q is not valid UTF-8", c)
+		}
+		// Invariant 3: a key change is never delivered as a plain update, which
+		// leaves the row under its old key at the destination (#386).
+		// guard: key-change-old-key-undeterminable tests=^TestCDCHandler_KeyChangeOldKey$
+		if reason != "" {
+			return nil, stopOnKeyChange(table, cols, lsn, h.lastTXLSN, reason)
+		}
+		old[c] = string(msg.OldTuple.Columns[i].Data)
+	}
+	for _, rc := range rel.Columns {
+		// Invariant 6: the delete of the old row and the insert of the new one
+		// must not lose an unchanged value the new tuple did not send.
+		// guard: key-change-toast-omitted tests=^TestCDCHandler_KeyChangeOldKey$
+		if _, present := newValues[rc.Name]; !present {
+			return nil, stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
+				fmt.Sprintf("the new row has no value for the column %q (an unchanged TOASTed value, which only REPLICA IDENTITY FULL backfills)", rc.Name))
+		}
+	}
+	return old, nil
+}
+
+// stopOnKeyChange stops the source with a code and says how to go on, because
+// the change replays on every restart. It is the case where the old key cannot
+// be determined or carried (oldKeyOf).
+func stopOnKeyChange(table string, cols []string, lsn, txLSN pglogrepl.LSN, reason string) error {
+	where := fmt.Sprintf("WAL LSN %s", lsn)
+	skip := "advance the slot past that transaction"
+	if txLSN != 0 {
+		where = fmt.Sprintf("WAL LSN %s, in the transaction that commits at LSN %s", lsn, txLSN)
+		skip = fmt.Sprintf("advance the slot past that transaction with pg_replication_slot_advance('<slot>', '%s') (see the README, \"Delete With a Missing Key\")", nextLSN(txLSN))
+	}
+	return fmt.Errorf("%s: an update on table %q (%s) changed a column of its primary key %q, and its old key cannot be carried: %s. "+
+		"Delivered as a plain update it would leave the row under its old key at the destination (#386), so the source stops. "+
+		"Fix: stop the pipeline, %s (this skips every change in the transaction, not only the update), "+
+		"apply the change in the destination by hand (delete the old key, upsert the new row); or re-snapshot the table (a new pipeline, or reset the position)",
+		ErrorCodeKeyChangeUnsupported, table, where, cols, reason, skip)
+}
+
+func containsAll(have, want []string) bool {
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			return false
+		}
+	}
+	return true
+}
+
 func NewCDCHandler(
 	ctx context.Context,
 	rs *internal.RelationSet,
@@ -405,6 +669,17 @@ func (h *CDCHandler) Handle(ctx context.Context, m pglogrepl.Message, lsn pglogr
 		// change key as the last emitted one, and keep it there for the changes
 		// D4 then skips (see the invariant at the emitted assignment in
 		// internal/subscription.go).
+		// The verdict is kept for the first change of the relation, after
+		// checkTable has decided which table the relation is (two relations can
+		// answer to one configured name, and that has its own error).
+		if err := h.checkRelationKey(ctx, m); err != nil {
+			if h.keyErrs == nil {
+				h.keyErrs = make(map[uint32]error)
+			}
+			h.keyErrs[m.RelationID] = err
+		} else {
+			delete(h.keyErrs, m.RelationID)
+		}
 		h.handleRelation(m)
 		if h.dbz != nil {
 			h.dbz.Relation(m)
@@ -620,6 +895,9 @@ func (h *CDCHandler) handleInsert(
 	if err := h.checkTable(ctx, rel); err != nil {
 		return err
 	}
+	if err := h.keyErrs[rel.RelationID]; err != nil {
+		return err
+	}
 
 	if h.dbz != nil {
 		rec, err := h.dbz.Insert(ctx, msg, lsn)
@@ -673,6 +951,9 @@ func (h *CDCHandler) handleUpdate(
 	if err := h.checkTable(ctx, rel); err != nil {
 		return err
 	}
+	if err := h.keyErrs[rel.RelationID]; err != nil {
+		return err
+	}
 
 	if h.dbz != nil {
 		rec, err := h.dbz.Update(ctx, msg, lsn)
@@ -724,19 +1005,7 @@ func (h *CDCHandler) handleUpdate(
 	// NULL for every non-identity column, so backfilling from it would turn
 	// "unchanged" into a fabricated NULL — exactly what the omission avoids.
 	if msg.OldTupleType == pglogrepl.UpdateMessageTupleTypeOld {
-		for col, oldVal := range oldValues {
-			if _, ok := newValues[col]; !ok {
-				// Invariant 6: a copy, so After does not share the value with
-				// Before (#425).
-				newValues[col] = types.CloneValue(oldVal)
-				// Invariant 6: a base64 value taken from the old row stays
-				// named as one in After.
-				// guard: logrepl-json-backfill-named tests=^TestHandler_JSONRawBytes_Base64$
-				if slices.Contains(rawJSONBefore, col) {
-					rawJSON = append(rawJSON, col)
-				}
-			}
-		}
+		rawJSON = backfillFromOldRow(oldValues, newValues, rawJSON, rawJSONBefore)
 	}
 
 	// Invariant 6: an unchanged TOASTed column must not be encoded as NULL.
@@ -745,6 +1014,10 @@ func (h *CDCHandler) handleUpdate(
 		return err
 	}
 	if err := h.widenForNull(ctx, rel, lsn, newValues, fullOldRow(msg.OldTupleType, oldValues)); err != nil {
+		return err
+	}
+	oldKey, err := h.oldKeyOf(rel, msg, newValues, lsn)
+	if err != nil {
 		return err
 	}
 	h.avroShape(rel, newValues)
@@ -756,9 +1029,13 @@ func (h *CDCHandler) handleUpdate(
 	}
 	h.warnRawJSON(ctx, rel, newValues, append(slices.Clone(rawJSON), rawJSONBefore...))
 
+	md, err := h.updateMetadata(rel, rawJSON, rawJSONBefore, oldKey)
+	if err != nil {
+		return err
+	}
 	rec := sdk.Util.Source.NewRecordUpdate(
 		h.buildPosition(lsn),
-		h.buildRecordMetadata(rel, rawJSON, rawJSONBefore),
+		md,
 		h.buildRecordKey(newValues, h.tableName(rel)),
 		before,
 		h.buildRecordPayload(newValues),
@@ -792,6 +1069,9 @@ func (h *CDCHandler) handleDelete(
 	if err := h.checkTable(ctx, rel); err != nil {
 		return err
 	}
+	if err := h.keyErrs[rel.RelationID]; err != nil {
+		return err
+	}
 
 	if h.dbz != nil {
 		// Invariant 3: the builder refuses a delete whose old tuple does not
@@ -819,6 +1099,11 @@ func (h *CDCHandler) handleDelete(
 	// guard: logrepl-json-delete-key-named tests=^TestHandler_JSONRawBytes_Key$
 	if keyColumn := h.tableKeys[h.tableName(rel)]; slices.Contains(rawJSONBefore, keyColumn) {
 		rawJSON = []string{keyColumn}
+	}
+	for _, c := range h.compositeKeys[h.tableName(rel)] {
+		if slices.Contains(rawJSONBefore, c) {
+			rawJSON = append(rawJSON, c)
+		}
 	}
 	before := h.buildRecordBefore(msg.OldTupleType, oldValues)
 	if before == nil {
@@ -918,6 +1203,8 @@ func (h *CDCHandler) warnRawJSON(ctx context.Context, rel *pglogrepl.RelationMes
 	row := ""
 	if keyColumn := h.tableKeys[h.tableName(rel)]; keyColumn != "" {
 		row = pginternal.RowRef(map[string]any{keyColumn: values[keyColumn]})
+	} else if cols, ok := h.compositeKeys[h.tableName(rel)]; ok {
+		row = compositeRowRef(cols, values)
 	}
 	h.json.WarnRawBytes(sdk.Logger(ctx), "cdc", h.tableName(rel), row, columns)
 }
@@ -925,6 +1212,17 @@ func (h *CDCHandler) warnRawJSON(ctx context.Context, rel *pglogrepl.RelationMes
 // buildRecordKey takes the values from the message and extracts the key that
 // matches the configured keyColumnName.
 func (h *CDCHandler) buildRecordKey(values map[string]any, table string) opencdc.Data {
+	if cols, ok := h.compositeKeys[table]; ok {
+		// A composite key is the same map a single-column key is, with one
+		// entry per key column (invariant 6: each value is its own copy).
+		key := make(opencdc.StructuredData, len(cols))
+		for _, c := range cols {
+			if v, ok := values[c]; ok {
+				key[c] = types.CloneValue(v)
+			}
+		}
+		return key
+	}
 	keyColumn := h.tableKeys[table]
 	key := make(opencdc.StructuredData, 1)
 	if v, ok := values[keyColumn]; ok {
@@ -972,12 +1270,30 @@ func (h *CDCHandler) buildRecordBefore(oldTupleType uint8, oldValues map[string]
 // separate limitation and this check does not change it.
 func (h *CDCHandler) requireDeleteKey(key opencdc.Data, table string, lsn pglogrepl.LSN) error {
 	keyColumn, known := h.tableKeys[table]
-	if !known || keyColumn == "" {
-		return nil
-	}
-	if sd, ok := key.(opencdc.StructuredData); ok {
-		if v, present := sd[keyColumn]; present && v != nil {
+	if cols, composite := h.compositeKeys[table]; composite {
+		// Every key column must be in the old tuple: a delete with only some
+		// of them identifies no row.
+		var missing []string
+		sd, _ := key.(opencdc.StructuredData)
+		for _, c := range cols {
+			// Invariant 3: a delete missing a key column cannot be applied downstream.
+			// guard: delete-key-all-columns tests=^TestHandler_CompositeDeleteMissingKeyColumnHalts$
+			if v, present := sd[c]; !present || v == nil {
+				missing = append(missing, c)
+			}
+		}
+		if len(missing) == 0 {
 			return nil
+		}
+		keyColumn = strings.Join(missing, ", ")
+	} else {
+		if !known || keyColumn == "" {
+			return nil
+		}
+		if sd, ok := key.(opencdc.StructuredData); ok {
+			if v, present := sd[keyColumn]; present && v != nil {
+				return nil
+			}
 		}
 	}
 	// The slot can only be moved past a whole transaction: advancing to an LSN
@@ -1124,6 +1440,11 @@ func (h *CDCHandler) positionAt(lsn pglogrepl.LSN, key internal.ChangeKey) posit
 		// Invariant 3: the one-time check of the snapshot gap of v0.14.0
 		// to v0.19.0 ran, or did not apply (checkLowKeyGap).
 		LowKeyGapChecked: h.basePosition.LowKeyGapChecked,
+		// Invariant 3: the composite keys the run was started with ride on
+		// every CDC position, so a primary key changed while the pipeline is
+		// stopped is refused at the next Open (ReconcileKeys).
+		KeyColumns:    h.basePosition.KeyColumns,
+		PKConstraints: h.basePosition.PKConstraints,
 	}
 }
 
@@ -1943,7 +2264,7 @@ func (h *CDCHandler) relationAvroText(ctx context.Context, rel *pglogrepl.Relati
 	if err != nil {
 		return relationAvro{}, err
 	}
-	ra, err := buildRelationAvro(rel, notNull, h.tableKeys[h.tableName(rel)])
+	ra, err := buildRelationAvro(rel, notNull, h.avroKeyColumns(h.tableName(rel))...)
 	if err != nil {
 		return relationAvro{}, err
 	}
@@ -1959,7 +2280,7 @@ func (h *CDCHandler) relationAvroText(ctx context.Context, rel *pglogrepl.Relati
 // would read the schema as a record namespace and reject one that is not a
 // valid Avro name (sales-eu, 1x), halting the source. The subject, not the
 // record name, tells the tables apart.
-func buildRelationAvro(rel *pglogrepl.RelationMessage, notNull schema.NotNull, keyColumn string) (relationAvro, error) {
+func buildRelationAvro(rel *pglogrepl.RelationMessage, notNull schema.NotNull, keyColumns ...string) (relationAvro, error) {
 	payload, err := schema.Avro.ExtractLogrepl(rel.RelationName+"_payload", rel, notNull)
 	if err != nil {
 		return relationAvro{}, fmt.Errorf("failed to extract payload schema: %w", err)
@@ -1968,7 +2289,7 @@ func buildRelationAvro(rel *pglogrepl.RelationMessage, notNull schema.NotNull, k
 	if err != nil {
 		return relationAvro{}, fmt.Errorf("failed to extract payload schema: %w", err)
 	}
-	key, err := schema.Avro.ExtractLogrepl(rel.RelationName+"_key", rel, notNull, keyColumn)
+	key, err := schema.Avro.ExtractLogrepl(rel.RelationName+"_key", rel, notNull, keyColumns...)
 	if err != nil {
 		return relationAvro{}, fmt.Errorf("failed to extract key schema: %w", err)
 	}
@@ -2090,7 +2411,7 @@ func (h *CDCHandler) widenForNull(ctx context.Context, rel *pglogrepl.RelationMe
 	for _, c := range cols {
 		notNull[c] = false
 	}
-	ra, err := buildRelationAvro(rel, notNull, h.tableKeys[h.tableName(rel)])
+	ra, err := buildRelationAvro(rel, notNull, h.avroKeyColumns(h.tableName(rel))...)
 	if err != nil {
 		return fmt.Errorf("failed to widen avro schema: %w", err)
 	}

@@ -147,6 +147,10 @@ func (s *scanner) field(key ackKey, a *AckPosition) bool {
 		ok = s.skipString()
 	case keyLowKeyGap:
 		ok = s.literal("true") || s.literal("false")
+	case keyKeyColumns:
+		ok = s.compositeKeys()
+	case keyPKConstraints:
+		ok = s.pkConstraints()
 	case keySchemaHistory:
 		ok = s.history()
 	}
@@ -236,6 +240,8 @@ const (
 	keyTxXid
 	keyTxCommitTime
 	keyLowKeyGap
+	keyKeyColumns
+	keyPKConstraints
 )
 
 func knownKey(k []byte) ackKey {
@@ -268,6 +274,10 @@ func knownKey(k []byte) ackKey {
 		return keyTxCommitTime
 	case "low_key_gap_checked":
 		return keyLowKeyGap
+	case "key_columns":
+		return keyKeyColumns
+	case "pk_constraints":
+		return keyPKConstraints
 	}
 	return keyUnknown
 }
@@ -448,6 +458,99 @@ func (s *scanner) version() bool {
 		}
 		s.skipSpace()
 		if !s.literal("null") && !s.skipString() {
+			return false
+		}
+		if s.skipSpace(); s.byte('}') {
+			return true
+		}
+		if !s.byte(',') {
+			return false
+		}
+	}
+}
+
+// compositeKeys consumes the value of key_columns: null, or an object of
+// table name to an array of column names (null or strings), the shape
+// map[string][]string decodes without error. The names are not kept; the ack
+// reads none of them.
+func (s *scanner) compositeKeys() bool {
+	if s.literal("null") {
+		return true
+	}
+	if !s.byte('{') {
+		return false
+	}
+	if s.skipSpace(); s.byte('}') {
+		return true
+	}
+	for {
+		s.skipSpace()
+		if !s.skipString() { // table name
+			return false
+		}
+		if s.skipSpace(); !s.byte(':') {
+			return false
+		}
+		s.skipSpace()
+		if !s.stringArray() {
+			return false
+		}
+		if s.skipSpace(); s.byte('}') {
+			return true
+		}
+		if !s.byte(',') {
+			return false
+		}
+	}
+}
+
+// stringArray consumes null or an array of strings.
+func (s *scanner) stringArray() bool {
+	if s.literal("null") {
+		return true
+	}
+	if !s.byte('[') {
+		return false
+	}
+	if s.skipSpace(); s.byte(']') {
+		return true
+	}
+	for {
+		s.skipSpace()
+		if !s.skipString() {
+			return false
+		}
+		if s.skipSpace(); s.byte(']') {
+			return true
+		}
+		if !s.byte(',') {
+			return false
+		}
+	}
+}
+
+// pkConstraints consumes the value of pk_constraints: null, or an object of
+// table name to a uint32, the shape map[string]uint32 decodes without error.
+func (s *scanner) pkConstraints() bool {
+	if s.literal("null") {
+		return true
+	}
+	if !s.byte('{') {
+		return false
+	}
+	if s.skipSpace(); s.byte('}') {
+		return true
+	}
+	for {
+		s.skipSpace()
+		if !s.skipString() { // table name
+			return false
+		}
+		if s.skipSpace(); !s.byte(':') {
+			return false
+		}
+		s.skipSpace()
+		if _, _, ok := s.integer(math.MaxUint32, 0); !ok {
 			return false
 		}
 		if s.skipSpace(); s.byte('}') {

@@ -2,6 +2,8 @@
 # here has no marker (deleted or renamed) and when a marker is missing here. The
 # workflow also fails a PR that removes a line unless its body has
 # `guardmut-removed: <reason>`. Sorted; one name per line.
+composite-entry-arity
+composite-snapshot-for-single-table
 dbz-catalog-type-skew
 dbz-checkidentity-index-not-key
 dbz-checktable-at-open
@@ -13,10 +15,14 @@ dbz-schema-extract-refused
 dbz-snapshot-mode-refused
 dbz-standalone-refused
 dbz-tuple-shape-skew
+delete-key-all-columns
 destination-exact-codec-check
 destination-float-to-integer-exact
 float-digits-pinned
 import-delivery-unconfirmed-refused
+key-change-old-key-undeterminable
+key-change-toast-omitted
+legacy-entry-for-composite-table
 logrepl-ack-parses-history-for-pending-marker
 logrepl-ack-refuses-non-cdc
 logrepl-ack-refuses-zero-lsn
@@ -53,7 +59,15 @@ logrepl-transient-check-refused
 logrepl-truncate-refused
 logrepl-unverifiable-slot-refused
 logrepl-verifyheld-limit
+pk-changed-at-open
+pk-constraint-changed-at-open
 position-encode-falls-back-on-escapable-strings
 position-legacy-hash-refuses-separator-names
 position-lsn-noncanonical-falls-back
+relation-key-flags-match
+relation-pk-matches-catalog
+relation-pk-oid-matches
+replica-identity-covers-all-key-columns
+snapshot-composite-key-type
 snapshot-float-digits-verified
+unstamped-composite-table

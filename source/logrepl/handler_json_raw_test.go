@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -249,6 +250,8 @@ func TestHandler_JSONRawBytes_Halt(t *testing.T) {
 		keyColumn string
 		handle    func(context.Context, *CDCHandler) error
 		noHalt    bool
+		// keyChangeStop: the update changes the key and its old key cannot be carried.
+		keyChangeStop bool
 	}{{
 		name: "insert",
 		handle: func(ctx context.Context, h *CDCHandler) error {
@@ -273,7 +276,10 @@ func TestHandler_JSONRawBytes_Halt(t *testing.T) {
 				NewTuple: row(true, "1", valid, valid, nil),
 			}, 1)
 		},
-		noHalt: true,
+		// The text is not valid UTF-8, so it is not a JSON halt (Before is not
+		// emitted) but the old key cannot be carried either: the key changed, and
+		// jsonb is not a carried key type.
+		keyChangeStop: true,
 	}, {
 		name: "delete",
 		handle: func(ctx context.Context, h *CDCHandler) error {
@@ -301,6 +307,16 @@ func TestHandler_JSONRawBytes_Halt(t *testing.T) {
 			}
 			h, ch := newJSONRawTestHandler(ctx, t, true, types.JSONInvalidUTF8Halt, keyColumn)
 			err := tc.handle(ctx, h)
+			if tc.keyChangeStop {
+				is.True(err != nil)
+				is.True(strings.HasPrefix(err.Error(), ErrorCodeKeyChangeUnsupported+": "))
+				select {
+				case recs := <-ch:
+					t.Fatalf("emitted %d records on a stop", len(recs))
+				default:
+				}
+				return
+			}
 			if tc.noHalt {
 				is.NoErr(err)
 				rec, encErr := receiveAndEncode(ctx, t, ch)

@@ -90,6 +90,28 @@ func genPosition(t *rapid.T) Position {
 		}
 		p.Snapshots[table] = sp
 	}
+	// Key columns (version 7): every table, one to four columns, and the
+	// composite ones carry their snapshot progress and a constraint OID. The
+	// int64 values are the full range: the round trip must not pass through
+	// float64.
+	for _, table := range rapid.SliceOfNDistinct(rapid.String(), 0, 3, rapid.ID[string]).Draw(t, "key tables") {
+		if p.KeyColumns == nil {
+			p.KeyColumns = map[string][]string{}
+			p.PKConstraints = map[string]uint32{}
+		}
+		n := rapid.IntRange(1, 4).Draw(t, "key width")
+		p.KeyColumns[table] = rapid.SliceOfN(rapid.String(), n, n).Draw(t, "key columns")
+		p.PKConstraints[table] = rapid.Uint32().Draw(t, "pk constraint")
+		if n > 1 && rapid.Bool().Draw(t, "composite progress") {
+			if p.CompositeSnapshots == nil {
+				p.CompositeSnapshots = CompositeSnapshotPositions{}
+			}
+			p.CompositeSnapshots[table] = CompositeSnapshotPosition{
+				LastRead:    rapid.SliceOfN(rapid.Int64(), n, n).Draw(t, "composite last read"),
+				SnapshotEnd: rapid.SliceOfN(rapid.Int64(), n, n).Draw(t, "composite snapshot end"),
+			}
+		}
+	}
 	for _, table := range rapid.SliceOfNDistinct(rapid.String(), 0, 3, rapid.ID[string]).Draw(t, "history tables") {
 		if p.SchemaHistory == nil {
 			p.SchemaHistory = SchemaHistories{}

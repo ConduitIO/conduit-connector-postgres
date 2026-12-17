@@ -263,7 +263,7 @@ func TestParseAckPosition_V6TakesTheScan(t *testing.T) {
 func TestParseAckPosition_PropertyWrittenPositionsTakeTheScan(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		p := genPosition(t)
-		p.Snapshots = nil
+		p.Snapshots, p.CompositeSnapshots = nil, nil
 		b := p.ToSDKPosition()
 		got, ok := scanAckPosition(b)
 		if !ok {
@@ -296,6 +296,12 @@ func TestParseAckPosition_ScanKnowsEveryField(t *testing.T) {
 			switch name {
 			case "Snapshots":
 				continue
+			case "PKConstraints":
+				p.PKConstraints = map[string]uint32{"public.a": 16454}
+			case "KeyColumns":
+				p.KeyColumns = map[string][]string{"public.a": {"x", "y"}}
+			case "CompositeSnapshots":
+				continue // a snapshot position: the scan refuses it like Snapshots
 			case "SchemaHistory":
 				p.SchemaHistory = SchemaHistories{"public.a": {{ColumnSetHash: "ab", FirstSeenLSN: "0/1"}}}
 			default:

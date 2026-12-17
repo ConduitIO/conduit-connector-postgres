@@ -40,6 +40,7 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/cpool"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
+	"github.com/conduitio/conduit-connector-postgres/source/types"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -1256,8 +1257,44 @@ func (d *Destination) handleUpdate(ctx context.Context, idx int, r opencdc.Recor
 	if !d.hasKey(r) {
 		return fmt.Errorf("key must be provided on update actions")
 	}
-	// TODO handle case if the key was updated
+	// An update that changed the key carries the old one: the row under it is
+	// deleted before the new row is upserted, and both statements are in the
+	// batch's one transaction, so a failure between them rolls both back and
+	// the redelivery converges (#386).
+	if err := d.planOldKeyDelete(ctx, idx, r, p); err != nil {
+		return err
+	}
 	return d.upsert(ctx, idx, r, p)
+}
+
+// ErrorCodeDestinationOldKeyInvalid prefixes the error for an update whose
+// old key metadata (types.MetadataOldKey) cannot be read. The record is not
+// written: ignoring it would leave the row under its old key.
+const ErrorCodeDestinationOldKeyInvalid = "postgres.destination.old_key_invalid"
+
+// planOldKeyDelete adds the delete of the row under the record's old key
+// (types.MetadataOldKey), when it has one, before the record's own upsert. An
+// update without it is written as before.
+func (d *Destination) planOldKeyDelete(ctx context.Context, idx int, r opencdc.Record, p *writePlan) error {
+	raw, ok := r.Metadata[types.MetadataOldKey]
+	if !ok {
+		return nil
+	}
+	old, err := types.ParseOldKey(raw)
+	if err != nil {
+		return fmt.Errorf("%s: the update record's %s metadata is unusable: %w. "+
+			"Fix: send the old key as a JSON object of the key columns' values, or remove the metadata field",
+			ErrorCodeDestinationOldKeyInvalid, types.MetadataOldKey, err)
+	}
+	del := r
+	del.Operation = opencdc.OperationDelete
+	key := make(opencdc.StructuredData, len(old))
+	for col, text := range old {
+		key[col] = text // bound as text: Postgres parses it with the column's input function
+	}
+	del.Key = key
+	del.Payload = opencdc.Change{}
+	return d.remove(ctx, idx, del, p)
 }
 
 // handleDelete adds a query to the batch that deletes the record from the

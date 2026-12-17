@@ -146,7 +146,20 @@ func (t *table) keyChanged(oldTup, newTup *pglogrepl.TupleData) bool {
 	if len(t.keyIdx) == 0 || oldTup == nil || newTup == nil || len(oldTup.Columns) != len(t.columns) || len(newTup.Columns) != len(t.columns) {
 		return false
 	}
-	for _, i := range t.keyIdx {
+	return TupleKeyChanged(t.keyIdx, oldTup, newTup)
+}
+
+// TupleKeyChanged reports whether the key columns at keyIdx (indexes into the
+// tuples' columns) differ between an update's old and new tuple, comparing
+// the text as sent. A key column the new tuple marks unchanged (a TOASTed
+// value) is not a change. The default mode shares it, so both modes decide
+// "the key changed" the same way; it is not "an old tuple was sent", which
+// USING INDEX and FULL do for updates that leave the key alone.
+func TupleKeyChanged(keyIdx []int, oldTup, newTup *pglogrepl.TupleData) bool {
+	for _, i := range keyIdx {
+		if i >= len(oldTup.Columns) || i >= len(newTup.Columns) {
+			return true // a tuple that cannot be compared is not proven unchanged
+		}
 		o, n := oldTup.Columns[i], newTup.Columns[i]
 		if n.DataType == tupleUnchanged {
 			// Unchanged in the new tuple, as Update reads it (backfilled

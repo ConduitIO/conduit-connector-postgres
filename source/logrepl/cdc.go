@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	pginternal "github.com/conduitio/conduit-connector-postgres/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit-connector-postgres/source/debezium"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
@@ -47,7 +49,11 @@ type CDCConfig struct {
 	PublicationName string
 	Tables          []string
 	TableKeys       map[string]string
-	WithAvroSchema  bool
+	// CompositeKeys is Config.CompositeKeys.
+	CompositeKeys map[string][]string
+	// PKConstraints is Config.PKConstraints.
+	PKConstraints  map[string]uint32
+	WithAvroSchema bool
 	// BatchSize is the maximum size of a batch that will be read from the DB
 	// in one go and processed by the CDCHandler.
 	BatchSize int
@@ -1054,6 +1060,10 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	// Relation message does not carry it (#326).
 	handler.loadNotNull = func(ctx context.Context, relationID uint32) (schema.NotNull, error) {
 		return schema.LoadNotNull(ctx, pool, relationID)
+	}
+	handler.SetCompositeKeys(c.CompositeKeys, c.PKConstraints)
+	handler.loadPrimaryKey = func(ctx context.Context, relationID uint32) (pginternal.PrimaryKey, error) {
+		return pginternal.ReadPrimaryKey(ctx, pool, strconv.FormatUint(uint64(relationID), 10))
 	}
 	handler.SetJSONPolicy(c.JSON)
 	handler.SetTableNamespaces(namespaces)

@@ -30,9 +30,10 @@ Decision proposed:
 - On every Relation message of a composite table the connector re-reads the PK from the catalog
   and halts with `postgres.source.primary_key_changed` if it differs, because the replica
   identity flags cannot see a PK-only change under `USING INDEX` (verified).
-- A key-changing UPDATE of a composite table is detected by comparing the key columns' old and
-  new values (not by the presence of an old tuple, which `USING INDEX` and `FULL` send for
-  other reasons). What happens then is Open question 1; the shipped default is fail closed.
+- A key-changing UPDATE is detected by comparing the key columns' old and new values (not by the
+  presence of an old tuple, which `USING INDEX` and `FULL` send for other reasons). The record
+  carries the old key, and the destination deletes it and upserts the new row in one transaction
+  (DeVaris, 2026-12-16; closes #386).
 - Snapshot of a composite table is limited to the integer key types the single-column snapshot
   supports today. Any other member type is refused with a coded error when a snapshot would
   run. CDC works for any key types.
@@ -226,7 +227,7 @@ On `Open`, for every captured table, with the catalog's key columns and the posi
 | a stamp equal to the catalog's columns (same names, same order) | resume |
 | a stamp that differs (a column added, dropped, reordered, or single to composite or back) | refuse `postgres.source.primary_key_changed` |
 | a `pk_constraints` entry that differs from the catalog's constraint OID (columns equal: the PK was dropped and re-added, or changed and reverted, while stopped), any table | refuse `postgres.source.primary_key_changed`; dropping and re-adding an identical PK is a false positive that fails closed with the same fix |
-| columns stamped, no `pk_constraints` entry (a position of version 6 or below, or one v0.26.0 rewrote) | adopt the current OID and stamp it. Not silent: the stamped columns, when there are any, still match the catalog, and a v6 position has none, so this is exactly what v0.26.0 did |
+| no `pk_constraints` entry (a position of version 6 or below) | adopt the current OID and stamp it, exactly what v0.26.0 did with the key. The upgrade-boundary window: a PK changed and reverted while the pipeline ran on v0.26.0 is adopted, as v0.26.0 itself would have, because nothing in a v6 position can show it |
 | no stamp, the position is the empty start position | adopt |
 | no stamp, the position is version 7 and stamps other tables | the table is new to the run: adopt (see Upgrade: for a CDC position nothing is snapshotted, as for any table added today) |
 | no stamp, the position is version 6 or earlier and not empty, the table is single-column | adopt (what v0.26.0 does) |
@@ -290,35 +291,60 @@ pipeline runs (`(id)` to `(id, ver)`, say) stopped nothing before and the stream
 tables; it halts before any record under the new shape is emitted. The identity-flag
 cross-check stays composite-only.
 
-### 8. Key-changing UPDATE (Open question 1)
+### 8. Key-changing UPDATE (decided by DeVaris, 2026-12-16)
 
 A composite key changes more often, and #386 (the destination leaves the row under its old key)
-is an open stale-row gap. Detection compares the key columns' old and new values with the
-comparison the Debezium mode already uses (`source/debezium/rows.go:145`, `keyChanged`,
-including an unchanged TOASTed column as "not a change"). A presence check would be wrong:
-under `USING INDEX (a,b,c)` with PK `(a,b)`, changing `c` sends a `K` old tuple though the PK
-did not change, and under `FULL` an `O` tuple comes with every update (verified).
+is an open stale-row gap. Decision: the update record carries its old key, and the destination
+deletes the row under it and upserts the new one in one transaction. This fixes #386 for single
+and composite tables under `d`, `i` and `f`.
 
-The remedy is behind one function (`CDCHandler.keyChange`), so it can be swapped:
+**Source.** Detection compares the key columns' old and new values with the comparison the
+Debezium mode already uses (`debezium.TupleKeyChanged`, the shared form of
+`source/debezium/rows.go:145`, including an unchanged TOASTed column as "not a change"). A
+presence check would be wrong: under `USING INDEX (a,b,c)` with PK `(a,b)`, changing `c` sends a
+`K` old tuple though the PK did not change, and under `FULL` an `O` tuple comes with every update
+(verified). A key-changing update is still ONE record with ONE position; its metadata
+`postgres.key.old` holds the old key columns as a JSON object of column to the **text of its
+old value as pgoutput sent it** (`{"a":"1","b":"x"}`), and its Key is the new key.
 
-- **Shipped default, until DeVaris decides: fail closed for composite tables.** A key-changing
-  UPDATE stops the source with `postgres.source.key_change_unsupported`, naming the table, the
-  columns and the LSN, never a value. The WAL record replays on every restart, so the error
-  carries the way out, with the LSNs (`<a>` the change, `<b>` the commit, `<c>` the first LSN
-  after it) as `excludes_key` does, and the README gets its own runbook entry: stop the pipeline,
-  delete the old key at the destination (from the old tuple read from the slot), upsert the new
-  row (from the new tuple), advance the slot with `pg_replication_slot_advance` past the
-  transaction (every other change in it has to be reconciled as in "Delete With a Missing
-  Key"), restart. An integration test runs the runbook once and requires the connector to resume
-  without tripping the slot-identity or WAL-gap guards. Every key change on a composite table
-  costs this procedure, which is the argument for deciding the prepared old-key remedy before
-  this ships. Single-column tables are unchanged (#386 as documented).
-- **Likely choice, prepared but not merged before the decision:** the update record carries the
-  old key (key columns only, in a metadata field; one record, one position), and the destination
-  deletes the old key and upserts the new one in one batch transaction. This is the Debezium
-  mode's pattern (`record.go:136-185`) applied to the default mode, and it fixes #386 for single
-  and composite tables under `d`, `i` and `f`. It changes the default-output golden and the
-  destination, so it is a separate, reviewed change.
+**Where the old key lives, and why.** In metadata, not in `Payload.Before`: Before is the old
+*row*, which the source sends only under `FULL`, and under Avro it is encoded against the payload
+schema (a key-only Before is a row of NULLs, which is what #379 was); a metadata field is copied
+with the record by processors and by the dead-letter queue, needs no schema, and other
+destinations ignore it. Why text and not typed JSON: the destination binds each value as a text
+parameter and Postgres parses it with the column's own input function, which is exact for every
+type carried and needs no type mapping on the destination (JSON would lose `bytea`, `numeric`
+and big integers). Which types are carried: `bool`, `bytea`, `name`, `int2`, `int4`, `int8`,
+`oid`, `text`, `varchar`, `bpchar`, `numeric`, `uuid`, `float4` and `float8` (the source pins
+`extra_float_digits=3`). Dates, times, intervals, enums, arrays and domains are not: their text
+depends on `DateStyle`, `IntervalStyle` and the type's own settings, and a key that parses to
+another value would delete another row. A text that is not valid UTF-8 is not carried either.
+
+**Destination.** `handleUpdate` reads `postgres.key.old` (`types.ParseOldKey`: a non-empty JSON
+object of strings; a number, `null`, an array or an empty object is an error), plans a
+`DELETE ... WHERE <old key>` and then the record's usual upsert. Both statements are in the
+write's one `pgx.Batch`, one implicit transaction: a failure between them rolls the delete back
+(`TestDestination_KeyChangeRollsBackAndReplays`) and a replay converges, since the delete of an
+absent key is a no-op and the upsert is idempotent. An update without the metadata is written
+exactly as before. An unreadable value refuses the record with
+`postgres.destination.old_key_invalid` (ignoring it would leave the row under its old key).
+
+**Where the old key cannot be carried, the source stops** with
+`postgres.source.key_change_unsupported`, with the LSNs and the way out (the README runbook):
+
+| Identity | Old key available? |
+| --- | --- |
+| `d` (DEFAULT) | Yes: Postgres sends a `K` tuple with the old key columns whenever the key changes. |
+| `i` (USING INDEX) | Yes: the `K` tuple holds the index's key columns, which cover the PK (checked at Open and on every delete). |
+| `f` (FULL) | Yes: the `O` tuple is the whole old row. |
+| `n` (NOTHING) | Not reached: Postgres rejects an UPDATE of a table in a publication that publishes updates. |
+
+So the stop is for the cases that remain, each guarded and tested: the old tuple has no text value
+for a key column (a guard, not a case that arises); a key column's type is not one of those
+carried (a date, time, `timestamptz`, `interval`, enum, array or domain key) or its text is not
+valid UTF-8 (a pipeline with such a key that used to get a plain update, which left the row under
+its old key, now stops with a code and a runbook); and the new row lacks a column (an unchanged TOASTed value that `d` and `i` do not send and `f` backfills), where
+delete-and-insert would lose that value.
 
 ### 9. No interim state
 
@@ -344,17 +370,17 @@ read by CDC but refused by the snapshot.
 | --- | --- |
 | Crash mid-snapshot of a composite table (SIGKILL in a batch, between batches, mid-checkpoint) | Resume at the last position acked and carried (`composite_snapshots[t].last_read`), `(a,b) > last AND (a,b) <= end`. Rows after the last durable position are read again (at-least-once). The end is not recomputed on resume (as `fetch_worker.go:382-388`). Chaos test and a real-Postgres crash-and-resume test checked against `ORDER BY pk` below. |
 | Resume without the transaction snapshot pin | Same as single-column: records are tagged `postgres.snapshot.resumed`, and the CDC replay from the slot reconciles (DBZ-3 Area 1). Unchanged. |
-| PK columns added, dropped or reordered between runs | Open refuses (`primary_key_changed`, section 6), for single and composite tables. Reordered counts: the order is the pagination order. |
+| PK columns added, dropped or reordered between runs | Open refuses (`primary_key_changed`, section 6), for single and composite tables. Reordered counts: the order is the pagination order. The remedy is always a re-snapshot (README runbook "Primary Key Changed"): a pipeline that lags can halt before it has emitted the valid records ahead of the change, so there is no safe place in the old position to resume from. |
 | Single-column PK becomes composite between runs | Open refuses: the position's stamp is the old single column (version 7), or the table is composite with no stamp in a version 6 position (section 6). v0.26.0 refused it at Open too. |
 | PK changed between Open's catalog read and the snapshot's first read | Open reads the catalog on a pool connection; the worker takes its lock later. The window is harmless: the snapshot reads the rows of the exported snapshot of the slot's consistent point (first run) or under the stored end (resume), whatever key they are paged by, and a PK change after the slot's creation reaches the CDC check of section 7 as a Relation message. |
 | PK changed while CDC runs | Section 7: catalog re-read (columns and constraint OID) on every Relation message of every table, flags as a cross-check for composite tables; the constraint OID closes the change-and-revert window. |
 | Replica identity not covering all key columns | Open refuses (`excludes_key`, section 3). Changed while running: `requireDeleteKey` refuses the delete (section 2). Verified: a `USING INDEX` on one of the key columns delivers a delete with that column only. |
-| An UPDATE that changes a key column | Detected by value comparison (section 8). Composite table: fail closed by default (`key_change_unsupported`), swappable by Open question 1. Single-column table: unchanged, #386 as documented. |
+| An UPDATE that changes a key column | Detected by value comparison (section 8); the record carries the old key and the destination deletes it and upserts the new row in one transaction, for single and composite tables. Fails closed (`key_change_unsupported`) only where the old key cannot be carried. |
 | Mixed single and composite tables in one source | Per-table `[]string`; each table follows its row of the section 6 table. One composite table does not change the shape of another table's records. |
 | A snapshot of a composite table with a non-integer member | Refused before any row is read, coded (section 4), table and column named. A domain over `int` reports its domain name through `::regtype` and is refused the same way (fails closed). The type lookup is schema-qualified (`regclass`), since `validateKey` looks a table up by `relname` alone today (`fetch_worker.go:647`). |
 | NULLs in a key | A PK column is `NOT NULL`. A row that has one anyway (catalog and rows disagreeing) is delivered as `nil` in the key, and the destination refuses a nil key (`checkKeyValues`). Unchanged. |
 | Table with a unique index but no PK | Unchanged: refused at Open. |
-| A partitioned table's leaf (pgoutput reports it under its own name) | Unchanged: no key resolved for it, empty key; this change neither fixes nor worsens it. |
+| A partitioned table's leaf (pgoutput reports it under its own name) | Unchanged, and filed as #528 (with a repro): no key is resolved for a leaf relation, so its rows carry an empty key and `requireDeleteKey` returns nil for it (`handler.go`, the "unknown relation" branch). The per-table Relation check does nothing for a relation with no resolved key (`len(cols) == 0`, it returns before reading the catalog), so this change neither fixes nor worsens it, and it is not widened here. |
 | `low_key_gap` probe | `tablesWithLowKeys` (`low_key_gap.go:79,151`) probes every configured table; it skips composite tables explicitly (`len(keys[t]) != 1`), since the probe is "key <= 0" on one column and only runs for positions older than format 5. |
 | Position written by this build, read by v0.26.0 | See "Upgrade and rollback". |
 
@@ -541,20 +567,19 @@ position format 7, every guard above, the tests (unit, property, integration, ch
 and the README and `connector.yaml` changes. One PR so that a composite table is either
 fully supported or refused with a code in every release.
 
-Rollout: no flag. A composite table that used to fail Open now opens; nothing existing changes.
+Rollout: no flag. A composite table that used to fail Open now opens. **Single-column pipelines
+change too**: they get new `primary_key_changed` refusals at Open (a stamp that differs, a
+constraint OID that differs) and new mid-run halts (section 7), both fail-closed, and their
+positions carry `key_columns` and `pk_constraints`. The release notes
+(`docs/releases/v0.27.0.md`) carry a behaviour-change entry for it.
 
 ## Open questions
 
-1. **Key-changing UPDATE and #386.** The shipped default is fail closed for composite tables
-   (section 8), with the skip-the-transaction way out in the error. The prepared alternative,
-   which the review recommends: the update record carries the old key and the destination
-   deletes it and upserts the new one in one transaction, fixing #386 for every table. It
-   changes the default-output golden and the destination, so it is not merged before DeVaris
-   decides. Single-column tables stay as README documents them until that decision; #386 is an
-   open stale-row gap and the October rules do not accept "documented" as its resolution, so the
-   decision is needed regardless of this feature.
+1. ~~Key-changing UPDATE and #386~~: decided by DeVaris on 2026-12-16 (section 8).
 2. **Debezium-mode key query includes `INCLUDE` columns** (`source/debezium/catalog.go:115-120`
-   and `:204`): issue #527; both modes should share one fixed helper, which this change introduces for the default mode (`internal.PrimaryKeyColumns`).
+   and `:204`): issue #527; both modes should share one fixed helper, which this change introduces
+   for the default mode (`internal.PrimaryKeyColumns`).
+3. **Partitioned leaves carry an empty key** (#528): unchanged by this change.
 
 ## Related
 

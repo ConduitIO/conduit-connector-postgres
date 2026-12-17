@@ -34,7 +34,6 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/types"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jackc/pglogrepl"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -46,6 +45,13 @@ type Source struct {
 	config    source.Config
 	pool      *pgxpool.Pool
 	tableKeys map[string]string
+	// compositeKeys holds the key columns, in key order, of every table whose
+	// primary key has more than one column. A table is in tableKeys or here,
+	// never both: single-column tables take exactly the paths they took
+	// before composite keys were supported.
+	compositeKeys map[string][]string
+	// pkConstraints is the primary key constraint OID of every captured table.
+	pkConstraints map[string]uint32
 	// json applies json.invalidUTF8 to the snapshot and CDC alike and
 	// remembers the (table, column) pairs already warned about, for the life
 	// of the source. Built by jsonPolicy.
@@ -59,7 +65,9 @@ func (s *Source) Config() sdk.SourceConfig {
 func NewSource() sdk.Source {
 	return sdk.SourceWithMiddleware(
 		&Source{
-			tableKeys: make(map[string]string),
+			tableKeys:     make(map[string]string),
+			compositeKeys: make(map[string][]string),
+			pkConstraints: make(map[string]uint32),
 			config: source.Config{
 				DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
 					// Pin the SDK's source batching off (sdk.batch.size 0, delay 0),
@@ -125,13 +133,24 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 			}
 			continue
 		}
-		s.tableKeys[tableName], err = s.getPrimaryKey(ctx, tableName)
+		pk, err := internal.ReadPrimaryKey(ctx, s.pool, internal.WrapSQLIdent(tableName))
 		if err != nil {
 			return fmt.Errorf("failed to find primary key for table %s: %w", tableName, err)
 		}
+		cols := pk.Columns
+		s.pkConstraints[tableName] = pk.ConstraintOID
+		if len(cols) == 1 {
+			s.tableKeys[tableName] = cols[0]
+		} else {
+			s.compositeKeys[tableName] = cols
+			sdk.Logger(ctx).Info().
+				Str("table", tableName).
+				Strs("key_columns", cols).
+				Msg("table has a composite primary key; the record key holds every key column")
+		}
 		// Invariant 3: refuse a replica identity that drops the key from
 		// deletes, before any change is read (#380).
-		if err := logrepl.CheckReplicaIdentity(ctx, s.pool, tableName, s.tableKeys[tableName]); err != nil {
+		if err := logrepl.CheckReplicaIdentity(ctx, s.pool, tableName, cols...); err != nil {
 			return err
 		}
 		if s.config.WithAvroSchema {
@@ -190,6 +209,8 @@ func (s *Source) logreplConfig(pos opencdc.Position, imp *dbzoffset.Import) logr
 		PublicationName:      s.config.LogreplPublicationName,
 		Tables:               s.config.Tables,
 		TableKeys:            s.tableKeys,
+		CompositeKeys:        s.compositeKeys,
+		PKConstraints:        s.pkConstraints,
 		WithSnapshot:         s.config.SnapshotMode == source.SnapshotModeInitial,
 		WithAvroSchema:       s.config.WithAvroSchema,
 		BatchSize:            *s.config.BatchSize,
@@ -391,38 +412,4 @@ func (s *Source) getAllTables(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("rows error: %w", err)
 	}
 	return tables, nil
-}
-
-// getPrimaryKey queries the db for the name of the primary key column for a
-// table if one exists and returns it.
-func (s *Source) getPrimaryKey(ctx context.Context, tableName string) (string, error) {
-	query := `SELECT a.attname FROM pg_index i
-			JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-			WHERE  i.indrelid = $1::regclass AND i.indisprimary`
-
-	rows, err := s.pool.Query(ctx, query, internal.WrapSQLIdent(tableName))
-	if err != nil {
-		return "", fmt.Errorf("failed to query table keys: %w", err)
-	}
-	defer rows.Close()
-
-	if !rows.Next() {
-		if rows.Err() != nil {
-			return "", fmt.Errorf("query failed: %w", rows.Err())
-		}
-		return "", fmt.Errorf("no table keys found: %w", pgx.ErrNoRows)
-	}
-
-	var colName string
-	err = rows.Scan(&colName)
-	if err != nil {
-		return "", fmt.Errorf("failed to scan row: %w", err)
-	}
-
-	if rows.Next() {
-		// we only support single column primary keys for now
-		return "", errors.New("composite keys are not supported")
-	}
-
-	return colName, nil
 }

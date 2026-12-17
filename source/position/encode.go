@@ -146,6 +146,15 @@ func appendPosition(b []byte, p Position) (_ []byte, ok bool) {
 	if p.LowKeyGapChecked {
 		b = append(b, `,"low_key_gap_checked":true`...)
 	}
+	if b, ok = appendKeyColumns(b, p.KeyColumns); !ok {
+		return b, false
+	}
+	if b, ok = appendPKConstraints(b, p.PKConstraints); !ok {
+		return b, false
+	}
+	if b, ok = appendCompositeSnapshots(b, p.CompositeSnapshots); !ok {
+		return b, false
+	}
 	return append(b, '}'), true
 }
 
@@ -262,4 +271,107 @@ func appendSchemaHistory(b []byte, m SchemaHistories) (_ []byte, ok bool) {
 	}
 	b = append(b, '}')
 	return b, true
+}
+
+// sortedKeys returns the keys of m in ascending order.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// appendKeyColumns appends the "key_columns" field, omitted when m is
+// empty. A nil column list is null and an empty one [], as encoding/json
+// writes them.
+func appendKeyColumns(b []byte, m map[string][]string) (_ []byte, ok bool) {
+	if len(m) == 0 {
+		return b, true
+	}
+	b = append(b, `,"key_columns":{`...)
+	for i, k := range sortedKeys(m) {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		if b, ok = appendPlainString(b, k); !ok {
+			return b, false
+		}
+		b = append(b, ':')
+		cols := m[k]
+		if cols == nil {
+			b = append(b, `null`...)
+			continue
+		}
+		b = append(b, '[')
+		for j, c := range cols {
+			if j > 0 {
+				b = append(b, ',')
+			}
+			if b, ok = appendPlainString(b, c); !ok {
+				return b, false
+			}
+		}
+		b = append(b, ']')
+	}
+	return append(b, '}'), true
+}
+
+// appendCompositeSnapshots appends the "composite_snapshots" field, omitted
+// when m is empty.
+func appendCompositeSnapshots(b []byte, m CompositeSnapshotPositions) (_ []byte, ok bool) {
+	if len(m) == 0 {
+		return b, true
+	}
+	b = append(b, `,"composite_snapshots":{`...)
+	for i, k := range sortedKeys(m) {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		if b, ok = appendPlainString(b, k); !ok {
+			return b, false
+		}
+		e := m[k]
+		b = append(b, `:{"last_read":`...)
+		b = appendInt64s(b, e.LastRead)
+		b = append(b, `,"snapshot_end":`...)
+		b = appendInt64s(b, e.SnapshotEnd)
+		b = append(b, '}')
+	}
+	return append(b, '}'), true
+}
+
+// appendInt64s appends a []int64 as encoding/json does: null for nil.
+func appendInt64s(b []byte, v []int64) []byte {
+	if v == nil {
+		return append(b, `null`...)
+	}
+	b = append(b, '[')
+	for i, n := range v {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, n, 10)
+	}
+	return append(b, ']')
+}
+
+// appendPKConstraints appends the "pk_constraints" field, omitted when m is empty.
+func appendPKConstraints(b []byte, m map[string]uint32) (_ []byte, ok bool) {
+	if len(m) == 0 {
+		return b, true
+	}
+	b = append(b, `,"pk_constraints":{`...)
+	for i, k := range sortedKeys(m) {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		if b, ok = appendPlainString(b, k); !ok {
+			return b, false
+		}
+		b = append(b, ':')
+		b = strconv.AppendUint(b, uint64(m[k]), 10)
+	}
+	return append(b, '}'), true
 }
