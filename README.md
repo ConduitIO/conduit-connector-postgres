@@ -116,15 +116,13 @@ first start or at its next `TRUNCATE`:
 - **`postgres.destination.numeric_column_type`** (destination): a decimal (`big.Rat`)
   value written to a column whose type does not store a number as a number
   (`boolean`, `date`, `timestamp`, `timestamptz`, `interval`, `bytea`, `money`,
-  `json`, `jsonb`, `bit`, `inet` and others), or whose type cannot be resolved.
+  `json`, `jsonb`, `xml`, `bit`, `inet` and others), or whose type cannot be resolved.
   Earlier versions stored it silently (`1` as `true`, `20261012` as a date). The
   error names the column and its type, and nothing in the batch is written or
   acknowledged. Fix: change the column to `numeric`, an integer, `real` or
   `double precision` type (or `text`, `varchar`, `char` or `oid` for a value that
   fits), or convert the field before the destination, for example with a
-  processor. With `default_query_exec_mode=exec` or `simple_protocol` no column
-  type is described, so every decimal is refused: use `describe_exec`. See
-  "Numeric columns" below.
+  processor. See "Numeric columns" below.
 
 ## Source
 
@@ -1573,9 +1571,12 @@ numeric column. Postgres allows a column scale of at most 1000, so the
 truncation never changes the result of the column's rounding. An unconstrained
 `numeric` column stores all 1001 digits.
 
-A decimal is bound by the type of the column it is written to, which the
-destination takes from the statement's described parameter types. These
-column types take it:
+A decimal is bound by the type of the column it is written to. With the default
+`describe_exec` and the caching modes that is the type Postgres describes for
+the statement's parameter; with `exec` and `simple_protocol`, which describe none,
+the destination reads the column types from the catalog before each batch that
+carries a decimal, and re-reads them when the table's schema changes. A domain is
+taken as its base type. These column types take a decimal:
 
 - `numeric`: stored with the column's precision and scale, as above.
 - `smallint`, `integer`, `bigint`: only a whole number in range. A fraction is
@@ -1592,15 +1593,13 @@ column types take it:
 
 Every other column type is refused with `postgres.destination.numeric_column_type`:
 `boolean`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `bytea`,
-`money`, `json`, `jsonb`, `bit`, `inet` and the rest. The error names the column
-and its type, and nothing in the batch is written or acknowledged. Fix the
-column's type, or convert the field before the destination, for example with a
-processor. A decimal is also refused when the parameter type cannot be resolved:
-with `default_query_exec_mode` set to `exec` or `simple_protocol` the server
-describes no parameter types, so use `describe_exec` (the default). Until
-v0.28.0 these were stored silently (`1` in a boolean column became `true`,
-`20261012` in a date column became a date, `5/2` in a `bytea` column became the
-bytes of `2.5`).<!-- /readmegen:description -->
+`money`, `json`, `jsonb`, `xml`, `bit`, `inet`, enums and the rest. The error names
+the column and its type, and nothing in the batch is written or acknowledged.
+Fix the column's type, or convert the field before the destination, for example
+with a processor. A decimal is also refused when the column's type cannot be
+resolved (a column that does not exist). Earlier versions stored these silently
+(`1` in a boolean column became `true`, `20261012` in a date column became a
+date, `5/2` in a `bytea` column became the bytes of `2.5`).<!-- /readmegen:description -->
 
 ## Source Configuration Parameters
 

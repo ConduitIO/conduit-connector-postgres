@@ -231,10 +231,12 @@ var ratTypes = map[uint32]ratKind{
 // takes a ratArg. It runs after registerExactCodecs, which wraps some of the
 // same codecs, so the wrappers nest.
 //
-// json and jsonb encode any Go value with encoding/json, which would store a
-// ratArg as {}; they are wrapped to take none.
+// json, jsonb and xml encode any Go value (encoding/json, encoding/xml), which
+// would store a ratArg as {} or <ratArg></ratArg>; they are wrapped to take
+// none. TestRatArg_EveryTypeIsAcceptedOrRefused walks every type pgx knows, so
+// a codec of this kind that is not listed here fails the build.
 func registerRatCodecs(m *pgtype.Map) {
-	for _, oid := range []uint32{pgtype.JSONOID, pgtype.JSONBOID} {
+	for _, oid := range []uint32{pgtype.JSONOID, pgtype.JSONBOID, pgtype.XMLOID} {
 		if t, ok := m.TypeForOID(oid); ok {
 			m.RegisterType(&pgtype.Type{Name: t.Name, OID: t.OID, Codec: noRatCodec{Codec: t.Codec}})
 		}
@@ -432,4 +434,234 @@ func (c noRatCodec) PlanEncode(m *pgtype.Map, oid uint32, format int16, value an
 		return nil
 	}
 	return c.Codec.PlanEncode(m, oid, format, value)
+}
+
+// columnDecimal says how one column takes a decimal: the kind of the column's
+// type (through its domains), whether that type takes one at all, and the
+// type's name for the error.
+type columnDecimal struct {
+	kind     ratKind
+	ok       bool
+	typeName string
+}
+
+// domainDecimal is a domain over a type that takes a decimal.
+type domainDecimal struct {
+	name string
+	base uint32
+}
+
+// text is the decimal as the text Postgres parses for a column of kind, for the
+// query exec modes that describe no parameter types. It assumes holds(kind).
+func (a ratArg) text(kind ratKind) string {
+	if kind == ratNumeric {
+		return internal.RatToDecimalString(a.r)
+	}
+	s, _ := internal.ExactDecimalString(a.r)
+	return s
+}
+
+// bindDecimals returns w's arguments with each decimal replaced by its text,
+// after checking it against the type of the column it is written to, read from
+// the catalog (learnDecimalKinds). This is the exec and simple_protocol
+// counterpart of the codecs of registerRatCodecs, which need the parameter's
+// type, and those modes send none. A column whose type does not take a decimal,
+// and one whose type cannot be resolved, refuse the write.
+//
+// Invariant 6: the same rule as ratPlan.Encode, so the two modes cannot differ.
+func (d *Destination) bindDecimals(ctx context.Context, w plannedWrite) ([]any, error) {
+	args := w.args
+	copied := false
+	for i, a := range w.args {
+		ra, ok := a.(ratArg)
+		if !ok {
+			continue
+		}
+		text, err := d.bindDecimal(ctx, w.table, ra, false)
+		if err != nil {
+			return nil, err
+		}
+		if !copied {
+			args = append([]any(nil), w.args...)
+			copied = true
+		}
+		args[i] = text
+	}
+	return args, nil
+}
+
+// bindDecimal checks one decimal against its column's type and returns its
+// text. A refusal that rests on column types learned earlier is checked again
+// against the catalog before it is final: the table may have been altered
+// since (an ADD COLUMN or a new type), and the schema guard only runs once the
+// batch is sent.
+func (d *Destination) bindDecimal(ctx context.Context, table string, ra ratArg, fresh bool) (string, error) {
+	kinds, err := d.decimalKindsOf(ctx, table)
+	if err != nil {
+		return "", err
+	}
+	col, found := kinds[ra.column]
+	var refusal error
+	switch {
+	case !found:
+		refusal = &NumericColumnTypeError{Column: ra.column}
+	case !col.ok:
+		refusal = &NumericColumnTypeError{Column: ra.column, Type: col.typeName}
+	case !ra.holds(col.kind):
+		refusal = ra.refuse(ra.reason(col.kind))
+	}
+	// guard: destination-decimal-exec-refused tests=^TestDestination_DecimalExecMode$|^TestDestination_DecimalByColumnType$
+	if refusal != nil {
+		if !fresh {
+			delete(d.decimalKinds, table)
+			return d.bindDecimal(ctx, table, ra, true)
+		}
+		return "", refusal
+	}
+	return ra.text(col.kind), nil
+}
+
+// decimalKindsOf returns table's column kinds, reading them once per schema
+// fingerprint (forgetSchema drops them with it).
+func (d *Destination) decimalKindsOf(ctx context.Context, table string) (map[string]columnDecimal, error) {
+	if k, ok := d.decimalKinds[table]; ok {
+		return k, nil
+	}
+	k, err := d.learnDecimalKinds(ctx, table)
+	if err != nil {
+		return nil, err
+	}
+	if d.decimalKinds == nil {
+		d.decimalKinds = make(map[string]map[string]columnDecimal)
+	}
+	d.decimalKinds[table] = k
+	return k, nil
+}
+
+// decimalColumnsSQL reads the column types of the table named by $1 (a quoted
+// identifier, resolved through search_path as the write's table reference is).
+const decimalColumnsSQL = `
+SELECT a.attname::text, a.atttypid::oid, pg_catalog.format_type(a.atttypid, NULL), t.typtype::text, t.typbasetype::oid
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped`
+
+func (d *Destination) learnDecimalKinds(ctx context.Context, table string) (map[string]columnDecimal, error) {
+	rows, err := d.conn.Query(ctx, decimalColumnsSQL, quoteIdent(table))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the column types of table %q: %w", table, err)
+	}
+	defer rows.Close()
+	type col struct {
+		name, typeName, typtype string
+		oid, base               uint32
+	}
+	var cols []col
+	for rows.Next() {
+		var c col
+		if err := rows.Scan(&c.name, &c.oid, &c.typeName, &c.typtype, &c.base); err != nil {
+			return nil, fmt.Errorf("failed to read the column types of table %q: %w", table, err)
+		}
+		cols = append(cols, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read the column types of table %q: %w", table, err)
+	}
+	rows.Close()
+	out := make(map[string]columnDecimal, len(cols))
+	for _, c := range cols {
+		base := c.oid
+		if c.typtype == "d" {
+			if base, err = d.domainBase(ctx, c.oid); err != nil {
+				return nil, err
+			}
+		}
+		kind, ok := ratTypes[base]
+		out[c.name] = columnDecimal{kind: kind, ok: ok && base != 0, typeName: c.typeName}
+	}
+	return out, nil
+}
+
+// domainBase follows a domain's base types to the first type that is not a
+// domain. It returns 0 if the chain cannot be followed.
+func (d *Destination) domainBase(ctx context.Context, oid uint32) (uint32, error) {
+	for depth := 0; depth < 16; depth++ {
+		var typtype string
+		var base uint32
+		if err := d.conn.QueryRow(ctx, `SELECT typtype::text, typbasetype::oid FROM pg_catalog.pg_type WHERE oid = $1::oid`, oid).
+			Scan(&typtype, &base); err != nil {
+			return 0, fmt.Errorf("failed to resolve the type with OID %d: %w", oid, err)
+		}
+		if typtype != "d" {
+			return oid, nil
+		}
+		oid = base
+	}
+	return 0, nil
+}
+
+// registerLearnedDomains teaches the current connection's type map the domains
+// this destination learned, with the codec of their base type, so a decimal
+// is bound for a domain as it is for the type under it.
+func (d *Destination) registerLearnedDomains() {
+	m := d.conn.TypeMap()
+	for oid, dom := range d.learnedDomains {
+		if base, ok := m.TypeForOID(dom.base); ok {
+			m.RegisterType(&pgtype.Type{Name: dom.name, OID: oid, Codec: base.Codec})
+		}
+	}
+}
+
+// learnDecimalDomains finds, among the parameters of p's statements that take a
+// decimal and have no plan for it, the domains over a type that does take one,
+// and registers them. It reports whether it learned any, in which case the
+// write can be tried again. It runs only after a write failed to encode.
+func (d *Destination) learnDecimalDomains(ctx context.Context, p *writePlan) bool {
+	if d.conn == nil || d.conn.IsClosed() {
+		return false
+	}
+	learned := false
+	_ = d.withConn(ctx, func(ctx context.Context) error {
+		seen := map[string]*pgconn.StatementDescription{}
+		for _, w := range p.writes {
+			sd, ok := seen[w.sql]
+			if !ok {
+				var err error
+				if sd, err = d.conn.PgConn().Prepare(ctx, "", w.sql, nil); err != nil {
+					continue
+				}
+				seen[w.sql] = sd
+			}
+			for i, a := range w.args {
+				if _, isDec := a.(ratArg); !isDec || i >= len(sd.ParamOIDs) || decimalTakesType(d.conn.TypeMap(), sd.ParamOIDs[i]) {
+					continue
+				}
+				oid := sd.ParamOIDs[i]
+				base, err := d.domainBase(ctx, oid)
+				if err != nil || base == 0 || base == oid {
+					continue
+				}
+				// Only a domain over a type that takes a decimal is taught. (Another
+				// base has no plan for a decimal either way; not teaching it keeps the
+				// type map small. Not a guard: removing the check changes nothing.)
+				if _, takes := ratTypes[base]; !takes {
+					continue
+				}
+				var name string
+				if err := d.conn.QueryRow(ctx, `SELECT typname::text FROM pg_catalog.pg_type WHERE oid = $1::oid`, oid).Scan(&name); err != nil {
+					continue
+				}
+				if d.learnedDomains == nil {
+					d.learnedDomains = make(map[uint32]domainDecimal)
+				}
+				d.learnedDomains[oid] = domainDecimal{name: name, base: base}
+				learned = true
+			}
+		}
+		return nil
+	})
+	if learned {
+		d.registerLearnedDomains()
+	}
+	return learned
 }

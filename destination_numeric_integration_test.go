@@ -63,12 +63,17 @@ func openNumericDestinationWith(ctx context.Context, t *testing.T, extra string)
 }
 
 func writeAmount(ctx context.Context, d sdk.Destination, table string, id int, amt *big.Rat) error {
+	return writeField(ctx, d, table, id, "amt", amt)
+}
+
+// writeField writes a record whose field is a decimal.
+func writeField(ctx context.Context, d sdk.Destination, table string, id int, field string, v *big.Rat) error {
 	_, err := d.Write(ctx, []opencdc.Record{{
 		Position:  opencdc.Position("p"),
 		Operation: opencdc.OperationCreate,
 		Metadata:  map[string]string{opencdc.MetadataCollection: table},
 		Key:       opencdc.StructuredData{"id": id},
-		Payload:   opencdc.Change{After: opencdc.StructuredData{"amt": amt}},
+		Payload:   opencdc.Change{After: opencdc.StructuredData{field: v}},
 	}})
 	return err
 }

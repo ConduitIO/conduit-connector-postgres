@@ -17,6 +17,7 @@ dbz-standalone-refused
 dbz-tuple-shape-skew
 delete-key-all-columns
 destination-decimal-exact-by-type
+destination-decimal-exec-refused
 destination-exact-codec-check
 destination-float-to-integer-exact
 destination-old-key-check-refuses
