@@ -87,7 +87,7 @@ earlier check and left those guards surviving.
 
 ## Destination decimals (#540)
 
-One guard in `destination_exact.go`: a decimal (`*big.Rat`) is written to a column only if the column's type stores it
+Three guards in `destination_exact.go` (the first described here; `destination-decimal-exec-refused` is the exec-mode counterpart, killed by `TestDestination_DecimalByColumnType` in the `exec` mode, and `destination-decimal-domain-base-checked` keeps a domain over a type that takes no decimal out of the type map, killed by `TestDestination_LearnDecimalDomains`): a decimal (`*big.Rat`) is written to a column only if the column's type stores it
 unchanged (`destination-decimal-exact-by-type`, in `ratPlan.Encode`: a whole number for an integer or oid column, a value the
 float holds for real and double precision, an exact decimal text for text, varchar and char). It is killed by
 `TestDestination_DecimalByColumnType` (a real server, every accepted and refused column type) and by the unit test

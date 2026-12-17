@@ -641,9 +641,10 @@ func (d *Destination) learnDecimalDomains(ctx context.Context, p *writePlan) boo
 				if err != nil || base == 0 || base == oid {
 					continue
 				}
-				// Only a domain over a type that takes a decimal is taught. (Another
-				// base has no plan for a decimal either way; not teaching it keeps the
-				// type map small. Not a guard: removing the check changes nothing.)
+				// Only a domain over a type that takes a decimal is taught: another base
+				// is not given a place in the type map, and a codec of it that took any
+				// Go value would not be given a domain's OID.
+				// guard: destination-decimal-domain-base-checked tests=^TestDestination_LearnDecimalDomains$
 				if _, takes := ratTypes[base]; !takes {
 					continue
 				}

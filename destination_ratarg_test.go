@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit-connector-postgres/test"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/matryer/is"
 )
@@ -358,4 +359,59 @@ func TestDestination_DecimalNilIsRefused(t *testing.T) {
 	d := openNumericDestination(ctx, t, "")
 	var nilRat *big.Rat
 	is.True(writeAmount(ctx, d, table, 1, nilRat) != nil)
+}
+
+// TestDestination_LearnDecimalDomains: only a domain over a type that takes a
+// decimal is taught to the connection's type map, with the codec of its base
+// type, and a domain over a type that takes none is not taught and stays
+// refused. A domain over a type with a codec that marshals any value would
+// otherwise be given that codec (#540).
+func TestDestination_LearnDecimalDomains(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	conn, err := pgx.Connect(ctx, test.RegularConnString)
+	is.NoErr(err)
+	t.Cleanup(func() { _ = conn.Close(ctx) })
+	registerExactCodecs(conn.TypeMap())
+	registerRatCodecs(conn.TypeMap())
+
+	id := strings.ToLower(test.RandomIdentifier(t))
+	domains := map[string]string{id + "_dnum": "numeric(12,2)", id + "_dbool": "boolean", id + "_djsonb": "jsonb", id + "_dxml": "xml"}
+	oids := map[string]uint32{}
+	for name, base := range domains {
+		_, err := conn.Exec(ctx, fmt.Sprintf(`CREATE DOMAIN %q AS %s`, name, base))
+		is.NoErr(err)
+		t.Cleanup(func() { _, _ = conn.Exec(ctx, fmt.Sprintf(`DROP DOMAIN %q`, name)) })
+		var oid uint32
+		is.NoErr(conn.QueryRow(ctx, `SELECT $1::regtype::oid`, fmt.Sprintf("%q", name)).Scan(&oid))
+		oids[name] = oid
+	}
+
+	learn := func(name string) (*Destination, bool) {
+		table := strings.ToLower(test.RandomIdentifier(t))
+		_, err := conn.Exec(ctx, fmt.Sprintf(`CREATE TABLE %q (id int PRIMARY KEY, amt %q)`, table, name))
+		is.NoErr(err)
+		t.Cleanup(func() { _, _ = conn.Exec(ctx, fmt.Sprintf(`DROP TABLE %q`, table)) })
+		d := &Destination{conn: conn}
+		p := &writePlan{}
+		p.add(0, table, fmt.Sprintf(`INSERT INTO %q (amt) VALUES ($1)`, table),
+			[]any{ratArg{column: "amt", r: big.NewRat(5, 2)}}, []string{"amt"})
+		return d, d.learnDecimalDomains(ctx, p)
+	}
+
+	// A domain over numeric is taught, and then takes a decimal.
+	d, learned := learn(id + "_dnum")
+	is.True(learned)
+	is.True(decimalTakesType(conn.TypeMap(), oids[id+"_dnum"]))
+	is.Equal(len(d.learnedDomains), 1)
+
+	// A domain over a type that takes none is not taught, and stays refused.
+	for _, name := range []string{id + "_dbool", id + "_djsonb", id + "_dxml"} {
+		d, learned := learn(name)
+		is.True(!learned)
+		is.Equal(len(d.learnedDomains), 0)
+		_, registered := conn.TypeMap().TypeForOID(oids[name])
+		is.True(!registered)
+		is.True(!decimalTakesType(conn.TypeMap(), oids[name]))
+	}
 }
