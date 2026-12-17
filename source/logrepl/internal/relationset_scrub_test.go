@@ -16,6 +16,7 @@ package internal
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -23,6 +24,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/matryer/is"
 )
+
+// valueHash matches the hash the error carries (internal.KeyHash: 16 hex digits).
+var valueHash = regexp.MustCompile(`value hash [0-9a-f]{16}`)
 
 // A value Postgres sent that cannot be decoded is record data. The decoder's
 // error repeats it, or part of it (strconv's `parsing "..."`, an array
@@ -66,8 +70,14 @@ func TestRelationSet_DecodeErrorDoesNotContainTheValue(t *testing.T) {
 			is.True(strings.Contains(msg, `"c"`))
 			is.True(strings.Contains(msg, "value hash "))
 			is.True(strings.Contains(msg, "details not shown"))
-			is.True(!strings.Contains(msg, "SECRET"))
-			is.True(!strings.Contains(msg, "4711"))
+			// The message carries "value hash <16 hex digits>": an HMAC with a random
+			// per-process salt. Its digits are not the value, but they can spell the
+			// needle (0.02% of salts contain "4711" in 16 hex digits), which made this
+			// test fail about once in a few hundred CI runs. The hash is removed before
+			// looking for the value.
+			unhashed := valueHash.ReplaceAllString(msg, "value hash <hash>")
+			is.True(!strings.Contains(unhashed, "SECRET"))
+			is.True(!strings.Contains(unhashed, "4711"))
 			var cause interface{ Unwrap() error }
 			is.True(errors.As(err, &cause)) // the chain is kept
 		})
