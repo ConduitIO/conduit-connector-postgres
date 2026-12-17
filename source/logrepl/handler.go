@@ -560,7 +560,7 @@ func (h *CDCHandler) uncarriedKeyTypeReason(ctx context.Context, c string, rc *p
 		typ = n.Name
 	}
 	return fmt.Sprintf("the key column %q has the type %s, which is not one of the types whose old value can be carried "+
-		"(boolean, bytea, name, integers, oid, numeric, text and character types, uuid, date, time, timestamp, interval, "+
+		"(boolean, bytea, name, integers, oid, numeric, text, character(n) and character varying, uuid, date, time, timestamp, interval, "+
 		"enums, and domains over these); a float, an array or any other type stops a key-changing update", c, typ)
 }
 
