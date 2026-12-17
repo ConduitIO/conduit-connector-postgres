@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // MetadataKeyCheck is the record metadata key that binds MetadataOldKey to the
@@ -129,12 +130,21 @@ func SameKeyType(source, destination string) bool {
 		return true
 	}
 	switch destination {
-	case "integer":
-		return source == "smallint"
-	case "bigint":
-		return source == "smallint" || source == "integer"
-	case "text":
-		return source == "character varying" || (len(source) > 18 && source[:18] == "character varying(")
+	case typeInteger:
+		return source == typeSmallint
+	case typeBigint:
+		return source == typeSmallint || source == typeInteger
+	case typeText:
+		return source == typeVarchar || strings.HasPrefix(source, typeVarchar+"(")
 	}
 	return false
 }
+
+// The format_type names SameKeyType compares.
+const (
+	typeSmallint = "smallint"
+	typeInteger  = "integer"
+	typeBigint   = "bigint"
+	typeText     = "text"
+	typeVarchar  = "character varying"
+)
