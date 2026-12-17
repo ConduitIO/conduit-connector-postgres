@@ -40,9 +40,12 @@ var ErrIteratorDone = errors.New("snapshot complete")
 const MetadataSnapshotResumed = "postgres.snapshot.resumed"
 
 type Config struct {
-	Position       opencdc.Position
-	Tables         []string
-	TableKeys      map[string]string
+	Position  opencdc.Position
+	Tables    []string
+	TableKeys map[string]string
+	// CompositeKeys holds the key columns, in key order, of the tables whose
+	// primary key has more than one column.
+	CompositeKeys  map[string][]string
 	TXSnapshotID   string
 	FetchSize      int
 	WithAvroSchema bool
@@ -172,7 +175,16 @@ func (i *Iterator) Teardown(_ context.Context) error {
 func (i *Iterator) buildRecord(d FetchData) opencdc.Record {
 	// merge this position with latest position
 	i.lastPosition.Type = position.TypeSnapshot
-	i.lastPosition.Snapshots[d.Table] = d.Position
+	if d.CompositePosition != nil {
+		// A composite entry lives apart from Snapshots: a build that does not
+		// know it must not read it as an integer entry (position format 7).
+		if i.lastPosition.CompositeSnapshots == nil {
+			i.lastPosition.CompositeSnapshots = make(position.CompositeSnapshotPositions)
+		}
+		i.lastPosition.CompositeSnapshots[d.Table] = *d.CompositePosition
+	} else {
+		i.lastPosition.Snapshots[d.Table] = d.Position
+	}
 
 	pos := i.lastPosition.ToSDKPosition()
 	metadata := make(opencdc.Metadata)
@@ -206,6 +218,7 @@ func (i *Iterator) initFetchers(ctx context.Context) error {
 		w := NewFetchWorker(i.db, i.data, FetchConfig{
 			Table:          t,
 			Key:            i.conf.TableKeys[t],
+			KeyColumns:     i.conf.CompositeKeys[t],
 			TXSnapshotID:   i.conf.TXSnapshotID,
 			Position:       i.lastPosition,
 			FetchSize:      i.conf.FetchSize,
@@ -266,7 +279,7 @@ func emitResumeWarning(ctx context.Context, resumed bool, p position.Position) {
 
 	sdk.Logger(ctx).Warn().
 		Str("snapshot_low_watermark_lsn", p.SnapshotLowWatermarkLSN).
-		Int("tables_resuming", len(p.Snapshots)).
+		Int("tables_resuming", len(p.Snapshots)+len(p.CompositeSnapshots)).
 		Msg("resuming snapshot WITHOUT a transaction-snapshot pin: the original " +
 			"TXSnapshotID cannot be re-acquired across a restart. Consistency for the " +
 			"resumed window is provided by CDC replay (the stream cannot prune past the " +

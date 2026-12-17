@@ -151,6 +151,12 @@ func logLowKeyCheckFailure(ctx context.Context, err error) {
 func tablesWithLowKeys(ctx context.Context, pool *pgxpool.Pool, tables []string, keys map[string]string) ([]string, error) {
 	var out []string
 	for _, t := range tables {
+		if keys[t] == "" {
+			// A composite table: no position written before composite keys
+			// were supported can hold one, so the check of those positions
+			// does not apply.
+			continue
+		}
 		exists, err := probeLowKey(ctx, pool, t, keys[t])
 		if err != nil {
 			return nil, err

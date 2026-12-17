@@ -367,11 +367,16 @@ func buildLedgerEntry(run int, table string, rec opencdc.Record) (LedgerEntry, e
 
 	switch pos.Type {
 	case position.TypeSnapshot:
+		entry.Op = "snapshot" //nolint:goconst // the literal is a wire value shared with test assertions; a constant here would not make the call sites clearer
+		if cp, composite := pos.CompositeSnapshots[table]; composite {
+			// A composite table's progress is its key tuple, in key order.
+			entry.DeliveryKey = fmt.Sprintf("snapshot:%v", cp.LastRead)
+			break
+		}
 		sp, ok := pos.Snapshots[table]
 		if !ok {
 			return LedgerEntry{}, fmt.Errorf("snapshot position has no entry for table %q: %+v", table, pos.Snapshots)
 		}
-		entry.Op = "snapshot" //nolint:goconst // the literal is a wire value shared with test assertions; a constant here would not make the call sites clearer
 		entry.DeliveryKey = fmt.Sprintf("snapshot:%d", sp.LastRead)
 		if sp.LowPassLastRead != nil {
 			// The low pass of a legacy entry keeps LastRead and moves

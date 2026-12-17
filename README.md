@@ -541,17 +541,70 @@ covers only the configured tables.
 
 ### Key Handling
 
-The connector will automatically look up the primary key column for the specified tables
+The connector will automatically look up the primary key column(s) for the specified tables
 and use them as the key value. If that can't be determined, the connector will return
 an error.
 
-The table's `REPLICA IDENTITY` must carry the primary key in deletes. `DEFAULT` and
-`FULL` always do. `USING INDEX` does only if the index includes the primary-key
-column; otherwise Postgres sends deletes without the key, and they cannot be applied
-downstream. The source refuses to open on such a table with the error code
-`postgres.replica_identity.excludes_key`. Fix it with
-`ALTER TABLE <table> REPLICA IDENTITY FULL`, or use a unique index that includes the
-primary key.
+A single-column primary key gives a record key with that one field, as it always did.
+A **composite primary key** (more than one column) gives a record key with one field per
+key column. The key is structured data, so its fields are listed by name, not in key
+order; the order of the key columns (`pg_index.indkey`, the order of the `PRIMARY KEY (...)`
+clause) is what the snapshot pages by and what the position records. Only the key columns
+count: the `INCLUDE` columns of a primary key are not part of the key. The Postgres
+destination already upserts and deletes on every key column, so a composite table needs
+no destination setting.
+
+- **Snapshot.** A composite key is read in key order with a row comparison
+  (`(a, b) > (last_a, last_b) ORDER BY a, b`), which Postgres evaluates and serves from the
+  primary key index. The snapshot of a composite key supports `smallint`, `integer` and
+  `bigint` columns, like a single-column key. A table with another type in its primary key
+  stops the start with `postgres.snapshot.composite_key_type_unsupported` while a snapshot
+  would run; set `snapshotMode: never` for change data capture only, which works for any
+  key types.
+- **Replica identity.** The table's `REPLICA IDENTITY` must carry every primary-key
+  column in deletes. `DEFAULT` and `FULL` always do. `USING INDEX` does only if the index
+  includes every key column; otherwise Postgres sends deletes without the missing columns,
+  and they cannot be applied downstream. The source refuses to open on such a table with
+  the error code `postgres.replica_identity.excludes_key`, which names the missing
+  columns. Fix it with `ALTER TABLE <table> REPLICA IDENTITY FULL`, or use a unique index
+  that includes the primary key.
+- **A primary key that changes.** Every position records each table's key columns and
+  the primary key constraint. A start from a position written with another primary key is
+  refused with `postgres.source.primary_key_changed`, and a primary key that changes while
+  the pipeline runs stops it before any record under the new shape is emitted. Dropping and
+  adding the same primary key counts. See "Primary Key Changed" below.
+- **An update that changes a key column** (of a single-column or a composite key) is one
+  record: its `Key` is the new key, its metadata `postgres.key.old` is the JSON object of the
+  old key columns as the text Postgres sent, and `postgres.key.check` binds the two (the key
+  text of the new key). The Postgres destination checks, in the database and before any
+  delete, that the record's Key is the key the check was made for, then deletes the row under the
+  old key and upserts the new one in one transaction. Keys of integer,
+  `numeric`, text, `uuid`, `bool`, `bytea`, date, time, timestamp, `interval`, enum types and
+  domains over them are carried. The source stops with `postgres.source.key_change_unsupported`
+  where the old key cannot be carried (a float or array key, a `DEFERRABLE` primary key, an
+  unchanged TOASTed column the new row lacks,
+  [#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530); see "Update That
+  Changes a Primary Key").
+  - **The destination's key column types** must be the source's, or an exact equivalent
+    (`smallint` into `integer` or `bigint`, `integer` into `bigint`, `character varying` into
+    `text`; a domain needs the same name and the same base type): the old key is text, and a `timestamptz` read into a `timestamp` column loses its
+    offset, a `timetz` into `time` too, `numeric(10,2)` rounds into `numeric(10,0)`, so the delete
+    could remove another row. The destination refuses the update with
+    `postgres.destination.old_key_type_mismatch` and writes nothing.
+  - **Other destinations** ignore the two fields and keep the old row under its old key. Only
+    the Postgres destination moves the row.
+  - **Processors.** A processor that changes the key (a rename, a hash, a prefix, a cast, a time
+    zone shift, a remap of uuids) must rewrite or drop `postgres.key.old` and `postgres.key.check`
+    too. The destination refuses an update whose Key is not the key the check was made for, for
+    every carried key type, with `postgres.destination.old_key_mismatch`; nothing is deleted or
+    written. The comparison is made by Postgres through the column's own input function, so
+    `2.50` and `2.5`, or one instant in two zones, are the same key.
+  - **Dead-letter queue.** Replaying a record out of order can delete a row that was inserted
+    again under the old key in the meantime.
+  - **A float key** is not carried: a `float4` source key written to a `float8` destination column
+    does not match the stored value, so a key change on such a table stops the source.
+- **Partitioned tables.** A leaf partition's rows arrive under the leaf's own name and
+  carry an empty key; see Limitations.
 
 ### Before Image of Updates and Deletes
 
@@ -559,16 +612,14 @@ primary key.
 under `REPLICA IDENTITY FULL`. Under `DEFAULT` and `USING INDEX`, Postgres sends only
 the identity columns of the old row, so deletes and key-changing updates carry no
 `Before`. The deleted row's key is in the record `Key`. A key-changing update carries
-the new key in `Key`; the old key is not carried. If you need the old row or the old
-key, set `REPLICA IDENTITY FULL` on the table.
+the new key in `Key` and the old key in the metadata field `postgres.key.old`. If you
+need the old row, set `REPLICA IDENTITY FULL` on the table.
 
-:warning: The Postgres destination does not delete the old row when a primary key
-changes. It upserts on the new key, so a primary-key-changing `UPDATE` leaves the row
-under its old key in the destination next to the new one. This happens with or without
-Avro and under `REPLICA IDENTITY FULL` as well. It is a known destination bug
-([#386](https://github.com/ConduitIO/conduit-connector-postgres/issues/386)). Until it
-is fixed, avoid changing primary keys on tables replicated to Postgres, or reconcile
-the old rows by hand.
+A primary-key-changing `UPDATE` is delivered with its old key in the metadata field
+`postgres.key.old`, so the Postgres destination deletes the row under the old key and
+upserts the new one in one transaction (before v0.27.0 it left the row under its old key,
+[#386](https://github.com/ConduitIO/conduit-connector-postgres/issues/386)). Other
+destinations can ignore the field or use it the same way.
 
 ### Delete With a Missing Key
 
@@ -659,14 +710,120 @@ sends the delete without the key. Check with
    Advancing to `<c>` is what skips the transaction. Advancing to the change LSN
    (`<a>`) or to the commit LSN `<b>` itself does not: Postgres replays the transaction
    and the pipeline fails on the same delete.
-6. Start the pipeline. The advance moved the slot past the pipeline's saved position,
-   so the connector can refuse it with `postgres.source.slot_replaced` (see "Resuming
-   on a replication slot that was replaced"). If it does, start it once with
-   `logrepl.allowWALGap: true`, and remove the setting after a record has been delivered.
+6. Start the pipeline. The advance moved the slot past the pipeline's saved position, so the
+   connector refuses it once with `postgres.source.slot_replaced` (see "Resuming on a
+   replication slot that was replaced"): a slot past the position with nothing to prove the
+   skipped changes were delivered is what that guard exists to stop, and an advance is exactly
+   that. The way past it is one start under `logrepl.allowWALGap: true`, which accepts more than
+   the skip you mean. For the whole start it also accepts a **missing slot** (created at the
+   current WAL, so everything since is skipped), a **replaced or unprovable slot**, a **slot
+   moved between the identity check and the start of the stream**, and a **changed WAL
+   history** (a server restored from a backup). Each is a gap accepted with only a warning. So:
+   - **Before the start**, check that the slot is exactly where you put it. `ok` must be `t`
+     (`<c>` is the same literal as in step 5); if it is not, do not start:
+
+     ```sql
+     SELECT confirmed_flush_lsn = '<c>'::pg_lsn AS ok, confirmed_flush_lsn
+     FROM pg_replication_slots WHERE slot_name = '<slot name>';
+     ```
+
+   - Start the pipeline with `logrepl.allowWALGap: true`.
+   - **Remove the setting as soon as the first record is acked.** Do not leave it on.
+
+   Skipping the transaction is your decision, taken in step 4. A narrower opt-in, which would
+   accept a slot advanced to exactly one LSN you type and keep every other guard, is tracked in
+   [#531](https://github.com/ConduitIO/conduit-connector-postgres/issues/531).
 
 **Skipping the transaction skips that change, and it skips the whole transaction,
 including its other changes to captured tables.** Skipping data is your decision and the
 connector cannot check it for you.
+
+### Primary Key Changed
+
+**Symptom.** The pipeline stops, at start or while running, with
+`postgres.source.primary_key_changed`, and keeps stopping after restarts. The message
+names the table and the key it expects.
+
+**Diagnosis.** The primary key of a captured table is not the one the pipeline's saved
+position (or the running pipeline) was started with: a column was added, dropped or
+reordered, a single-column key became composite or the other way round, or the primary
+key was dropped and added again, which counts even with the same columns (and a change
+that was reverted counts too). Check with
+`SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '<table>'::regclass AND contype = 'p'`.
+Records keyed by other columns cannot be applied downstream, and two rows can collide on
+the old key (the destination merges them), so the connector does not continue.
+
+**Remediation.** A primary key change always means a **re-snapshot** of the table: start
+a new pipeline (a new position), or reset the position. A pipeline that lags can halt
+before it has emitted the valid records ahead of the change, so there is no safe place in
+the old position to resume from; the destination upserts, so re-delivery is idempotent.
+Rebuild the destination table for the new key first when the key's shape changed.
+
+One more case: a composite table on a position written before key columns were recorded
+(by v0.26.0 or earlier, or by v0.26.0 after a rollback) is refused once, because the
+position cannot say whether the table was single-column then. If the table is new to the
+pipeline, or its destination was rebuilt for the composite key, remove it from `tables`
+for one start and add it back. **That does not re-snapshot the table on a CDC position,
+and its records change key shape from then on.** If it was single-column, re-snapshot as
+above.
+
+### Update That Changes a Primary Key
+
+**Symptom.** The pipeline stops, and keeps stopping after restarts, with
+`postgres.source.key_change_unsupported: an update on table "<table>" (WAL LSN <a>, in the
+transaction that commits at LSN <b>) changed a column of its primary key ..., and its old key
+cannot be carried: <reason>`. The replication slot retains WAL while it is stuck.
+
+**Diagnosis.** An `UPDATE` changed a primary-key column. Normally that is delivered as one
+update record that carries the old key, and the destination moves the row. The source stops
+only where the old key cannot be carried, and the error says which: the primary key is
+`DEFERRABLE` (its rows are only unique when the statement ends, so `UPDATE t SET id = id + 1`
+passes through keys that are still taken and cannot be applied one record at a time), the key
+column is a float or an array, or the new row lacks a value (an unchanged TOASTed column, which
+only `REPLICA IDENTITY FULL` sends in full;
+[#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530)). An update that
+leaves the key alone never stops the source, whatever the replica identity sends.
+
+**Remediation.** The change is in the WAL and replays on every restart, so it has to be
+skipped, after its effect is applied by hand.
+
+1. Stop the pipeline. Postgres refuses to read or advance a slot while a connection uses
+   it.
+2. Read the stuck transaction as in "Delete With a Missing Key", step 3 (`<c>` is the
+   commit LSN `<b>` from the error plus one, which the error prints). The `U` row of the
+   WAL LSN `<a>` carries the new row and, in a `K` or `O` tuple, the old key.
+3. **In the destination, delete the row under the old key and upsert the row under the
+   new key** (the old key is the key columns of the `K` or `O` tuple, the new row is the
+   new tuple).
+4. Reconcile the rest of the transaction and the changes before it that the destination
+   may not have, exactly as in "Delete With a Missing Key", step 4: skipping the transaction
+   skips all of it.
+5. Skip the transaction with `SELECT pg_replication_slot_advance('<slot name>', '<c>');`
+   (Postgres 11 or later; Postgres 10: see "Delete With a Missing Key", step 5). Advancing
+   to `<a>` or `<b>` does not skip it.
+6. Start the pipeline. The advance moved the slot past the pipeline's saved position, so the
+   connector refuses it once with `postgres.source.slot_replaced` (see "Resuming on a
+   replication slot that was replaced"): a slot past the position with nothing to prove the
+   skipped changes were delivered is what that guard exists to stop, and an advance is exactly
+   that. The way past it is one start under `logrepl.allowWALGap: true`, which accepts more than
+   the skip you mean. For the whole start it also accepts a **missing slot** (created at the
+   current WAL, so everything since is skipped), a **replaced or unprovable slot**, a **slot
+   moved between the identity check and the start of the stream**, and a **changed WAL
+   history** (a server restored from a backup). Each is a gap accepted with only a warning. So:
+   - **Before the start**, check that the slot is exactly where you put it. `ok` must be `t`
+     (`<c>` is the same literal as in step 5); if it is not, do not start:
+
+     ```sql
+     SELECT confirmed_flush_lsn = '<c>'::pg_lsn AS ok, confirmed_flush_lsn
+     FROM pg_replication_slots WHERE slot_name = '<slot name>';
+     ```
+
+   - Start the pipeline with `logrepl.allowWALGap: true`.
+   - **Remove the setting as soon as the first record is acked.** Do not leave it on.
+
+   Skipping the transaction is your decision, taken in step 4. A narrower opt-in, which would
+   accept a slot advanced to exactly one LSN you type and keep every other guard, is tracked in
+   [#531](https://github.com/ConduitIO/conduit-connector-postgres/issues/531).
 
 ### Unchanged TOASTed Columns
 
@@ -1171,6 +1328,12 @@ What this version does:
 
 ### Limitations
 
+- **Partitioned tables: a leaf partition's rows carry an empty key.** pgoutput reports
+  a row under the leaf partition's own name, which is not a configured table, so no key
+  is resolved for it and `requireDeleteKey` does not apply to it. This is not changed by
+  composite key support (the key and primary-key checks of the Relation message do not run
+  for a relation the connector has no key for). Tracked in
+  [#528](https://github.com/ConduitIO/conduit-connector-postgres/issues/528).
 - **`TRUNCATE` stops the source.** OpenCDC has no truncate operation and the
   Debezium mode emits no truncate event, so a `TRUNCATE` cannot be delivered, and
   skipping it would leave the removed rows in the destination. Since v0.25.2 the

@@ -38,25 +38,31 @@ const (
 //
 //   - 0 (no "version" key): v0.14.2 and earlier. CDC positions carry only
 //     LastLSN, the LSN of the record's own change.
+//
 //   - 1: DBZ-3 (this branch before #331): may carry SnapshotLowWatermarkLSN
 //     and SchemaHistory.
+//
 //   - 2: CDC positions also carry the change key (#331): TxCommitLSN, the
 //     commit LSN of the record's transaction, and TxSeq, the change's ordinal
 //     within it. Written by this build and by the v0.14.x hotfix (which has
 //     no DBZ-3 fields).
+//
 //   - 3: the position of a schema-drift marker also carries SchemaDriftMarker
 //     (docs/design-documents/20261015-drift-marker-source-signal.md). No
 //     other position has it.
+//
 //   - 4: every position also carries SlotIdentity, the identity of the
 //     replication slot the position was taken from (#442,
 //     docs/design-documents/20261021-slot-identity.md). A position without
 //     it (versions 0 to 3) is checked as a legacy position on resume.
+//
 //   - 5: snapshot entries say whether their scan covered the keys at or below
 //     zero (SnapshotPosition.FromMin, SnapshotPosition.LowPassLastRead), and
 //     every position carries LowKeyGapChecked
 //     (docs/design-documents/20261102-snapshot-keys-at-or-below-zero.md).
 //     Versions 0 to 4 were written by builds whose snapshot skipped every row
 //     keyed 0 or below (v0.14.0 to v0.14.6, v0.15.0 to v0.19.0).
+//
 //   - 6: SchemaHistory keeps one entry per table, with a 16-character hash
 //     (ShortHashColumnSet) and no first_seen_lsn
 //     (docs/design-documents/20261130-compact-schema-history.md). The JSON
@@ -65,6 +71,20 @@ const (
 //     on schema drift under every policy (fail closed) instead of losing drift
 //     detection. Versions 1 to 5 wrote up to ten entries per table with the
 //     64-character hash; this build reads them (SchemaVersion.Matches).
+//
+//   - 7: primary key columns (docs/design-documents/20261216-composite-primary-keys.md):
+//     every position of a source in the default mode carries KeyColumns, the key
+//     columns in key order of every captured table, so a primary key that
+//     changed between runs is refused at Open (logrepl.ReconcileKeys); and the
+//     snapshot progress of a table whose primary key has more than one column
+//     is CompositeSnapshots. A composite entry is kept apart from Snapshots on
+//     purpose: a build that does not know it reads a Snapshots entry without
+//     last_read as key 0, finishes the table with no rows and skips it
+//     (invariant 3); it ignores CompositeSnapshots, so the table's snapshot
+//     starts again (duplicates, never a gap). A position without KeyColumns
+//     (versions 6 and below, or one v0.26.0 rewrote after a rollback) is
+//     read as before. PKConstraints adds the OID of each table's primary key
+//     constraint.
 //
 // Backward/forward compatibility contract (see the DBZ-3 design doc,
 // docs/design-documents/20260724-dbz3-postgres-cdc-parity.md, "Upgrade / rollback"):
@@ -79,7 +99,7 @@ const (
 //     key. An absent SnapshotLowWatermarkLSN/SchemaHistory means
 //     "behave as v0.14 did"; a missing TxCommitLSN or TxSeq means the legacy
 //     resume point (logrepl/internal.ResumePoint).
-const CurrentPositionVersion = 6
+const CurrentPositionVersion = 7
 
 type Position struct {
 	// Version identifies the position format. See CurrentPositionVersion for the
@@ -194,6 +214,25 @@ type Position struct {
 	// before format version 5: a resume from such a CDC position runs the
 	// check (logrepl.checkLowKeyGap).
 	LowKeyGapChecked bool `json:"low_key_gap_checked,omitempty"`
+
+	// KeyColumns maps every captured table to its primary key columns in key
+	// order (pg_index.indkey order). It is carried by every position of the
+	// run, so a primary key changed between runs is refused at Open
+	// (logrepl.ReconcileKeys). Absent from versions 6 and below and from
+	// the Debezium mode.
+	KeyColumns map[string][]string `json:"key_columns,omitempty"`
+
+	// PKConstraints maps every captured table to the OID of its primary key
+	// constraint. Carried like KeyColumns; a table whose constraint OID
+	// differs at Open or at a Relation message had its primary key dropped and
+	// added again, which can hide a change and a revert that the columns
+	// alone cannot show. Absent from positions older than this field: the
+	// current OID is adopted then.
+	PKConstraints map[string]uint32 `json:"pk_constraints,omitempty"`
+
+	// CompositeSnapshots is the snapshot progress of the composite tables,
+	// while their snapshot runs. See CompositeSnapshotPosition.
+	CompositeSnapshots CompositeSnapshotPositions `json:"composite_snapshots,omitempty"`
 }
 
 type SnapshotPositions map[string]SnapshotPosition
@@ -221,6 +260,34 @@ type SnapshotPosition struct {
 	// LastRead keeps the legacy value meanwhile, so each of the two fields
 	// only moves forward (invariant 2). Nil when no low-pass row was read.
 	LowPassLastRead *int64 `json:"low_pass_last_read,omitempty"`
+}
+
+// CompositeSnapshotPositions is the snapshot progress of the composite
+// tables, by table.
+type CompositeSnapshotPositions map[string]CompositeSnapshotPosition
+
+// CompositeSnapshotPosition is one composite table's snapshot progress. The
+// iterator writes it only from a row it read, so LastRead is the key of a
+// real row. Both slices hold one value per key column, in the order of
+// Position.KeyColumns[table], and have the same length.
+//
+// The rows are read in ascending key order, by the row comparison
+// "(k1, k2, ...) > LastRead AND (k1, k2, ...) <= SnapshotEnd ORDER BY k1, k2,
+// ...", which Postgres evaluates; the connector never compares two keys
+// itself. There is no FromMin or low pass: no composite entry predates
+// format version 5.
+type CompositeSnapshotPosition struct {
+	LastRead    []int64 `json:"last_read"`
+	SnapshotEnd []int64 `json:"snapshot_end"`
+}
+
+// Validate reports whether the entry has one value per key column.
+func (c CompositeSnapshotPosition) Validate(keyColumns int) error {
+	if keyColumns < 2 || len(c.LastRead) != keyColumns || len(c.SnapshotEnd) != keyColumns {
+		return fmt.Errorf("composite snapshot entry has %d last_read and %d snapshot_end values for %d key columns",
+			len(c.LastRead), len(c.SnapshotEnd), keyColumns)
+	}
+	return nil
 }
 
 func ParseSDKPosition(sdkPos opencdc.Position) (Position, error) {

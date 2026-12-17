@@ -81,9 +81,17 @@ type Config struct {
 	PublicationName string
 	Tables          []string
 	TableKeys       map[string]string
-	WithSnapshot    bool
-	WithAvroSchema  bool
-	BatchSize       int
+	// CompositeKeys holds the key columns, in key order, of the tables whose
+	// primary key has more than one column. A table is in TableKeys or here.
+	CompositeKeys map[string][]string
+	// PKConstraints holds the primary key constraint OID (pg_constraint) of
+	// every captured table, single-column included.
+	PKConstraints map[string]uint32
+	// DeferrablePK is the tables whose primary key constraint is DEFERRABLE.
+	DeferrablePK   map[string]bool
+	WithSnapshot   bool
+	WithAvroSchema bool
+	BatchSize      int
 	// SnapshotFetchSize is the snapshot cursor page size (snapshot.fetchSize).
 	// Zero means the snapshot package default (50000).
 	SnapshotFetchSize int
@@ -189,7 +197,7 @@ func (c Config) Validate() error {
 	// catalog's primary key per relation instead (composite and absent keys
 	// included)
 	for _, tableName := range c.Tables {
-		if c.Debezium == nil && c.TableKeys[tableName] == "" {
+		if c.Debezium == nil && c.TableKeys[tableName] == "" && len(c.CompositeKeys[tableName]) < 2 {
 			errs = append(errs, fmt.Errorf("missing key for table %q", tableName))
 		}
 	}
@@ -226,6 +234,15 @@ func NewCombinedIterator(ctx context.Context, pool *pgxpool.Pool, conf Config) (
 
 	if err := conf.Validate(); err != nil {
 		return nil, fmt.Errorf("failed to validate logrepl config: %w", err)
+	}
+
+	// Invariant 3: refuse a position written for another primary key, and
+	// stamp the composite keys of this run on it, so every position this run
+	// writes carries them (snapshot and CDC).
+	if conf.Debezium == nil {
+		if err := ReconcileKeys(&pos, conf.Tables, conf.TableKeys, conf.CompositeKeys, conf.PKConstraints); err != nil {
+			return nil, err
+		}
 	}
 
 	c := &CombinedIterator{
@@ -386,6 +403,9 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		PublicationName: c.conf.PublicationName,
 		Tables:          c.conf.Tables,
 		TableKeys:       c.conf.TableKeys,
+		CompositeKeys:   c.conf.CompositeKeys,
+		PKConstraints:   c.conf.PKConstraints,
+		DeferrablePK:    c.conf.DeferrablePK,
 		WithAvroSchema:  c.conf.WithAvroSchema,
 		BatchSize:       effectiveCDCBatchSize(c.conf.BatchSize),
 		// Seed the handler with the start position so DBZ-3 carry-forward fields
@@ -440,10 +460,11 @@ func (c *CombinedIterator) snapshotConfig(pos position.Position, txSnapshotID st
 		// Pass the enriched position (carrying the captured/persisted low
 		// watermark) rather than c.conf.Position, so every snapshot record
 		// carries SnapshotLowWatermarkLSN forward (DBZ-3 Area 1).
-		Position:     pos.ToSDKPosition(),
-		Tables:       c.conf.Tables,
-		TableKeys:    c.conf.TableKeys,
-		TXSnapshotID: txSnapshotID,
+		Position:      pos.ToSDKPosition(),
+		Tables:        c.conf.Tables,
+		TableKeys:     c.conf.TableKeys,
+		CompositeKeys: c.conf.CompositeKeys,
+		TXSnapshotID:  txSnapshotID,
 		// snapshot.fetchSize (default 50000), not sdk.batch.size: the SDK batch
 		// size is the read granularity of the engine, the fetch size is the
 		// cursor page size of the snapshot query. They used to be conflated, which

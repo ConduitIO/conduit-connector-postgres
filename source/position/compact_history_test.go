@@ -62,7 +62,7 @@ func Test_ToSDKPosition_V6Format(t *testing.T) {
 				History map[string][]json.RawMessage `json:"schema_history"`
 			}
 			is.NoErr(json.Unmarshal(raw, &generic))
-			is.Equal(generic.Version, 6)
+			is.Equal(generic.Version, CurrentPositionVersion)
 			is.Equal(len(generic.History), tt.tables)
 			for table, entries := range generic.History {
 				is.Equal(len(entries), 1) // one entry per table

@@ -27,6 +27,7 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/schema"
+	"github.com/conduitio/conduit-connector-postgres/source/types"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -188,11 +189,12 @@ func TestHandler_Before_KeyOnlyOldTuple(t *testing.T) {
 	}
 }
 
-// TestHandler_Update_KeyOnlyOldTupleDoesNotBackfillToast pins that a
-// key-changing UPDATE under DEFAULT identity does not backfill an unchanged
-// TOASTed column from the key-only old tuple, where pgoutput sends it as
-// NULL. Backfilling would emit NULL for a column that was not changed
-// (invariant 6). The column stays omitted, as in any DEFAULT-identity update.
+// TestHandler_Update_KeyOnlyOldTupleDoesNotBackfillToast pins that an UPDATE
+// whose old tuple is key-only ('K', as USING INDEX sends for a change of another
+// index column) does not backfill an unchanged TOASTed column from the old
+// tuple, where pgoutput sends it as NULL. Backfilling would emit NULL for a
+// column that was not changed (invariant 6). The column stays omitted, as in
+// any DEFAULT-identity update.
 func TestHandler_Update_KeyOnlyOldTupleDoesNotBackfillToast(t *testing.T) {
 	ctx := context.Background()
 	is := is.New(t)
@@ -202,7 +204,7 @@ func TestHandler_Update_KeyOnlyOldTupleDoesNotBackfillToast(t *testing.T) {
 		RelationID:   1,
 		OldTupleType: pglogrepl.UpdateMessageTupleTypeKey,
 		OldTuple:     tuple(txt("1"), null(), null()),
-		NewTuple:     tuple(txt("2"), txt("11"), unchangedToast()),
+		NewTuple:     tuple(txt("1"), txt("11"), unchangedToast()), // the key is unchanged
 	}, 1))
 	rec, err := receiveAndEncode(ctx, t, ch)
 	is.NoErr(err)
@@ -212,6 +214,31 @@ func TestHandler_Update_KeyOnlyOldTupleDoesNotBackfillToast(t *testing.T) {
 	_, present := after["t"]
 	is.True(!present) // omitted (unchanged), never NULL
 	is.Equal(rec.Payload.Before, nil)
+	_, hasOld := rec.Metadata[types.MetadataOldKey]
+	is.True(!hasOld) // the key did not change
+}
+
+// A key-changing UPDATE whose new row lacks an unchanged TOASTed value stops the
+// source: the destination would delete the old row and insert the new one, and
+// the value would be lost (invariant 6; REPLICA IDENTITY FULL backfills it).
+func TestHandler_Update_KeyChangeWithUnchangedToastStops(t *testing.T) {
+	ctx := context.Background()
+	is := is.New(t)
+	h, ch, _ := newBeforeTestHandler(ctx, t, false)
+
+	err := h.handleUpdate(ctx, &pglogrepl.UpdateMessage{
+		RelationID:   1,
+		OldTupleType: pglogrepl.UpdateMessageTupleTypeKey,
+		OldTuple:     tuple(txt("1"), null(), null()),
+		NewTuple:     tuple(txt("2"), txt("11"), unchangedToast()),
+	}, 1)
+	is.True(err != nil)
+	is.True(strings.HasPrefix(err.Error(), ErrorCodeKeyChangeUnsupported+": "))
+	select {
+	case recs := <-ch:
+		t.Fatalf("emitted %d records on a stop", len(recs))
+	default:
+	}
 }
 
 // TestHandler_Delete_NullKeyHalts covers #380 at runtime: under REPLICA

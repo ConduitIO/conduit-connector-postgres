@@ -41,7 +41,7 @@ type RowQuerier interface {
 
 // CheckReplicaIdentity returns an error coded
 // ErrorCodeReplicaIdentityExcludesKey if the replica identity of table does
-// not carry keyColumn in the old tuple of a delete.
+// not carry every one of keyColumns in the old tuple of a delete.
 //
 // DEFAULT (the primary key) and FULL always carry it; the connector keys on
 // the primary key, so DEFAULT covers it by construction. USING INDEX carries
@@ -53,35 +53,50 @@ type RowQuerier interface {
 // deletes on the published table itself; that is refused too, because the
 // identity does not carry the key either. NOTHING is left to Postgres, which
 // rejects UPDATE and DELETE on a table that publishes them.
-func CheckReplicaIdentity(ctx context.Context, q RowQuerier, table, keyColumn string) error {
+func CheckReplicaIdentity(ctx context.Context, q RowQuerier, table string, keyColumns ...string) error {
+	// missing lists the key columns the identity index does not carry in the
+	// old tuple of a delete. For a composite key every column is needed to
+	// identify the row: an index on only some of them would send deletes
+	// without the rest.
 	const query = `SELECT c.relreplident::text,
 		COALESCE(i.indexrelid::regclass::text, ''),
-		COALESCE((SELECT bool_or(a.attname = $2)
-			FROM pg_attribute a
-			WHERE a.attrelid = c.oid
-			AND a.attnum = ANY((i.indkey::int2[])[0:COALESCE((to_jsonb(i)->>'indnkeyatts')::int, i.indnatts)-1])), false)
+		COALESCE((SELECT array_agg(k) FROM unnest($2::text[]) k
+			WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a
+				WHERE a.attrelid = c.oid AND a.attname = k
+				AND a.attnum = ANY((i.indkey::int2[])[0:COALESCE((to_jsonb(i)->>'indnkeyatts')::int, i.indnatts)-1]))), '{}'::text[])
 	FROM pg_class c
 	LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisreplident
 	WHERE c.oid = $1::regclass`
 
 	var identity, index string
-	var covered bool
-	if err := q.QueryRow(ctx, query, internal.WrapSQLIdent(table), keyColumn).Scan(&identity, &index, &covered); err != nil {
+	var missing []string
+	if err := q.QueryRow(ctx, query, internal.WrapSQLIdent(table), keyColumns).Scan(&identity, &index, &missing); err != nil {
 		return fmt.Errorf("failed to read replica identity of table %q: %w", table, err)
 	}
-	if identity != "i" || covered {
+	// Invariant 3: every key column must be in the old tuple of a delete.
+	// guard: replica-identity-covers-all-key-columns tests=^TestCheckReplicaIdentity_CompositePartialIndexRefused$
+	if identity != "i" || len(missing) == 0 {
 		return nil
 	}
 	if index == "" {
 		index = "(dropped)"
 	}
+	if len(keyColumns) == 1 {
+		return fmt.Errorf(
+			"%s: table %q has REPLICA IDENTITY USING INDEX %s, which does not include the key column %q; "+
+				"Postgres would send deletes without the key, and they could not be applied downstream. "+
+				"Fix: ALTER TABLE %s REPLICA IDENTITY FULL, or use a unique index that includes %q "+
+				"(ALTER TABLE %s REPLICA IDENTITY USING INDEX <index>), or REPLICA IDENTITY DEFAULT",
+			ErrorCodeReplicaIdentityExcludesKey, table, index, keyColumns[0],
+			internal.WrapSQLIdent(table), keyColumns[0], internal.WrapSQLIdent(table))
+	}
 	return fmt.Errorf(
-		"%s: table %q has REPLICA IDENTITY USING INDEX %s, which does not include the key column %q; "+
-			"Postgres would send deletes without the key, and they could not be applied downstream. "+
-			"Fix: ALTER TABLE %s REPLICA IDENTITY FULL, or use a unique index that includes %q "+
+		"%s: table %q has REPLICA IDENTITY USING INDEX %s, which does not include the key column(s) %q of its composite primary key %q; "+
+			"Postgres would send deletes without them, and they could not be applied downstream. "+
+			"Fix: ALTER TABLE %s REPLICA IDENTITY FULL, or use a unique index that includes every key column "+
 			"(ALTER TABLE %s REPLICA IDENTITY USING INDEX <index>), or REPLICA IDENTITY DEFAULT",
-		ErrorCodeReplicaIdentityExcludesKey, table, index, keyColumn,
-		internal.WrapSQLIdent(table), keyColumn, internal.WrapSQLIdent(table))
+		ErrorCodeReplicaIdentityExcludesKey, table, index, missing, keyColumns,
+		internal.WrapSQLIdent(table), internal.WrapSQLIdent(table))
 }
 
 // WarnCodeAvroToastIdentity is the code of the warning WarnToastIdentity logs

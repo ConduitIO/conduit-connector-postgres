@@ -159,6 +159,26 @@ func allPlain(p Position) bool {
 			return false
 		}
 	}
+	for k, cols := range p.KeyColumns {
+		if !plainString(k) {
+			return false
+		}
+		for _, c := range cols {
+			if !plainString(c) {
+				return false
+			}
+		}
+	}
+	for k := range p.PKConstraints {
+		if !plainString(k) {
+			return false
+		}
+	}
+	for k := range p.CompositeSnapshots {
+		if !plainString(k) {
+			return false
+		}
+	}
 	for k, vs := range p.SchemaHistory {
 		if !plainString(k) {
 			return false

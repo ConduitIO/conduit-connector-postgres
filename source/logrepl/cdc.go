@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	pginternal "github.com/conduitio/conduit-connector-postgres/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit-connector-postgres/source/debezium"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
@@ -47,7 +49,13 @@ type CDCConfig struct {
 	PublicationName string
 	Tables          []string
 	TableKeys       map[string]string
-	WithAvroSchema  bool
+	// CompositeKeys is Config.CompositeKeys.
+	CompositeKeys map[string][]string
+	// PKConstraints is Config.PKConstraints.
+	PKConstraints map[string]uint32
+	// DeferrablePK is Config.DeferrablePK.
+	DeferrablePK   map[string]bool
+	WithAvroSchema bool
 	// BatchSize is the maximum size of a batch that will be read from the DB
 	// in one go and processed by the CDCHandler.
 	BatchSize int
@@ -277,6 +285,14 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 // under and routes skipped changes to its builder. A no-op in the default mode.
 func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler, server internal.ServerInfo) {
 	if c.Debezium == nil {
+		// The default mode decodes the dates, times and intervals pgoutput
+		// writes, and carries their text as the old key of an update. pgx accepts
+		// only the ISO DateStyle and the postgres IntervalStyle, so the session
+		// is pinned to them whatever the server, database or role set (a
+		// non-ISO DateStyle stopped the default mode before). TimeZone is left
+		// as it is: the offset is in the text, and pinning it would change how
+		// existing pipelines render timestamptz.
+		sub.SessionParams = DefaultSessionParams()
 		return
 	}
 	sub.SessionParams = debezium.ReplicationSessionParams()
@@ -1054,6 +1070,25 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 	// Relation message does not carry it (#326).
 	handler.loadNotNull = func(ctx context.Context, relationID uint32) (schema.NotNull, error) {
 		return schema.LoadNotNull(ctx, pool, relationID)
+	}
+	handler.SetCompositeKeys(c.CompositeKeys, c.PKConstraints)
+	handler.deferrablePK = c.DeferrablePK
+	handler.loadTypeName = func(ctx context.Context, oid uint32, typmod int32) (keyTypeNames, error) {
+		var n keyTypeNames
+		// The base is the type a domain resolves to, through any number of domains.
+		err := pool.QueryRow(ctx, `WITH RECURSIVE d(oid, md, depth) AS (
+				SELECT $1::oid, $2::int4, 0
+				UNION ALL
+				SELECT t.typbasetype, t.typtypmod, d.depth + 1 FROM d JOIN pg_type t ON t.oid = d.oid AND t.typtype = 'd')
+			SELECT format_type($1::oid, $2::int4), (SELECT format_type(oid, md) FROM d ORDER BY depth DESC LIMIT 1)`,
+			oid, typmod).Scan(&n.Name, &n.Base)
+		return n, err
+	}
+	handler.loadTypeKind = func(ctx context.Context, oid uint32) (typeKind, error) {
+		return readTypeKind(ctx, pool, oid)
+	}
+	handler.loadPrimaryKey = func(ctx context.Context, relationID uint32) (pginternal.PrimaryKey, error) {
+		return pginternal.ReadPrimaryKey(ctx, pool, strconv.FormatUint(uint64(relationID), 10))
 	}
 	handler.SetJSONPolicy(c.JSON)
 	handler.SetTableNamespaces(namespaces)

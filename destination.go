@@ -40,6 +40,7 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/cpool"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
+	"github.com/conduitio/conduit-connector-postgres/source/types"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -730,6 +731,12 @@ type plannedWrite struct {
 	args   []any
 	table  string
 	record int // the record's index in the slice Write was given
+	// keyCheck marks the statement that verifies an old key (keyCheckSQL): its
+	// division by zero is the refusal, not a failure of the database.
+	keyCheck bool
+	// keyTypeCheck marks the statement that verifies the key column types
+	// (keyTypeCheckSQL); its division by zero is old_key_type_mismatch.
+	keyTypeCheck bool
 	// columns names the column of each argument, for the errors of a value
 	// the column cannot store (nameUnnamedColumn); nil when unknown.
 	columns []string
@@ -876,6 +883,26 @@ func (d *Destination) execBatch(ctx context.Context, b *pgx.Batch, p *writePlan)
 		return "", fmt.Errorf("failed to verify the schema of table %q: %w", p.tables[firstIdx-nWrites], scrubExecError(firstErr))
 	default:
 		w := p.writes[firstIdx]
+		var pgErr *pgconn.PgError
+		if w.keyTypeCheck && errors.As(firstErr, &pgErr) && strings.HasPrefix(pgErr.Code, "22") {
+			return "", fmt.Errorf("%s: the update record %d for table %q has a key column whose type at the destination is not one the source's key "+
+				"column type may be read into (a timestamptz is not a timestamp, a timetz is not a time, numeric(10,2) is not numeric(10,0), "+
+				"bigint is not integer, a domain needs the same name and base type). Nothing in the batch was written. "+
+				"Fix: give the destination column the source's type, or drop the %s and %s metadata fields (the update is then written as a plain upsert, which leaves the row under its old key)",
+				ErrorCodeDestinationOldKeyTypeMismatch, w.record, w.table, types.MetadataOldKey, types.MetadataKeyCheck)
+		}
+		// A data exception (class 22) of the check statement is the refusal: a
+		// rewritten value that does not parse as the column's type (22P02, 22007), a
+		// text that does not fit it (22003, 22001), or the division by zero itself.
+		// Invariant 3: a key that is not the one the old key was emitted with
+		// rolls the whole batch back, and nothing was deleted.
+		// guard: destination-old-key-check-refuses tests=^TestDestination_KeyChangeCheckPerType$
+		if w.keyCheck && errors.As(firstErr, &pgErr) && strings.HasPrefix(pgErr.Code, "22") {
+			return "", fmt.Errorf("%s: the update record %d for table %q has a Key that is not the key its %s was emitted with "+
+				"(the values differ from %s), as after a processor that rewrote the key. Nothing in the batch was written. "+
+				"A processor that changes the key must rewrite or drop both metadata fields",
+				ErrorCodeDestinationOldKeyMismatch, w.record, w.table, types.MetadataOldKey, types.MetadataKeyCheck)
+		}
 		return "", fmt.Errorf("failed to execute query for record %d (table %q): %w", w.record, w.table, scrubExecError(firstErr))
 	}
 }
@@ -1256,8 +1283,182 @@ func (d *Destination) handleUpdate(ctx context.Context, idx int, r opencdc.Recor
 	if !d.hasKey(r) {
 		return fmt.Errorf("key must be provided on update actions")
 	}
-	// TODO handle case if the key was updated
+	// An update that changed the key carries the old one: the row under it is
+	// deleted before the new row is upserted, and both statements are in the
+	// batch's one transaction, so a failure between them rolls both back and
+	// the redelivery converges (#386).
+	// Invariant 3: without the delete the row stays under its old key.
+	// guard: destination-old-key-delete tests=^(TestDestination_KeyChange|TestDestination_KeyChangeRollsBackAndReplays)$
+	if err := d.planOldKeyDelete(ctx, idx, r, p); err != nil {
+		return err
+	}
 	return d.upsert(ctx, idx, r, p)
+}
+
+// ErrorCodeDestinationOldKeyInvalid prefixes the error for an update whose
+// old key metadata (types.MetadataOldKey) cannot be read. The record is not
+// written: ignoring it would leave the row under its old key.
+const ErrorCodeDestinationOldKeyInvalid = "postgres.destination.old_key_invalid"
+
+// ErrorCodeDestinationOldKeyMismatch prefixes the error for an update whose old
+// key is not bound to the record's current Key: the check
+// (types.MetadataKeyCheck) is missing, unreadable, or names other columns or
+// other values than the Key has, as after a processor that changed the key. The
+// record is not written, neither with the delete nor without it: an upsert alone
+// is the stale row of #386, and the delete of an old key that no longer belongs
+// to this record can hit an unrelated row.
+const ErrorCodeDestinationOldKeyMismatch = "postgres.destination.old_key_mismatch"
+
+// keyCheckSQL fails, by dividing by zero when the subselect is reached, unless
+// the key columns' values bound as $2... are the values the new key's text
+// ($1, a JSON object of column to text) parses to through each column's own
+// input function. The comparison is the database's: equal values of the
+// column's type are equal, whatever form the record's Key took on the way
+// (JSON, Avro, a processor). The failing branch is a subselect so the planner
+// does not fold it while planning.
+const keyCheckSQL = "SELECT CASE WHEN EXISTS (SELECT 1 FROM json_populate_record(NULL::%s, $1::json) AS p WHERE %s) " +
+	"THEN 1 ELSE (SELECT 1 / count(*) FROM pg_class WHERE false) END"
+
+// verifyOldKey checks that the record's old key belongs to its current Key: the
+// check names the Key's columns (here), and the Key's values are the ones the
+// check's text parses to (in the database, keyCheckSQL, in the batch's
+// transaction before any delete). Anything else is
+// ErrorCodeDestinationOldKeyMismatch.
+func (d *Destination) verifyOldKey(idx int, r opencdc.Record, tableName string, p *writePlan) error {
+	mismatch := func(why string) error {
+		return fmt.Errorf("%s: the update record's %s is not bound to its key: %s. "+
+			"A processor that changes the key must rewrite or drop the %s and %s metadata fields. "+
+			"Fix: drop both fields (the update is then written as a plain upsert, which leaves the row under its old key) or rewrite them",
+			ErrorCodeDestinationOldKeyMismatch, types.MetadataOldKey, why, types.MetadataOldKey, types.MetadataKeyCheck)
+	}
+	raw, ok := r.Metadata[types.MetadataKeyCheck]
+	if !ok {
+		return mismatch("the " + types.MetadataKeyCheck + " field is missing")
+	}
+	check, err := types.ParseKeyCheck(raw)
+	if err != nil {
+		return mismatch(err.Error())
+	}
+	key, _ := r.Key.(opencdc.StructuredData)
+	if err := check.VerifyColumns(key); err != nil {
+		return mismatch(err.Error())
+	}
+	// Invariant 3: a key column of another type is not matched by text.
+	// guard: destination-old-key-type tests=^TestDestination_KeyChangeCheckPerType$
+	d.planKeyTypeCheck(idx, tableName, check, p)
+	text, err := json.Marshal(check.New)
+	if err != nil {
+		return mismatch(err.Error())
+	}
+	cols := check.Columns() // sorted
+	args := make([]any, 0, len(cols)+1)
+	args = append(args, string(text))
+	conds := make([]string, 0, len(cols))
+	for i, c := range cols {
+		conds = append(conds, fmt.Sprintf("p.%s = $%d", quoteIdent(c), i+2))
+		args = append(args, d.formatValue(c, key[c]))
+	}
+	p.add(idx, tableName, fmt.Sprintf(keyCheckSQL, quoteIdent(tableName), strings.Join(conds, " AND ")), args, nil)
+	p.writes[len(p.writes)-1].keyCheck = true
+	return nil
+}
+
+// ErrorCodeDestinationOldKeyTypeMismatch prefixes the error for an update whose
+// old key was made from columns of other types than the destination's: the text of
+// a timestamptz is not the same key in a timestamp column (the offset is dropped),
+// a timetz in a time column, a numeric(10,2) value rounds into numeric(10,0), a
+// bigint overflows an integer. The check and the delete would both read the text
+// through the destination column's input function and could agree on the wrong
+// row, so the record is refused (types.SameKeyType lists the exact equivalences).
+const ErrorCodeDestinationOldKeyTypeMismatch = "postgres.destination.old_key_type_mismatch"
+
+// keyTypeCheckSQL fails, by dividing by zero when the subselect is reached, unless
+// every key column of the destination table has a type the source's is allowed
+// to be read into ($1: a JSON array of {col, types, bases} with the allowed
+// format_type names of the column and of its base type; $2: the table; $3: the
+// number of key columns). It runs in the batch's transaction, on the batch's
+// connection and before any delete, so a type changed after the plan was made, or
+// a connection that was replaced, is judged by what the batch will actually
+// write. A domain must have the same name and a base type (resolved through any
+// number of domains, with its modifier) that is allowed too: a destination
+// domain of the source's name over timestamp is not the source's over timestamptz.
+const keyTypeCheckSQL = `SELECT CASE WHEN (
+	SELECT count(*) FROM json_to_recordset($1::json) AS w(col text, types text[], bases text[])
+	JOIN (
+		SELECT a.attname AS col, format_type(a.atttypid, a.atttypmod) AS typ,
+			(WITH RECURSIVE d(oid, md, depth) AS (
+				SELECT a.atttypid, a.atttypmod, 0
+				UNION ALL
+				SELECT t.typbasetype, t.typtypmod, d.depth + 1 FROM d JOIN pg_type t ON t.oid = d.oid AND t.typtype = 'd')
+			 SELECT format_type(oid, md) FROM d ORDER BY depth DESC LIMIT 1) AS base
+		FROM pg_attribute a
+		WHERE a.attrelid = $2::text::regclass AND a.attnum > 0 AND NOT a.attisdropped
+	) h ON h.col = w.col AND h.typ = ANY (w.types) AND h.base = ANY (w.bases)
+) = $3::int AND (SELECT count(*) FROM %s WHERE false) = 0 THEN 1 ELSE (SELECT 1 / count(*) FROM pg_class WHERE false) END`
+
+// keyTypeCheckQuery is keyTypeCheckSQL for a destination table (quoted). The
+// check reads only catalogs, which take no lock on the table; the reference to the
+// table in it (a scan that returns no row) takes ACCESS SHARE on it for the rest
+// of the transaction, so an ALTER of a key column waits for the batch to commit
+// instead of landing between the check and the delete. In the caching query modes
+// the schema guard at the end of the batch rolls such a batch back; in exec and
+// simple_protocol there is no guard, and this lock is what closes the window.
+func keyTypeCheckQuery(quotedTable string) string {
+	return fmt.Sprintf(keyTypeCheckSQL, quotedTable)
+}
+
+// planKeyTypeCheck queues keyTypeCheckSQL for the record's old key. Nothing is
+// read during planning: the comparison is made by the database in the batch.
+func (d *Destination) planKeyTypeCheck(idx int, tableName string, check types.KeyCheck, p *writePlan) {
+	type want struct {
+		Col   string   `json:"col"`
+		Types []string `json:"types"`
+		Bases []string `json:"bases"`
+	}
+	cols := check.Columns()
+	wants := make([]want, len(cols))
+	for i, c := range cols {
+		wants[i] = want{Col: c, Types: types.AllowedKeyTypes(check.Types[c]), Bases: types.AllowedKeyTypes(check.Bases[c])}
+	}
+	raw, _ := json.Marshal(wants) // slices of strings: it cannot fail
+	p.add(idx, tableName, keyTypeCheckQuery(quoteIdent(tableName)), []any{string(raw), quoteIdent(tableName), len(cols)}, nil)
+	p.writes[len(p.writes)-1].keyTypeCheck = true
+}
+
+// planOldKeyDelete adds the delete of the row under the record's old key
+// (types.MetadataOldKey), when it has one, before the record's own upsert. An
+// update without it is written as before.
+func (d *Destination) planOldKeyDelete(ctx context.Context, idx int, r opencdc.Record, p *writePlan) error {
+	raw, ok := r.Metadata[types.MetadataOldKey]
+	if !ok {
+		return nil
+	}
+	old, err := types.ParseOldKey(raw)
+	// Invariant 3: an old key that cannot be read is not skipped.
+	// guard: destination-old-key-invalid tests=^TestDestination_KeyChange$
+	if err != nil {
+		return fmt.Errorf("%s: the update record's %s metadata is unusable: %w. "+
+			"Fix: send the old key as a JSON object of the key columns' values, or remove the metadata field",
+			ErrorCodeDestinationOldKeyInvalid, types.MetadataOldKey, err)
+	}
+	tableName, err := d.getTableName(r)
+	if err != nil {
+		return fmt.Errorf("failed to get table name for update: %w", err)
+	}
+	// Invariant 3: an old key that is not the record's own is not applied.
+	// guard: destination-old-key-mismatch tests=^TestDestination_KeyChange$
+	if err := d.verifyOldKey(idx, r, tableName, p); err != nil {
+		return err
+	}
+	del := r
+	del.Operation = opencdc.OperationDelete
+	key := make(opencdc.StructuredData, len(old))
+	for col, text := range old {
+		key[col] = text // bound as text: Postgres parses it with the column's input function
+	}
+	del.Key = key
+	del.Payload = opencdc.Change{}
+	return d.remove(ctx, idx, del, p)
 }
 
 // handleDelete adds a query to the batch that deletes the record from the
