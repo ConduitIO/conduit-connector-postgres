@@ -17,6 +17,7 @@ package logrepl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -278,6 +279,14 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 	newHandler := func() *CDCHandler {
 		return &CDCHandler{
 			compositeKeys: map[string][]string{"c": {"a", "b"}},
+			loadTypeName: func(_ context.Context, oid uint32, _ int32) (keyTypeNames, error) {
+				names := map[uint32]string{23: "integer", 25: "text", 700: "real", 869: "inet", 1184: "timestamp with time zone", 3802: "jsonb"}
+				if n, ok := names[oid]; ok {
+					return keyTypeNames{Name: n, Base: n}, nil
+				}
+				n := fmt.Sprintf("type%d", oid)
+				return keyTypeNames{Name: n, Base: n}, nil
+			},
 			loadTypeKind: func(_ context.Context, oid uint32) (typeKind, error) {
 				switch oid {
 				case 20001: // an enum
@@ -303,6 +312,7 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 		newValues   map[string]any
 		want        map[string]string
 		wantStopped bool
+		wantReason  string // a substring of the stop's reason
 		rel         *pglogrepl.RelationMessage
 		deferrable  bool
 	}{
@@ -328,6 +338,8 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 		{name: "a domain over int4 is carried", old: tup("1", "q", "n"), new: tup("2", "q", "x"), newValues: full, rel: relOf(20002, 25), want: map[string]string{"a": "1", "b": "q"}},
 		{name: "a domain over a domain over float8 is not", old: tup("1", "q", "n"), new: tup("2", "q", "x"), newValues: full, rel: relOf(20003, 25), wantStopped: true},
 		{name: "an array is not", old: tup("{1}", "q", "n"), new: tup("{2}", "q", "x"), newValues: full, rel: relOf(20005, 25), wantStopped: true},
+		{name: "inet is not", old: tup("10.0.0.1", "q", "n"), new: tup("10.0.0.2", "q", "x"), newValues: full, rel: relOf(869, 25), wantStopped: true, wantReason: "has the type inet"},
+		{name: "jsonb is not", old: tup(`{"a": 1}`, "q", "n"), new: tup(`{"a": 2}`, "q", "x"), newValues: full, rel: relOf(3802, 25), wantStopped: true, wantReason: "has the type jsonb"},
 		{name: "a float is not (float4 to float8 leaves a stale row)", old: tup("0.100000001", "q", "n"), new: tup("0.2", "q", "x"), newValues: full, rel: relOf(700, 25), wantStopped: true},
 		{name: "a type that cannot be resolved is not", old: tup("1", "q", "n"), new: tup("2", "q", "x"), newValues: full, rel: relOf(29999, 25), wantStopped: true},
 	} {
@@ -345,6 +357,12 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 			if tc.wantStopped {
 				is.True(err != nil)
 				is.True(strings.HasPrefix(err.Error(), ErrorCodeKeyChangeUnsupported+": "))
+				if tc.wantReason != "" {
+					is.True(strings.Contains(err.Error(), tc.wantReason)) // the reason names the type
+					// and the rule, not only floats and arrays
+					is.True(strings.Contains(err.Error(), "not one of the types whose old value can be carried"))
+					is.True(!strings.Contains(err.Error(), "(a float or an array)"))
+				}
 				return
 			}
 			is.NoErr(err)

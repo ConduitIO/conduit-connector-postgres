@@ -512,7 +512,7 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 		case i >= len(msg.OldTuple.Columns) || msg.OldTuple.Columns[i].DataType != pglogrepl.TupleDataTypeText:
 			reason = fmt.Sprintf("the old tuple carries no text value for the key column %q", c)
 		case !h.keyTypeCarried(ctx, rel.Columns[i].DataType):
-			reason = fmt.Sprintf("the key column %q has a type (OID %d) whose text is not carried (a float or an array)", c, rel.Columns[i].DataType)
+			reason = h.uncarriedKeyTypeReason(ctx, c, rel.Columns[i])
 		case !utf8.Valid(msg.OldTuple.Columns[i].Data):
 			reason = fmt.Sprintf("the old value of the key column %q is not valid UTF-8", c)
 		}
@@ -548,6 +548,20 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 		return nil, "", fmt.Errorf("failed to encode the key check: %w", err)
 	}
 	return old, check, nil
+}
+
+// uncarriedKeyTypeReason says why the old value of key column c cannot be carried:
+// its type is not one of oldKeyTypes (nor an enum, nor a domain over one). It names
+// the type as format_type writes it when the catalog can say, and the OID when
+// not. The error code stays the same; only this text names the rule.
+func (h *CDCHandler) uncarriedKeyTypeReason(ctx context.Context, c string, rc *pglogrepl.RelationMessageColumn) string {
+	typ := fmt.Sprintf("with OID %d", rc.DataType)
+	if n, err := h.keyTypeName(ctx, rc.DataType, rc.TypeModifier); err == nil && n.Name != "" {
+		typ = n.Name
+	}
+	return fmt.Sprintf("the key column %q has the type %s, which is not one of the types whose old value can be carried "+
+		"(boolean, bytea, name, integers, oid, numeric, text and character types, uuid, date, time, timestamp, interval, "+
+		"enums, and domains over these); a float, an array or any other type stops a key-changing update", c, typ)
 }
 
 // columnMissingFrom returns the first column of rel that values has no entry for,
