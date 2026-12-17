@@ -54,8 +54,14 @@ jobs:
           mode: build
           connector-name: postgres
           version: ${{ github.ref_name }}
+          # The version ldflag matches .goreleaser.yml: without it the signed
+          # binary reports "(devel)" as its connector version. The symbol path
+          # is the Go module path; update it together with .goreleaser.yml if
+          # the module is renamed (a stale -X path is silently ignored).
           build-command: |
-            CGO_ENABLED=0 go build -o "$OUTPUT_PATH" ./cmd/connector
+            CGO_ENABLED=0 go build \
+              -ldflags "-s -w -X 'github.com/conduitio/conduit-connector-postgres.version=${GITHUB_REF_NAME}'" \
+              -o "$OUTPUT_PATH" ./cmd/connector
 
       - name: Format subjects for the SLSA generator
         id: hash
