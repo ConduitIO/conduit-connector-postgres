@@ -881,12 +881,12 @@ func (d *Destination) execBatch(ctx context.Context, b *pgx.Batch, p *writePlan)
 	default:
 		w := p.writes[firstIdx]
 		var pgErr *pgconn.PgError
+		// A data exception (class 22) of the check statement is the refusal: a
+		// rewritten value that does not parse as the column's type (22P02, 22007), a
+		// text that does not fit it (22003, 22001), or the division by zero itself.
 		// Invariant 3: a key that is not the one the old key was emitted with
 		// rolls the whole batch back, and nothing was deleted.
 		// guard: destination-old-key-check-refuses tests=^TestDestination_KeyChangeCheckPerType$
-		// A data exception (class 22) of the check statement is the same refusal: a
-		// rewritten value that does not parse as the column's type (22P02, 22007), a
-		// text that does not fit it (22003, 22001), or the division by zero itself.
 		if w.keyCheck && errors.As(firstErr, &pgErr) && strings.HasPrefix(pgErr.Code, "22") {
 			return "", fmt.Errorf("%s: the update record %d for table %q has a Key that is not the key its %s was emitted with "+
 				"(the values differ from %s), as after a processor that rewrote the key. Nothing in the batch was written. "+
