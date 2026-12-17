@@ -17,16 +17,19 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"math/rand"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/source/types"
 	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/matryer/is"
-	"pgregory.net/rapid"
 )
 
 // The tests in this file cover an update that carries its old key
@@ -55,13 +58,11 @@ func newKeyDestinationURL(ctx context.Context, t *testing.T, table, url string) 
 
 // keyChangeRec is what the source emits for an update from oldID to id.
 func keyChangeRec(table string, oldKey string, key opencdc.StructuredData, v string) opencdc.Record {
-	cols := make([]string, 0, len(key))
 	values := make(map[string]string, len(key))
 	for c, x := range key {
-		cols = append(cols, c)
 		values[c] = fmt.Sprint(x)
 	}
-	check, err := types.NewKeyCheck(cols, cols, values).Encode()
+	check, err := types.NewKeyCheck(values).Encode()
 	if err != nil {
 		panic(err)
 	}
@@ -282,7 +283,7 @@ func TestDestination_KeyChangeRollsBackAndReplays(t *testing.T) {
 	is.Equal(dstRows(ctx, t, conn, table, "id"), []string{"3", "4", "20"})
 }
 
-// TestDestination_KeyChangeConvergesProperty: for random sequences of insert,
+// TestDestination_KeyChangeConvergesToTheModel: for random sequences of insert,
 // update, key-changing update and delete, the destination ends with exactly the
 // rows of a real table that the same operations were run against. The expected
 // state is the model table's, as Postgres applied the operations, not a model of
@@ -291,9 +292,20 @@ func TestDestination_KeyChangeRollsBackAndReplays(t *testing.T) {
 // operation (a key-changing update carries its old key and its key check), the
 // batch boundaries are random, and a replay of the whole sequence from an empty
 // destination ends the same.
-func TestDestination_KeyChangeConvergesProperty(t *testing.T) { //nolint:gocyclo // one generator, one case per operation
+//
+// It is a seeded loop, not a rapid property: it needs a database, and the nightly
+// property run (-run Property, 20000 checks) starts none. The seed is logged;
+// CONDUIT_COMPOSITE_SEED reruns one.
+func TestDestination_KeyChangeConvergesToTheModel(t *testing.T) { //nolint:gocyclo // one generator, one case per operation
 	ctx := test.Context(t)
 	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	seed := time.Now().UnixNano()
+	if v, err := strconv.ParseInt(os.Getenv("CONDUIT_COMPOSITE_SEED"), 10, 64); err == nil {
+		seed = v
+	}
+	t.Logf("seed %d", seed)
+	rng := rand.New(rand.NewSource(seed)) //nolint:gosec // a test seed
+
 	table, model := test.RandomIdentifier(t), test.RandomIdentifier(t)
 	for _, name := range []string{table, model} {
 		if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (a int, b text, v int, PRIMARY KEY (a, b))", name)); err != nil {
@@ -307,16 +319,19 @@ func TestDestination_KeyChangeConvergesProperty(t *testing.T) { //nolint:gocyclo
 		a int
 		b string
 	}
-	rapid.Check(t, func(rt *rapid.T) {
+	newKey := func() key { return key{rng.Intn(4), "xyz"[rng.Intn(3):][:1]} }
+	toKey := func(k key) opencdc.StructuredData { return opencdc.StructuredData{"a": k.a, "b": k.b} }
+
+	for round := range 150 {
 		for _, name := range []string{table, model} {
 			if _, err := conn.Exec(ctx, "TRUNCATE "+name); err != nil {
-				rt.Fatal(err)
+				t.Fatal(err)
 			}
 		}
 		exists := func(k key) bool {
 			var n int
 			if err := conn.QueryRow(ctx, "SELECT count(*) FROM "+model+" WHERE a = $1 AND b = $2", k.a, k.b).Scan(&n); err != nil {
-				rt.Fatal(err)
+				t.Fatal(err)
 			}
 			return n > 0
 		}
@@ -324,14 +339,10 @@ func TestDestination_KeyChangeConvergesProperty(t *testing.T) { //nolint:gocyclo
 			_, err := conn.Exec(ctx, sql, args...)
 			return err == nil
 		}
-		keyGen := rapid.Custom(func(rt *rapid.T) key {
-			return key{rapid.IntRange(0, 3).Draw(rt, "a"), rapid.SampledFrom([]string{"x", "y", "z"}).Draw(rt, "b")}
-		})
-		toKey := func(k key) opencdc.StructuredData { return opencdc.StructuredData{"a": k.a, "b": k.b} }
 		var recs []opencdc.Record
-		for i := range rapid.IntRange(1, 25).Draw(rt, "ops") {
-			k := keyGen.Draw(rt, "key")
-			switch rapid.IntRange(0, 3).Draw(rt, "op") {
+		for i := range 1 + rng.Intn(25) {
+			k := newKey()
+			switch rng.Intn(4) {
 			case 0: // insert
 				if !run("INSERT INTO "+model+" VALUES ($1, $2, $3)", k.a, k.b, i) {
 					continue
@@ -347,13 +358,13 @@ func TestDestination_KeyChangeConvergesProperty(t *testing.T) { //nolint:gocyclo
 				r.Payload.After = opencdc.StructuredData{"a": k.a, "b": k.b, "v": i}
 				recs = append(recs, r)
 			case 2: // key change, to a key that Postgres accepts
-				to := keyGen.Draw(rt, "to")
+				to := newKey()
 				if to == k || !exists(k) || !run("UPDATE "+model+" SET a = $3, b = $4 WHERE a = $1 AND b = $2", k.a, k.b, to.a, to.b) {
 					continue
 				}
 				var v int // the row as the source has it after the update: the key moved, the value did not
 				if err := conn.QueryRow(ctx, "SELECT v FROM "+model+" WHERE a = $1 AND b = $2", to.a, to.b).Scan(&v); err != nil {
-					rt.Fatal(err)
+					t.Fatal(err)
 				}
 				r := keyChangeRec(table, fmt.Sprintf(`{"a":"%d","b":%q}`, k.a, k.b), toKey(to), "")
 				r.Payload.After = opencdc.StructuredData{"a": to.a, "b": to.b, "v": v}
@@ -366,26 +377,117 @@ func TestDestination_KeyChangeConvergesProperty(t *testing.T) { //nolint:gocyclo
 			}
 		}
 		if len(recs) == 0 {
-			return
+			continue
 		}
 		want := dstRows(ctx, t, conn, model, "a, b, v")
 
-		for pass := 0; pass < 2; pass++ { // the second pass is a replay after the destination was lost
+		for pass := range 2 { // the second pass is a replay after the destination was lost
 			if pass == 1 {
 				if _, err := conn.Exec(ctx, "TRUNCATE "+table); err != nil {
-					rt.Fatal(err)
+					t.Fatal(err)
 				}
 			}
 			for rest := recs; len(rest) > 0; {
-				n := rapid.IntRange(1, len(rest)).Draw(rt, "batch")
+				n := 1 + rng.Intn(len(rest))
 				if _, err := d.Write(ctx, rest[:n]); err != nil {
-					rt.Fatal(err)
+					t.Fatal(err)
 				}
 				rest = rest[n:]
 			}
 			if got := dstRows(ctx, t, conn, table, "a, b, v"); !slices.Equal(got, want) {
-				rt.Fatalf("pass %d: destination %v, source %v", pass, got, want)
+				t.Fatalf("round %d pass %d (seed %d): destination %v, source %v", round, pass, seed, got, want)
 			}
 		}
+	}
+}
+
+// TestDestination_KeyChangeCheckPerType: for every key type the source carries,
+// an update whose Key is what the check says moves the row, and one whose Key was
+// rewritten after the check was made (a processor: another uuid, a shifted
+// timestamp, a rescaled numeric, a truncated date, a lookup) is refused with
+// old_key_mismatch and deletes nothing: the batch is rolled back and the table is
+// as it was. The comparison is the database's, so the Key may take any form its
+// column parses (a Go value, a JSON number, a string).
+func TestDestination_KeyChangeCheckPerType(t *testing.T) {
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	enum, domain := test.RandomIdentifier(t), test.RandomIdentifier(t)
+	ckExecf(ctx, t, conn, "CREATE TYPE %s AS ENUM ('sad', 'ok', 'happy')", enum)
+	ckExecf(ctx, t, conn, "CREATE DOMAIN %s AS int", domain)
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "DROP DOMAIN IF EXISTS "+domain)
+		_, _ = conn.Exec(context.Background(), "DROP TYPE IF EXISTS "+enum)
 	})
+
+	for _, tc := range []struct {
+		name, typ, oldText, newText string
+		good                        any
+		bad                         any // the key after a processor rewrote it
+	}{
+		{"int2", "int2", "1", "2", int64(2), int64(3)},
+		{"int4", "int4", "1", "2", float64(2), float64(3)}, // a JSON number
+		{"int8", "int8", "9223372036854775806", "9223372036854775807", "9223372036854775807", "9223372036854775805"},
+		{"text", "text", "a b", "c d", "c d", "c e"},
+		{"varchar", "varchar(10)", "a", "b", "b", "c"},
+		{"bpchar", "char(3)", "abc", "abd", "abd", "abe"},
+		{"uuid", "uuid", "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"},
+		{"bool", "bool", "f", "t", true, false},
+		{"bytea", "bytea", `\x01`, `\x02`, []byte{2}, []byte{3}},
+		{"numeric", "numeric", "1.50", "2.50", "2.50", "3.50"},
+		{"numeric as a number", "numeric", "1.50", "2.50", float64(2.5), float64(25)}, // rescaled by a processor
+		{"date", "date", "2026-05-06", "2026-05-07", "2026-05-07", "2026-05-06"},      // truncated back onto the neighbour
+		{"time", "time", "10:11:12.5", "11:11:12.5", "11:11:12.5", "10:11:12.5"},
+		{"timetz", "timetz", "10:11:12.5+03", "11:11:12.5+03", "11:11:12.5+03", "11:11:12.5+04"},
+		{"timestamp", "timestamp", "2026-05-06 10:00:00.5", "2026-05-07 10:00:00.5", "2026-05-07T10:00:00.5Z", "2026-05-07T11:00:00.5Z"},
+		{"timestamptz", "timestamptz", "2026-05-06 15:30:00+05:30", "2026-05-07 01:00:00+00", time.Date(2026, 5, 7, 1, 0, 0, 0, time.UTC), time.Date(2026, 5, 7, 2, 0, 0, 0, time.UTC)},
+		{"timestamptz as text", "timestamptz", "2026-05-06 15:30:00+05:30", "2026-05-07 01:00:00+00", "2026-05-07T06:30:00+05:30", "2026-05-07T01:00:00+05:30"}, // the same instant, written in another zone
+		{"interval", "interval", "-1 days -02:00:00", "1 day", "1 day", "2 days"},
+		{"enum", enum, "sad", "ok", "ok", "happy"},
+		{"domain", domain, "1", "2", int64(2), int64(3)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			table := test.RandomIdentifier(t)
+			ckExecf(ctx, t, conn, "CREATE TABLE %s (k %s PRIMARY KEY, v text)", table, tc.typ)
+			t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
+			d := newKeyDestination(ctx, t, table)
+			reset := func() {
+				ckExecf(ctx, t, conn, "TRUNCATE %s", table)
+				_, err := conn.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES ($1::%s, 'v')", table, tc.typ), tc.oldText)
+				is.NoErr(err)
+			}
+			rowsText := func() []string { return dstRows(ctx, t, conn, table, "v") }
+			countRows := func() int {
+				var n int
+				is.NoErr(conn.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n))
+				return n
+			}
+			oldKey := fmt.Sprintf(`{"k":%q}`, tc.oldText)
+			mk := func(key any) opencdc.Record {
+				r := keyChangeRec(table, oldKey, opencdc.StructuredData{"k": key}, "v")
+				check, err := types.NewKeyCheck(map[string]string{"k": tc.newText}).Encode()
+				is.NoErr(err)
+				r.Metadata[types.MetadataKeyCheck] = check
+				return r
+			}
+
+			reset()
+			_, err := d.Write(ctx, []opencdc.Record{mk(tc.good)})
+			is.NoErr(err)
+			is.Equal(countRows(), 1) // moved: the old row is gone, the new one is there
+			var moved bool
+			is.NoErr(conn.QueryRow(ctx, fmt.Sprintf("SELECT k = $1::%s FROM %s", tc.typ, table), tc.newText).Scan(&moved))
+			is.True(moved)
+
+			reset()
+			_, err = d.Write(ctx, []opencdc.Record{mk(tc.bad)})
+			is.True(err != nil)
+			is.True(strings.Contains(err.Error(), ErrorCodeDestinationOldKeyMismatch+": "))
+			is.Equal(countRows(), 1)
+			var old bool
+			is.NoErr(conn.QueryRow(ctx, fmt.Sprintf("SELECT k = $1::%s FROM %s", tc.typ, table), tc.oldText).Scan(&old))
+			is.True(old) // the row under the old key was not deleted, nothing was upserted
+			is.Equal(rowsText(), []string{"v"})
+		})
+	}
 }

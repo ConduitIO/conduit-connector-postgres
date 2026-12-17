@@ -15,49 +15,38 @@
 package types
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"maps"
 	"slices"
-	"strconv"
 )
 
 // MetadataKeyCheck is the record metadata key that binds MetadataOldKey to the
-// record's new Key. Its value is the JSON of a KeyCheck: the key columns, the
-// columns whose value the digest covers, and a digest of those values as the
-// source saw them in the new tuple.
+// record's new Key. Its value is the JSON of a KeyCheck: the text of every key
+// column of the new key, as pgoutput sent it.
 //
-// The old key says which row the update replaces; it is only meaningful next
-// to the key it was emitted with. A processor that transforms the key (a hash, a
-// prefix, a cast) leaves the old key raw, and a delete of the raw value can hit
-// an unrelated row. The destination therefore honours the old key only when
-// the record's current Key still matches the check, and refuses the record
-// otherwise (postgres.destination.old_key_mismatch): applying the update alone
-// would leave the row under its old key, the bug the field exists to fix.
+// The old key is only meaningful next to the key it was emitted with. A processor
+// that transforms the key (a hash, a prefix, a cast, a time zone shift, a lookup)
+// leaves the old key raw, and a delete of the raw value can hit an unrelated row.
+// The destination therefore compares the record's current Key with this text in
+// the database, through each column's own input function, before it deletes
+// anything, and refuses the record when they differ
+// (postgres.destination.old_key_mismatch). Postgres does the comparison because
+// the Key a destination sees (a Go value after JSON, Avro or a processor) and
+// the text of the new tuple have no common canonical form in Go; in the database
+// both are values of the column's type, and equal means equal.
 const MetadataKeyCheck = "postgres.key.check"
 
 // KeyCheck is the decoded value of MetadataKeyCheck.
 type KeyCheck struct {
-	// Cols are the key columns, sorted.
-	Cols []string `json:"cols"`
-	// With are the key columns whose value the digest covers, sorted: the
-	// integer and text columns, whose value is the same string in a JSON or an
-	// Avro record and after a processor that left it alone. The other columns are
-	// covered by name only.
-	With []string `json:"with"`
-	// Sum is the hex SHA-256 of the covered values (keySum).
-	Sum string `json:"sum"`
+	// New is the text of each key column of the new key.
+	New map[string]string `json:"new"`
 }
 
-// NewKeyCheck builds the check of a key: cols are its columns, with the ones
-// to cover, values the text of each covered column.
-func NewKeyCheck(cols, with []string, values map[string]string) KeyCheck {
-	c := KeyCheck{Cols: slices.Sorted(slices.Values(cols)), With: slices.Sorted(slices.Values(with))}
-	c.Sum = keySum(c.With, func(col string) string { return values[col] })
-	return c
+// NewKeyCheck builds the check of a key from the text of its columns.
+func NewKeyCheck(text map[string]string) KeyCheck {
+	return KeyCheck{New: maps.Clone(text)}
 }
 
 // Encode returns the JSON of the check.
@@ -72,86 +61,28 @@ func ParseKeyCheck(s string) (KeyCheck, error) {
 	if err := json.Unmarshal([]byte(s), &k); err != nil {
 		return KeyCheck{}, fmt.Errorf("not a key check: %w", err)
 	}
-	if len(k.Cols) == 0 || k.Sum == "" {
-		return KeyCheck{}, errors.New("a key check names no columns or no digest")
+	if len(k.New) == 0 {
+		return KeyCheck{}, errors.New("a key check names no columns")
 	}
 	return k, nil
 }
 
-func keySum(with []string, text func(string) string) string {
-	h := sha256.New()
-	for _, c := range with {
-		t := text(c)
-		fmt.Fprintf(h, "%d:%s=%d:%s;", len(c), c, len(t), t)
-	}
-	return hex.EncodeToString(h.Sum(nil))
+// Columns returns the key columns, sorted.
+func (k KeyCheck) Columns() []string {
+	return slices.Sorted(maps.Keys(k.New))
 }
 
-// Verify reports why key is not the key this check was made for, or nil when it
-// is: the same columns, and the same value in every covered column. A covered
-// column whose value is no longer an integer or a string (a processor changed
-// its type) does not match.
-func (k KeyCheck) Verify(key map[string]any) error {
-	if len(key) != len(k.Cols) {
-		return fmt.Errorf("the key has %d columns, the check %d", len(key), len(k.Cols))
+// VerifyColumns reports why key does not have the columns of this check, or nil.
+// The values are compared by the database (the destination's key check
+// statement), not here.
+func (k KeyCheck) VerifyColumns(key map[string]any) error {
+	if len(key) != len(k.New) {
+		return fmt.Errorf("the key has %d columns, the check %d", len(key), len(k.New))
 	}
-	for _, c := range k.Cols {
+	for c := range k.New {
 		if _, ok := key[c]; !ok {
 			return fmt.Errorf("the key has no column %q", c)
 		}
 	}
-	text := make(map[string]string, len(k.With))
-	for _, c := range k.With {
-		t, ok := canonText(key[c])
-		if !ok {
-			return fmt.Errorf("the value of the key column %q is not an integer or a string", c)
-		}
-		text[c] = t
-	}
-	if keySum(k.With, func(c string) string { return text[c] }) != k.Sum {
-		return errors.New("the key's values are not the ones the old key was emitted with")
-	}
 	return nil
-}
-
-// canonText is the text of an integer or a string key value as it is in the new
-// tuple: the decimal of an integer (a JSON number that is a whole number below
-// 2^53 is one), the string itself.
-func canonText(v any) (string, bool) {
-	switch t := v.(type) {
-	case string:
-		return t, true
-	case int:
-		return strconv.FormatInt(int64(t), 10), true
-	case int8:
-		return strconv.FormatInt(int64(t), 10), true
-	case int16:
-		return strconv.FormatInt(int64(t), 10), true
-	case int32:
-		return strconv.FormatInt(int64(t), 10), true
-	case int64:
-		return strconv.FormatInt(t, 10), true
-	case uint:
-		return strconv.FormatUint(uint64(t), 10), true
-	case uint8:
-		return strconv.FormatUint(uint64(t), 10), true
-	case uint16:
-		return strconv.FormatUint(uint64(t), 10), true
-	case uint32:
-		return strconv.FormatUint(uint64(t), 10), true
-	case uint64:
-		return strconv.FormatUint(t, 10), true
-	case float64:
-		if t != math.Trunc(t) || math.Abs(t) >= 1<<53 {
-			return "", false
-		}
-		return strconv.FormatInt(int64(t), 10), true
-	case json.Number:
-		n, err := t.Int64()
-		if err != nil {
-			return "", false
-		}
-		return strconv.FormatInt(n, 10), true
-	}
-	return "", false
 }

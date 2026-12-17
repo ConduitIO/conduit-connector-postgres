@@ -731,6 +731,9 @@ type plannedWrite struct {
 	args   []any
 	table  string
 	record int // the record's index in the slice Write was given
+	// keyCheck marks the statement that verifies an old key (keyCheckSQL): its
+	// division by zero is the refusal, not a failure of the database.
+	keyCheck bool
 	// columns names the column of each argument, for the errors of a value
 	// the column cannot store (nameUnnamedColumn); nil when unknown.
 	columns []string
@@ -877,6 +880,16 @@ func (d *Destination) execBatch(ctx context.Context, b *pgx.Batch, p *writePlan)
 		return "", fmt.Errorf("failed to verify the schema of table %q: %w", p.tables[firstIdx-nWrites], scrubExecError(firstErr))
 	default:
 		w := p.writes[firstIdx]
+		// Invariant 3: a key that is not the one the old key was emitted with
+		// rolls the whole batch back, and nothing was deleted.
+		// guard: destination-old-key-check-refuses tests=^TestDestination_KeyChangeCheckPerType$
+		var pgErr *pgconn.PgError
+		if w.keyCheck && errors.As(firstErr, &pgErr) && pgErr.Code == "22012" {
+			return "", fmt.Errorf("%s: the update record %d for table %q has a Key that is not the key its %s was emitted with "+
+				"(the values differ from %s), as after a processor that rewrote the key. Nothing in the batch was written. "+
+				"A processor that changes the key must rewrite or drop both metadata fields",
+				ErrorCodeDestinationOldKeyMismatch, w.record, w.table, types.MetadataOldKey, types.MetadataKeyCheck)
+		}
 		return "", fmt.Errorf("failed to execute query for record %d (table %q): %w", w.record, w.table, scrubExecError(firstErr))
 	}
 }
@@ -1283,8 +1296,22 @@ const ErrorCodeDestinationOldKeyInvalid = "postgres.destination.old_key_invalid"
 // to this record can hit an unrelated row.
 const ErrorCodeDestinationOldKeyMismatch = "postgres.destination.old_key_mismatch"
 
-// verifyOldKey checks that the record's old key belongs to its current Key.
-func verifyOldKey(r opencdc.Record) error {
+// keyCheckSQL fails, by dividing by zero when the subselect is reached, unless
+// the key columns' values bound as $2... are the values the new key's text
+// ($1, a JSON object of column to text) parses to through each column's own
+// input function. The comparison is the database's: equal values of the
+// column's type are equal, whatever form the record's Key took on the way
+// (JSON, Avro, a processor). The failing branch is a subselect so the planner
+// does not fold it while planning.
+const keyCheckSQL = "SELECT CASE WHEN EXISTS (SELECT 1 FROM json_populate_record(NULL::%s, $1::json) AS p WHERE %s) " +
+	"THEN 1 ELSE (SELECT 1 / count(*) FROM pg_class WHERE false) END"
+
+// verifyOldKey checks that the record's old key belongs to its current Key: the
+// check names the Key's columns (here), and the Key's values are the ones the
+// check's text parses to (in the database, keyCheckSQL, in the batch's
+// transaction before any delete). Anything else is
+// ErrorCodeDestinationOldKeyMismatch.
+func (d *Destination) verifyOldKey(idx int, r opencdc.Record, tableName string, p *writePlan) error {
 	mismatch := func(why string) error {
 		return fmt.Errorf("%s: the update record's %s is not bound to its key: %s. "+
 			"A processor that changes the key must rewrite or drop the %s and %s metadata fields. "+
@@ -1300,9 +1327,23 @@ func verifyOldKey(r opencdc.Record) error {
 		return mismatch(err.Error())
 	}
 	key, _ := r.Key.(opencdc.StructuredData)
-	if err := check.Verify(key); err != nil {
+	if err := check.VerifyColumns(key); err != nil {
 		return mismatch(err.Error())
 	}
+	text, err := json.Marshal(check.New)
+	if err != nil {
+		return mismatch(err.Error())
+	}
+	cols := check.Columns() // sorted
+	args := make([]any, 0, len(cols)+1)
+	args = append(args, string(text))
+	conds := make([]string, 0, len(cols))
+	for i, c := range cols {
+		conds = append(conds, fmt.Sprintf("p.%s = $%d", quoteIdent(c), i+2))
+		args = append(args, d.formatValue(c, key[c]))
+	}
+	p.add(idx, tableName, fmt.Sprintf(keyCheckSQL, quoteIdent(tableName), strings.Join(conds, " AND ")), args, nil)
+	p.writes[len(p.writes)-1].keyCheck = true
 	return nil
 }
 
@@ -1324,7 +1365,11 @@ func (d *Destination) planOldKeyDelete(ctx context.Context, idx int, r opencdc.R
 	}
 	// Invariant 3: an old key that is not the record's own is not applied.
 	// guard: destination-old-key-mismatch tests=^TestDestination_KeyChange$
-	if err := verifyOldKey(r); err != nil {
+	tableName, err := d.getTableName(r)
+	if err != nil {
+		return fmt.Errorf("failed to get table name for update: %w", err)
+	}
+	if err := d.verifyOldKey(idx, r, tableName, p); err != nil {
 		return err
 	}
 	del := r

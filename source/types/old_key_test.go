@@ -53,37 +53,20 @@ func TestParseOldKey(t *testing.T) {
 
 func TestKeyCheck(t *testing.T) {
 	is := is.New(t)
-	kc := NewKeyCheck([]string{"b", "a", "ts"}, []string{"b", "a"}, map[string]string{"a": "5", "b": "x"})
+	kc := NewKeyCheck(map[string]string{"b": "x", "a": "5"})
 	enc, err := kc.Encode()
 	is.NoErr(err)
 	got, err := ParseKeyCheck(enc)
 	is.NoErr(err)
+	is.Equal(got.Columns(), []string{"a", "b"})
 
-	for _, tc := range []struct {
-		name string
-		key  map[string]any
-		ok   bool
-	}{
-		{"the key it was made for, as Avro has it", map[string]any{"a": int32(5), "b": "x", "ts": "anything"}, true},
-		{"as JSON has it", map[string]any{"a": float64(5), "b": "x", "ts": 12.5}, true},
-		{"a covered value changed", map[string]any{"a": int64(6), "b": "x", "ts": "t"}, false},
-		{"a covered value became text", map[string]any{"a": "5", "b": "x", "ts": "t"}, true}, // the same text
-		{"a covered value became a float", map[string]any{"a": 5.5, "b": "x", "ts": "t"}, false},
-		{"a covered value became bytes", map[string]any{"a": []byte("5"), "b": "x", "ts": "t"}, false},
-		{"a column renamed", map[string]any{"a": 5, "b": "x", "uts": "t"}, false},
-		{"a column added", map[string]any{"a": 5, "b": "x", "ts": "t", "c": 1}, false},
-		{"a column dropped", map[string]any{"a": 5, "b": "x"}, false},
-		{"a whole number beyond 2^53 is not exact", map[string]any{"a": float64(1 << 60), "b": "x", "ts": "t"}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			is := is.New(t)
-			err := got.Verify(tc.key)
-			is.Equal(err == nil, tc.ok)
-		})
-	}
+	is.NoErr(got.VerifyColumns(map[string]any{"a": int32(5), "b": "x"}))
+	is.True(got.VerifyColumns(map[string]any{"a": 5, "uts": "x"}) != nil)       // a column renamed
+	is.True(got.VerifyColumns(map[string]any{"a": 5, "b": "x", "c": 1}) != nil) // a column added
+	is.True(got.VerifyColumns(map[string]any{"a": 5}) != nil)                   // a column dropped
 
 	_, err = ParseKeyCheck("")
 	is.True(err != nil)
-	_, err = ParseKeyCheck(`{"cols":[],"with":[],"sum":""}`)
+	_, err = ParseKeyCheck(`{"new":{}}`)
 	is.True(err != nil)
 }

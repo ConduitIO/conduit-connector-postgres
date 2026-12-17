@@ -18,6 +18,7 @@ dbz-tuple-shape-skew
 delete-key-all-columns
 destination-exact-codec-check
 destination-float-to-integer-exact
+destination-old-key-check-refuses
 destination-old-key-delete
 destination-old-key-invalid
 destination-old-key-mismatch

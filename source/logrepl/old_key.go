@@ -44,12 +44,6 @@ var oldKeyTypes = map[uint32]bool{
 	1700: true, 2950: true,
 }
 
-// keyCheckTypes are the types whose value the key check covers: the integers
-// and the text types, whose value is the same string wherever the record has
-// been (JSON, Avro, a processor that left it alone). Other key columns are
-// covered by name only.
-var keyCheckTypes = map[uint32]bool{20: true, 21: true, 23: true, 25: true, 1043: true}
-
 // typeKind is what pg_type says about a type that is not a built-in one.
 type typeKind struct {
 	// Enum is true for an enum type.
@@ -123,17 +117,12 @@ func (h *CDCHandler) keyTypeCarried(ctx context.Context, oid uint32) bool {
 	return false
 }
 
-// keyCheckOf is the value of types.MetadataKeyCheck for the new key: the key
-// columns, the ones whose value the digest covers, and the digest. oid(i) is the
-// type of column i of cols and text(i) the text of its new value.
-func keyCheckOf(cols []string, oid func(int) uint32, text func(int) string) (string, error) {
-	var with []string
-	values := make(map[string]string)
+// keyCheckOf is the value of types.MetadataKeyCheck for the new key: the text of
+// each key column as pgoutput sent it.
+func keyCheckOf(cols []string, text func(int) string) (string, error) {
+	values := make(map[string]string, len(cols))
 	for i, c := range cols {
-		if keyCheckTypes[oid(i)] {
-			with = append(with, c)
-			values[c] = text(i)
-		}
+		values[c] = text(i)
 	}
-	return types.NewKeyCheck(cols, with, values).Encode()
+	return types.NewKeyCheck(values).Encode()
 }

@@ -442,7 +442,8 @@ func (h *CDCHandler) updateMetadata(rel *pglogrepl.RelationMessage, rawJSON, raw
 
 // oldKeyOf returns the old key, in the form carried in the record metadata
 // (types.MetadataOldKey: key column to the text of its old value, as pgoutput
-// sent it) and the check that binds it to the new key (types.MetadataKeyCheck),
+// sent it) and the check that binds it to the new key (types.MetadataKeyCheck: the
+// text of the new key),
 // of an UPDATE that changes a primary key column; both are empty when the key is
 // unchanged. It compares the key columns' values (the comparison the Debezium
 // mode uses), not the presence of an old tuple: USING INDEX sends a K tuple and
@@ -526,17 +527,15 @@ func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessag
 				fmt.Sprintf("the new row has no value for the column %q (an unchanged TOASTed value, which only REPLICA IDENTITY FULL backfills)", rc.Name))
 		}
 	}
-	check, err = keyCheckOf(cols,
-		func(n int) uint32 { return rel.Columns[idx[n]].DataType },
-		func(n int) string {
-			// The new tuple's text for the column; an unchanged TOASTed key column
-			// is read from the old tuple (it did not change).
-			col := msg.NewTuple.Columns[idx[n]]
-			if col.DataType != pglogrepl.TupleDataTypeText {
-				col = msg.OldTuple.Columns[idx[n]]
-			}
-			return string(col.Data)
-		})
+	check, err = keyCheckOf(cols, func(n int) string {
+		// The new tuple's text for the column; an unchanged TOASTed key column is
+		// read from the old tuple (it did not change).
+		col := msg.NewTuple.Columns[idx[n]]
+		if col.DataType != pglogrepl.TupleDataTypeText {
+			col = msg.OldTuple.Columns[idx[n]]
+		}
+		return string(col.Data)
+	})
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to encode the key check: %w", err)
 	}

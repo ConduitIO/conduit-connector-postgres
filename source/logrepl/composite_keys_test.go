@@ -361,9 +361,6 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 		is.Equal(got, map[string]string{"a": "1"})
 		kc, err := types.ParseKeyCheck(check)
 		is.NoErr(err)
-		is.NoErr(kc.Verify(map[string]any{"a": int64(5)}))               // the new key, as an Avro record has it
-		is.NoErr(kc.Verify(map[string]any{"a": float64(5)}))             // as a JSON record has it
-		is.True(kc.Verify(map[string]any{"a": int64(6)}) != nil)         // a processor changed the value
-		is.True(kc.Verify(map[string]any{"a": int64(5), "b": 1}) != nil) // or the columns
+		is.Equal(kc.New, map[string]string{"a": "5"}) // the new key's text, as the new tuple has it
 	})
 }

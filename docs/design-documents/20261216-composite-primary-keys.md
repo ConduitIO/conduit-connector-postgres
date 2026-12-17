@@ -337,20 +337,30 @@ arrives with the user type's OID, so it is resolved through `pg_type` (`typtype 
 carried.
 
 **Binding the old key to the new key.** The old key is only meaningful next to the key it was
-emitted with. A processor that transforms key values (hash, prefix, cast) leaves `postgres.key.old`
-raw, and a delete of the raw value can hit an unrelated row. So the source also stamps
-`postgres.key.check`: the key columns, the columns whose value the digest covers (`int2`, `int4`,
-`int8`, `text` and `varchar`: values that are the same string in a JSON record, an Avro record and
-after a processor that left them alone), and a SHA-256 of those values in the new tuple. The
-destination honours the old key only when the record's current Key has exactly those columns and,
-for the covered ones, the same values (`types.KeyCheck.Verify`; a JSON number that is a whole number
-below 2^53 counts as an integer). On a mismatch, or a missing or unreadable check, it refuses the
-record with `postgres.destination.old_key_mismatch`; it does not write the upsert alone, which is
-the stale-row bug again. The other columns (dates, `uuid`, `numeric`, ...) are covered by name
-only: a processor that rewrites such a column but leaves the old key can still delete the wrong
-row, and the README says a processor that changes a key must rewrite or drop both fields. Replaying
-a dead-letter-queue record out of order can delete a row that was later re-inserted under the old
-key; the README says so.
+emitted with. A processor that transforms key values (a hash, a prefix, a cast, a time zone shift,
+a lookup that remaps uuids, a rescale of a numeric) leaves `postgres.key.old` raw, and a delete of
+the raw value can hit an unrelated row. So the source also stamps `postgres.key.check`: the text of
+**every** key column of the new key, as pgoutput sent it (`{"new":{"a":"5","b":"x"}}`). The
+destination does not canonicalise the record's Key in Go, because a Key has no common canonical
+form on the way (a `time.Time`, an RFC 3339 string, a `*big.Rat`, a JSON number, base64 bytes);
+it makes the database compare. Before any delete, in the same batch and transaction, it runs
+`SELECT CASE WHEN EXISTS (SELECT 1 FROM json_populate_record(NULL::<table>, $1::json) AS p WHERE
+p.<col> = $2 AND ...) THEN 1 ELSE (SELECT 1 / count(*) FROM pg_class WHERE false) END`, with the
+check's text as `$1` and the record's Key values, formatted as the upsert formats them, as the other
+parameters. `json_populate_record` parses each text through the column's own input function, so
+both sides of the `=` are values of the column's type and equal means equal in Postgres's sense (a
+numeric `2.50` and `2.5` are one key; two timestamptz in different zones that are one instant are
+one key). A Key that does not match raises a division by zero (the failing branch is a subselect, so
+the planner does not fold it), which rolls the batch back and which the destination reports as
+`postgres.destination.old_key_mismatch`; a Key with other columns than the check, or a missing or
+unreadable check, is refused the same way before anything is queued. Nothing is deleted and nothing
+is upserted in any of those cases. Every carried type is tested with a processor-style rewrite
+(`TestDestination_KeyChangeCheckPerType`: integers, text types, uuid, bool, bytea, numeric, date,
+time, timetz, timestamp, timestamptz, interval, an enum and a domain, with the Key as a Go value, a
+JSON number or a string). A processor that rewrites a key must still rewrite or drop both metadata
+fields, which the README says, but a processor that does not is refused, not trusted. Replaying a
+dead-letter-queue record out of order can delete a row that was later re-inserted under the old
+key, which is the replay's nature; the README says so.
 
 **Destination.** `handleUpdate` reads `postgres.key.old` (`types.ParseOldKey`: a non-empty JSON
 object of strings; a number, `null`, an array or an empty object is an error), verifies the check,
@@ -369,8 +379,8 @@ exists under the new key (a stale row, a replay after a partial application, a k
 same batch) the update is a unique violation where the upsert overwrites it, and when the old row
 is absent (a replay after the commit, a destination that never had it) it affects no row and needs a
 conditional insert in the same statement (a data-modifying CTE), which adds statement shapes to the
-statement cache and the exact-value paths. The stop for an unchanged TOASTed column stays; it is a
-follow-up with its own design.
+statement cache and the exact-value paths. The stop for an unchanged TOASTed column stays; it is
+tracked in #530 with its own design.
 
 **Where the old key cannot be carried, the source stops** with
 `postgres.source.key_change_unsupported`, with the LSNs and the way out (the README runbook):
@@ -401,6 +411,14 @@ that protects against a replaced slot into one that can be talked around by a st
 of keeping the guard is one start under `logrepl.allowWALGap: true`, the same as for "Delete With a
 Missing Key". With the types carried, the stop is rare. The integration test asserts the refusal
 and the resume.
+
+The flag accepts more than the skip the operator means. For the whole start it also accepts a
+**missing slot** (created at the current WAL), a **replaced or unprovable slot**, a **slot moved
+between the identity check and the stream start**, and a **changed WAL history** (a server restored
+from a backup): each is a gap accepted with a warning. So the runbook has the operator check, before
+the start, that the slot's `confirmed_flush_lsn` equals `<c>` exactly, and remove the flag as soon
+as the first record is acked. A narrow opt-in that accepts one typed LSN and keeps every other
+guard is #531.
 
 ### 9. No interim state
 

@@ -555,20 +555,23 @@ specification:
     - **An update that changes a key column** (of a single-column or a composite key) is one
       record: its `Key` is the new key, its metadata `postgres.key.old` is the JSON object of the
       old key columns as the text Postgres sent, and `postgres.key.check` binds the two (the key
-      columns and a digest of the integer and text values of the new key). The Postgres destination
-      deletes the row under the old key and upserts the new one in one transaction. Keys of integer,
+      text of the new key). The Postgres destination checks, in the database and before any
+      delete, that the record's Key is the key the check was made for, then deletes the row under the
+      old key and upserts the new one in one transaction. Keys of integer,
       `numeric`, text, `uuid`, `bool`, `bytea`, date, time, timestamp, `interval`, enum types and
       domains over them are carried. The source stops with `postgres.source.key_change_unsupported`
       where the old key cannot be carried (a float or array key, a `DEFERRABLE` primary key, an
-      unchanged TOASTed column the new row lacks; see "Update That Changes a Primary Key").
+      unchanged TOASTed column the new row lacks,
+      [#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530); see "Update That
+      Changes a Primary Key").
       - **Other destinations** ignore the two fields and keep the old row under its old key. Only
         the Postgres destination moves the row.
-      - **Processors.** A processor that changes the key (a rename, a hash, a prefix, a cast) must
-        rewrite or drop `postgres.key.old` and `postgres.key.check` too. The destination refuses
-        an update whose key no longer matches the check with
-        `postgres.destination.old_key_mismatch`, instead of deleting by the raw old key. Only integer
-        and text key values are in the digest: a processor that rewrites another key column and leaves
-        the fields can still delete the wrong row.
+      - **Processors.** A processor that changes the key (a rename, a hash, a prefix, a cast, a time
+        zone shift, a remap of uuids) must rewrite or drop `postgres.key.old` and `postgres.key.check`
+        too. The destination refuses an update whose Key is not the key the check was made for, for
+        every carried key type, with `postgres.destination.old_key_mismatch`; nothing is deleted or
+        written. The comparison is made by Postgres through the column's own input function, so
+        `2.50` and `2.5`, or one instant in two zones, are the same key.
       - **Dead-letter queue.** Replaying a record out of order can delete a row that was inserted
         again under the old key in the meantime.
       - **A float key** is not carried: a `float4` source key written to a `float8` destination column
@@ -680,10 +683,29 @@ specification:
        Advancing to `<c>` is what skips the transaction. Advancing to the change LSN
        (`<a>`) or to the commit LSN `<b>` itself does not: Postgres replays the transaction
        and the pipeline fails on the same delete.
-    6. Start the pipeline. The advance moved the slot past the pipeline's saved position,
-       so the connector can refuse it with `postgres.source.slot_replaced` (see "Resuming
-       on a replication slot that was replaced"). If it does, start it once with
-       `logrepl.allowWALGap: true`, and remove the setting after a record has been delivered.
+    6. Start the pipeline. The advance moved the slot past the pipeline's saved position, so the
+       connector refuses it once with `postgres.source.slot_replaced` (see "Resuming on a
+       replication slot that was replaced"): a slot past the position with nothing to prove the
+       skipped changes were delivered is what that guard exists to stop, and an advance is exactly
+       that. The way past it is one start under `logrepl.allowWALGap: true`, which accepts more than
+       the skip you mean. For the whole start it also accepts a **missing slot** (created at the
+       current WAL, so everything since is skipped), a **replaced or unprovable slot**, a **slot
+       moved between the identity check and the start of the stream**, and a **changed WAL
+       history** (a server restored from a backup). Each is a gap accepted with only a warning. So:
+       - **Before the start**, check that the slot is exactly where you put it. `ok` must be `t`
+         (`<c>` is the same literal as in step 5); if it is not, do not start:
+
+         ```sql
+         SELECT confirmed_flush_lsn = '<c>'::pg_lsn AS ok, confirmed_flush_lsn
+         FROM pg_replication_slots WHERE slot_name = '<slot name>';
+         ```
+
+       - Start the pipeline with `logrepl.allowWALGap: true`.
+       - **Remove the setting as soon as the first record is acked.** Do not leave it on.
+
+       Skipping the transaction is your decision, taken in step 4. A narrower opt-in, which would
+       accept a slot advanced to exactly one LSN you type and keep every other guard, is tracked in
+       [#531](https://github.com/ConduitIO/conduit-connector-postgres/issues/531).
 
     **Skipping the transaction skips that change, and it skips the whole transaction,
     including its other changes to captured tables.** Skipping data is your decision and the
@@ -727,11 +749,13 @@ specification:
 
     **Diagnosis.** An `UPDATE` changed a primary-key column. Normally that is delivered as one
     update record that carries the old key, and the destination moves the row. The source stops
-    only where the old key cannot be carried, and the error says which: the key column's value
-    is of a type whose text is not carried (a date, a time, a timestamp, an interval, an enum, an
-    array or a domain), or the new row lacks a value (an unchanged TOASTed column, which only `REPLICA IDENTITY FULL` sends
-    in full). An update that leaves the key alone never stops the source, whatever the replica
-    identity sends.
+    only where the old key cannot be carried, and the error says which: the primary key is
+    `DEFERRABLE` (its rows are only unique when the statement ends, so `UPDATE t SET id = id + 1`
+    passes through keys that are still taken and cannot be applied one record at a time), the key
+    column is a float or an array, or the new row lacks a value (an unchanged TOASTed column, which
+    only `REPLICA IDENTITY FULL` sends in full;
+    [#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530)). An update that
+    leaves the key alone never stops the source, whatever the replica identity sends.
 
     **Remediation.** The change is in the WAL and replays on every restart, so it has to be
     skipped, after its effect is applied by hand.
@@ -750,12 +774,29 @@ specification:
     5. Skip the transaction with `SELECT pg_replication_slot_advance('<slot name>', '<c>');`
        (Postgres 11 or later; Postgres 10: see "Delete With a Missing Key", step 5). Advancing
        to `<a>` or `<b>` does not skip it.
-    6. Start the pipeline. The advance moved the slot past the pipeline's saved position,
-       so the connector refuses it once with `postgres.source.slot_replaced` (see "Resuming
-       on a replication slot that was replaced"): a slot past the position with nothing to prove
-       the skipped changes were delivered is what that guard exists to stop, and an advance is
-       exactly that. Start it once with `logrepl.allowWALGap: true`, and remove the setting after
-       a record has been delivered. Skipping the transaction is your decision, taken in step 4.
+    6. Start the pipeline. The advance moved the slot past the pipeline's saved position, so the
+       connector refuses it once with `postgres.source.slot_replaced` (see "Resuming on a
+       replication slot that was replaced"): a slot past the position with nothing to prove the
+       skipped changes were delivered is what that guard exists to stop, and an advance is exactly
+       that. The way past it is one start under `logrepl.allowWALGap: true`, which accepts more than
+       the skip you mean. For the whole start it also accepts a **missing slot** (created at the
+       current WAL, so everything since is skipped), a **replaced or unprovable slot**, a **slot
+       moved between the identity check and the start of the stream**, and a **changed WAL
+       history** (a server restored from a backup). Each is a gap accepted with only a warning. So:
+       - **Before the start**, check that the slot is exactly where you put it. `ok` must be `t`
+         (`<c>` is the same literal as in step 5); if it is not, do not start:
+
+         ```sql
+         SELECT confirmed_flush_lsn = '<c>'::pg_lsn AS ok, confirmed_flush_lsn
+         FROM pg_replication_slots WHERE slot_name = '<slot name>';
+         ```
+
+       - Start the pipeline with `logrepl.allowWALGap: true`.
+       - **Remove the setting as soon as the first record is acked.** Do not leave it on.
+
+       Skipping the transaction is your decision, taken in step 4. A narrower opt-in, which would
+       accept a slot advanced to exactly one LSN you type and keep every other guard, is tracked in
+       [#531](https://github.com/ConduitIO/conduit-connector-postgres/issues/531).
 
     ### Unchanged TOASTed Columns
 
