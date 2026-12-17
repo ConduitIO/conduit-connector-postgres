@@ -26,7 +26,7 @@ import (
 )
 
 // valueHash matches the hash the error carries (internal.KeyHash: 16 hex digits).
-var valueHash = regexp.MustCompile(`value hash [0-9a-f]{16}`)
+var valueHash = regexp.MustCompile(`value hash [0-9a-f]{16}\b`)
 
 // A value Postgres sent that cannot be decoded is record data. The decoder's
 // error repeats it, or part of it (strconv's `parsing "..."`, an array
@@ -75,6 +75,7 @@ func TestRelationSet_DecodeErrorDoesNotContainTheValue(t *testing.T) {
 			// needle (0.02% of salts contain "4711" in 16 hex digits), which made this
 			// test fail about once in a few hundred CI runs. The hash is removed before
 			// looking for the value.
+			is.True(valueHash.MatchString(msg)) // the hash is there to remove: the pattern still matches what KeyHash writes
 			unhashed := valueHash.ReplaceAllString(msg, "value hash <hash>")
 			is.True(!strings.Contains(unhashed, "SECRET"))
 			is.True(!strings.Contains(unhashed, "4711"))
