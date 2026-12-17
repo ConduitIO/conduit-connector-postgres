@@ -35,8 +35,13 @@ import (
 
 func newKeyDestination(ctx context.Context, t *testing.T, table string) sdk.Destination {
 	t.Helper()
+	return newKeyDestinationURL(ctx, t, table, test.RegularConnString)
+}
+
+func newKeyDestinationURL(ctx context.Context, t *testing.T, table, url string) sdk.Destination {
+	t.Helper()
 	d := NewDestination()
-	err := sdk.Util.ParseConfig(ctx, map[string]string{"url": test.RegularConnString, "table": table},
+	err := sdk.Util.ParseConfig(ctx, map[string]string{"url": url, "table": table},
 		d.Config(), Connector.NewSpecification().DestinationParams)
 	if err != nil {
 		t.Fatal(err)
@@ -50,10 +55,20 @@ func newKeyDestination(ctx context.Context, t *testing.T, table string) sdk.Dest
 
 // keyChangeRec is what the source emits for an update from oldID to id.
 func keyChangeRec(table string, oldKey string, key opencdc.StructuredData, v string) opencdc.Record {
+	cols := make([]string, 0, len(key))
+	values := make(map[string]string, len(key))
+	for c, x := range key {
+		cols = append(cols, c)
+		values[c] = fmt.Sprint(x)
+	}
+	check, err := types.NewKeyCheck(cols, cols, values).Encode()
+	if err != nil {
+		panic(err)
+	}
 	return opencdc.Record{
 		Position:  opencdc.Position("p"),
 		Operation: opencdc.OperationUpdate,
-		Metadata:  map[string]string{opencdc.MetadataCollection: table, types.MetadataOldKey: oldKey},
+		Metadata:  map[string]string{opencdc.MetadataCollection: table, types.MetadataOldKey: oldKey, types.MetadataKeyCheck: check},
 		Key:       key,
 		Payload:   opencdc.Change{After: withKey(key, v)},
 	}
@@ -191,6 +206,38 @@ func TestDestination_KeyChange(t *testing.T) {
 		}
 		is.Equal(len(dstRows(ctx, t, conn, table, "id")), 0) // nothing written
 	})
+
+	t.Run("an old key that is not bound to the record's key refuses it", func(t *testing.T) {
+		is := is.New(t)
+		table := test.RandomIdentifier(t)
+		_, err := conn.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id int PRIMARY KEY, v text)", table))
+		is.NoErr(err)
+		t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE "+table) })
+		d := newKeyDestination(ctx, t, table)
+		_, err = d.Write(ctx, []opencdc.Record{rec(opencdc.OperationCreate, table, opencdc.StructuredData{"id": 5}, "c"), rec(opencdc.OperationCreate, table, opencdc.StructuredData{"id": 7}, "d")})
+		is.NoErr(err)
+
+		good := keyChangeRec(table, `{"id":"5"}`, opencdc.StructuredData{"id": 20}, "c")
+		noCheck := good
+		noCheck.Metadata = map[string]string{opencdc.MetadataCollection: table, types.MetadataOldKey: `{"id":"5"}`}
+		badCheck := good
+		badCheck.Metadata = map[string]string{opencdc.MetadataCollection: table, types.MetadataOldKey: `{"id":"5"}`, types.MetadataKeyCheck: "nope"}
+		// A processor hashed, prefixed or cast the key value: the check no longer matches.
+		transformed := good
+		transformed.Key = opencdc.StructuredData{"id": 2000}
+		transformed.Payload.After = opencdc.StructuredData{"id": 2000, "v": "c"}
+		// A processor renamed the key field.
+		renamed := good
+		renamed.Key = opencdc.StructuredData{"uid": 20}
+		renamed.Payload.After = opencdc.StructuredData{"uid": 20, "v": "c"}
+		for name, r := range map[string]opencdc.Record{"no check": noCheck, "unreadable check": badCheck, "value transformed": transformed, "column renamed": renamed} {
+			_, err = d.Write(ctx, []opencdc.Record{r})
+			is.True(err != nil)
+			is.True(strings.Contains(err.Error(), ErrorCodeDestinationOldKeyMismatch+": ")) // "+name+"
+			_ = name
+		}
+		is.Equal(dstRows(ctx, t, conn, table, "id"), []string{"5", "7"}) // nothing written, no delete, no upsert
+	})
 }
 
 // TestDestination_KeyChangeRollsBackAndReplays: the delete of the old key and
@@ -236,19 +283,24 @@ func TestDestination_KeyChangeRollsBackAndReplays(t *testing.T) {
 }
 
 // TestDestination_KeyChangeConvergesProperty: for random sequences of insert,
-// update, key-changing update and delete, as the source emits them (a
-// key-changing update carries its old key), the destination ends with exactly
-// the rows of the source, whatever the batch boundaries, and a replay of the
-// whole sequence leaves it unchanged.
+// update, key-changing update and delete, the destination ends with exactly the
+// rows of a real table that the same operations were run against. The expected
+// state is the model table's, as Postgres applied the operations, not a model of
+// what the destination does with them: an operation Postgres refuses (a key that
+// is taken) is not sent. The records are what the source emits for each
+// operation (a key-changing update carries its old key and its key check), the
+// batch boundaries are random, and a replay of the whole sequence from an empty
+// destination ends the same.
 func TestDestination_KeyChangeConvergesProperty(t *testing.T) {
 	ctx := test.Context(t)
 	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
-	table := test.RandomIdentifier(t)
-	_, err := conn.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (a int, b text, v int, PRIMARY KEY (a, b))", table))
-	if err != nil {
-		t.Fatal(err)
+	table, model := test.RandomIdentifier(t), test.RandomIdentifier(t)
+	for _, name := range []string{table, model} {
+		if _, err := conn.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (a int, b text, v int, PRIMARY KEY (a, b))", name)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE "+name) })
 	}
-	t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE "+table) })
 	d := newKeyDestination(ctx, t, table)
 
 	type key struct {
@@ -256,56 +308,74 @@ func TestDestination_KeyChangeConvergesProperty(t *testing.T) {
 		b string
 	}
 	rapid.Check(t, func(rt *rapid.T) {
-		if _, err := conn.Exec(ctx, "TRUNCATE "+table); err != nil {
-			rt.Fatal(err)
+		for _, name := range []string{table, model} {
+			if _, err := conn.Exec(ctx, "TRUNCATE "+name); err != nil {
+				rt.Fatal(err)
+			}
 		}
-		model := map[key]int{}
-		var recs []opencdc.Record
+		exists := func(k key) bool {
+			var n int
+			if err := conn.QueryRow(ctx, "SELECT count(*) FROM "+model+" WHERE a = $1 AND b = $2", k.a, k.b).Scan(&n); err != nil {
+				rt.Fatal(err)
+			}
+			return n > 0
+		}
+		run := func(sql string, args ...any) bool { // false when Postgres refuses it
+			_, err := conn.Exec(ctx, sql, args...)
+			return err == nil
+		}
 		keyGen := rapid.Custom(func(rt *rapid.T) key {
 			return key{rapid.IntRange(0, 3).Draw(rt, "a"), rapid.SampledFrom([]string{"x", "y", "z"}).Draw(rt, "b")}
 		})
 		toKey := func(k key) opencdc.StructuredData { return opencdc.StructuredData{"a": k.a, "b": k.b} }
+		var recs []opencdc.Record
 		for i := range rapid.IntRange(1, 25).Draw(rt, "ops") {
 			k := keyGen.Draw(rt, "key")
-			_, exists := model[k]
-			switch op := rapid.IntRange(0, 3).Draw(rt, "op"); {
-			case op == 0 && !exists: // insert
-				model[k] = i
+			switch rapid.IntRange(0, 3).Draw(rt, "op") {
+			case 0: // insert
+				if !run("INSERT INTO "+model+" VALUES ($1, $2, $3)", k.a, k.b, i) {
+					continue
+				}
 				r := rec(opencdc.OperationCreate, table, toKey(k), "")
 				r.Payload.After = opencdc.StructuredData{"a": k.a, "b": k.b, "v": i}
 				recs = append(recs, r)
-			case op == 1 && exists: // update in place
-				model[k] = i
+			case 1: // update in place
+				if !exists(k) || !run("UPDATE "+model+" SET v = $3 WHERE a = $1 AND b = $2", k.a, k.b, i) {
+					continue
+				}
 				r := rec(opencdc.OperationUpdate, table, toKey(k), "")
 				r.Payload.After = opencdc.StructuredData{"a": k.a, "b": k.b, "v": i}
 				recs = append(recs, r)
-			case op == 2 && exists: // key change to a key that is free or taken
+			case 2: // key change, to a key that Postgres accepts
 				to := keyGen.Draw(rt, "to")
-				if to == k {
+				if to == k || !exists(k) || !run("UPDATE "+model+" SET a = $3, b = $4 WHERE a = $1 AND b = $2", k.a, k.b, to.a, to.b) {
 					continue
 				}
-				model[to] = i // an upsert over an existing row, as the destination does
-				delete(model, k)
-				oldKey := fmt.Sprintf(`{"a":"%d","b":%q}`, k.a, k.b)
-				r := keyChangeRec(table, oldKey, toKey(to), "")
-				r.Payload.After = opencdc.StructuredData{"a": to.a, "b": to.b, "v": i}
+				var v int // the row as the source has it after the update: the key moved, the value did not
+				if err := conn.QueryRow(ctx, "SELECT v FROM "+model+" WHERE a = $1 AND b = $2", to.a, to.b).Scan(&v); err != nil {
+					rt.Fatal(err)
+				}
+				r := keyChangeRec(table, fmt.Sprintf(`{"a":"%d","b":%q}`, k.a, k.b), toKey(to), "")
+				r.Payload.After = opencdc.StructuredData{"a": to.a, "b": to.b, "v": v}
 				recs = append(recs, r)
-			case op == 3 && exists: // delete
-				delete(model, k)
+			case 3: // delete
+				if !exists(k) || !run("DELETE FROM "+model+" WHERE a = $1 AND b = $2", k.a, k.b) {
+					continue
+				}
 				recs = append(recs, rec(opencdc.OperationDelete, table, toKey(k), ""))
 			}
 		}
 		if len(recs) == 0 {
 			return
 		}
-		var want []string
-		for k, v := range model {
-			want = append(want, fmt.Sprintf("%d,%s,%d", k.a, k.b, v))
-		}
-		slices.Sort(want)
+		want := dstRows(ctx, t, conn, model, "a, b, v")
 
-		// Random batch boundaries.
-		write := func() {
+		for pass := 0; pass < 2; pass++ { // the second pass is a replay after the destination was lost
+			if pass == 1 {
+				if _, err := conn.Exec(ctx, "TRUNCATE "+table); err != nil {
+					rt.Fatal(err)
+				}
+			}
 			for rest := recs; len(rest) > 0; {
 				n := rapid.IntRange(1, len(rest)).Draw(rt, "batch")
 				if _, err := d.Write(ctx, rest[:n]); err != nil {
@@ -313,12 +383,9 @@ func TestDestination_KeyChangeConvergesProperty(t *testing.T) {
 				}
 				rest = rest[n:]
 			}
-		}
-		write()
-		got := dstRows(ctx, t, conn, table, "a, b, v")
-		slices.Sort(got)
-		if !slices.Equal(got, want) {
-			rt.Fatalf("destination %v, source %v", got, want)
+			if got := dstRows(ctx, t, conn, table, "a, b, v"); !slices.Equal(got, want) {
+				rt.Fatalf("pass %d: destination %v, source %v", pass, got, want)
+			}
 		}
 	})
 }

@@ -45,7 +45,7 @@ type Queryer interface {
 // CONCURRENTLY changes the index OID, not the constraint's): it tells a
 // primary key that was changed and changed back from the one a run started
 // with (design document 20261216-composite-primary-keys.md, section 7).
-const primaryKeyQuery = `SELECT a.attname, c.oid FROM pg_index i
+const primaryKeyQuery = `SELECT a.attname, c.oid, c.condeferrable FROM pg_index i
 	JOIN pg_constraint c ON c.conrelid = i.indrelid AND c.contype = 'p'
 	CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
 	JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
@@ -59,6 +59,10 @@ type PrimaryKey struct {
 	Columns []string
 	// ConstraintOID is the OID of the primary key constraint (pg_constraint).
 	ConstraintOID uint32
+	// Deferrable is pg_constraint.condeferrable. The rows of a statement are
+	// only unique at its end then, so a key shifted in place (UPDATE t SET id =
+	// id + 1) passes through keys that are still taken.
+	Deferrable bool
 }
 
 // ReadPrimaryKey returns the primary key of the relation named by regclass (a
@@ -74,7 +78,7 @@ func ReadPrimaryKey(ctx context.Context, q Queryer, regclass string) (PrimaryKey
 	var pk PrimaryKey
 	for rows.Next() {
 		var col string
-		if err := rows.Scan(&col, &pk.ConstraintOID); err != nil {
+		if err := rows.Scan(&col, &pk.ConstraintOID, &pk.Deferrable); err != nil {
 			return PrimaryKey{}, fmt.Errorf("failed to scan row: %w", err)
 		}
 		pk.Columns = append(pk.Columns, col)

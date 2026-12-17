@@ -18,8 +18,12 @@ dbz-tuple-shape-skew
 delete-key-all-columns
 destination-exact-codec-check
 destination-float-to-integer-exact
+destination-old-key-delete
+destination-old-key-invalid
+destination-old-key-mismatch
 float-digits-pinned
 import-delivery-unconfirmed-refused
+key-change-deferrable-pk
 key-change-old-key-undeterminable
 key-change-toast-omitted
 legacy-entry-for-composite-table

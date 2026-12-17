@@ -52,6 +52,8 @@ type Source struct {
 	compositeKeys map[string][]string
 	// pkConstraints is the primary key constraint OID of every captured table.
 	pkConstraints map[string]uint32
+	// deferrable is the tables whose primary key constraint is DEFERRABLE.
+	deferrable map[string]bool
 	// json applies json.invalidUTF8 to the snapshot and CDC alike and
 	// remembers the (table, column) pairs already warned about, for the life
 	// of the source. Built by jsonPolicy.
@@ -68,6 +70,7 @@ func NewSource() sdk.Source {
 			tableKeys:     make(map[string]string),
 			compositeKeys: make(map[string][]string),
 			pkConstraints: make(map[string]uint32),
+			deferrable:    make(map[string]bool),
 			config: source.Config{
 				DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
 					// Pin the SDK's source batching off (sdk.batch.size 0, delay 0),
@@ -139,6 +142,9 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 		}
 		cols := pk.Columns
 		s.pkConstraints[tableName] = pk.ConstraintOID
+		if pk.Deferrable {
+			s.deferrable[tableName] = true
+		}
 		if len(cols) == 1 {
 			s.tableKeys[tableName] = cols[0]
 		} else {
@@ -211,6 +217,7 @@ func (s *Source) logreplConfig(pos opencdc.Position, imp *dbzoffset.Import) logr
 		TableKeys:            s.tableKeys,
 		CompositeKeys:        s.compositeKeys,
 		PKConstraints:        s.pkConstraints,
+		DeferrablePK:         s.deferrable,
 		WithSnapshot:         s.config.SnapshotMode == source.SnapshotModeInitial,
 		WithAvroSchema:       s.config.WithAvroSchema,
 		BatchSize:            *s.config.BatchSize,

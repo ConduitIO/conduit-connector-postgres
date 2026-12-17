@@ -1261,6 +1261,8 @@ func (d *Destination) handleUpdate(ctx context.Context, idx int, r opencdc.Recor
 	// deleted before the new row is upserted, and both statements are in the
 	// batch's one transaction, so a failure between them rolls both back and
 	// the redelivery converges (#386).
+	// Invariant 3: without the delete the row stays under its old key.
+	// guard: destination-old-key-delete tests=^(TestDestination_KeyChange|TestDestination_KeyChangeRollsBackAndReplays)$
 	if err := d.planOldKeyDelete(ctx, idx, r, p); err != nil {
 		return err
 	}
@@ -1272,6 +1274,38 @@ func (d *Destination) handleUpdate(ctx context.Context, idx int, r opencdc.Recor
 // written: ignoring it would leave the row under its old key.
 const ErrorCodeDestinationOldKeyInvalid = "postgres.destination.old_key_invalid"
 
+// ErrorCodeDestinationOldKeyMismatch prefixes the error for an update whose old
+// key is not bound to the record's current Key: the check
+// (types.MetadataKeyCheck) is missing, unreadable, or names other columns or
+// other values than the Key has, as after a processor that changed the key. The
+// record is not written, neither with the delete nor without it: an upsert alone
+// is the stale row of #386, and the delete of an old key that no longer belongs
+// to this record can hit an unrelated row.
+const ErrorCodeDestinationOldKeyMismatch = "postgres.destination.old_key_mismatch"
+
+// verifyOldKey checks that the record's old key belongs to its current Key.
+func verifyOldKey(r opencdc.Record) error {
+	mismatch := func(why string) error {
+		return fmt.Errorf("%s: the update record's %s is not bound to its key: %s. "+
+			"A processor that changes the key must rewrite or drop the %s and %s metadata fields. "+
+			"Fix: drop both fields (the update is then written as a plain upsert, which leaves the row under its old key) or rewrite them",
+			ErrorCodeDestinationOldKeyMismatch, types.MetadataOldKey, why, types.MetadataOldKey, types.MetadataKeyCheck)
+	}
+	raw, ok := r.Metadata[types.MetadataKeyCheck]
+	if !ok {
+		return mismatch("the " + types.MetadataKeyCheck + " field is missing")
+	}
+	check, err := types.ParseKeyCheck(raw)
+	if err != nil {
+		return mismatch(err.Error())
+	}
+	key, _ := r.Key.(opencdc.StructuredData)
+	if err := check.Verify(key); err != nil {
+		return mismatch(err.Error())
+	}
+	return nil
+}
+
 // planOldKeyDelete adds the delete of the row under the record's old key
 // (types.MetadataOldKey), when it has one, before the record's own upsert. An
 // update without it is written as before.
@@ -1281,10 +1315,17 @@ func (d *Destination) planOldKeyDelete(ctx context.Context, idx int, r opencdc.R
 		return nil
 	}
 	old, err := types.ParseOldKey(raw)
+	// Invariant 3: an old key that cannot be read is not skipped.
+	// guard: destination-old-key-invalid tests=^TestDestination_KeyChange$
 	if err != nil {
 		return fmt.Errorf("%s: the update record's %s metadata is unusable: %w. "+
 			"Fix: send the old key as a JSON object of the key columns' values, or remove the metadata field",
 			ErrorCodeDestinationOldKeyInvalid, types.MetadataOldKey, err)
+	}
+	// Invariant 3: an old key that is not the record's own is not applied.
+	// guard: destination-old-key-mismatch tests=^TestDestination_KeyChange$
+	if err := verifyOldKey(r); err != nil {
+		return err
 	}
 	del := r
 	del.Operation = opencdc.OperationDelete

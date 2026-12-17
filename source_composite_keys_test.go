@@ -19,7 +19,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
+	"net/url"
+	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -467,16 +472,16 @@ func TestSource_CompositeKey_KeyChangeFailsClosed(t *testing.T) {
 
 	// A key whose old value cannot be carried exactly stops the source, and the
 	// runbook in the error moves the slot past the transaction.
-	t.Run("old key whose type is not carried (timestamptz): stops, and the runbook resumes", func(t *testing.T) {
+	t.Run("old key whose type is not carried (float8): stops, and the runbook resumes", func(t *testing.T) {
 		is := is.New(t)
 		table := test.RandomIdentifier(t)
-		ckExecf(ctx, t, conn, "CREATE TABLE %s (a int, k timestamptz, c int, PRIMARY KEY (a, k))", table)
+		ckExecf(ctx, t, conn, "CREATE TABLE %s (a int, k float8, c int, PRIMARY KEY (a, k))", table)
 		t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
 		s, err := compositeSource(ctx, t, never, table, nil)
 		is.NoErr(err)
-		ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (1, '2020-01-01 00:00:00+00', 3)", table)
+		ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (1, 1.5, 3)", table)
 		pos := readNThroughMiddleware(ctx, t, s, 1)[0].Position
-		ckExecf(ctx, t, conn, "UPDATE %s SET k = '2020-01-02 00:00:00+00' WHERE a = 1", table)
+		ckExecf(ctx, t, conn, "UPDATE %s SET k = 2.5 WHERE a = 1", table)
 
 		recs, err := readUntilKeyError(ctx, t, s)
 		is.Equal(len(recs), 0)
@@ -493,7 +498,7 @@ func TestSource_CompositeKey_KeyChangeFailsClosed(t *testing.T) {
 			slot = slot[:63]
 		}
 		ckExecf(ctx, t, admin, "SELECT pg_replication_slot_advance('%s', '%s')", slot, m[1])
-		ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (5, '2020-02-01 00:00:00+00', 7)", table)
+		ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (5, 7.5, 7)", table)
 		// The advance moved the slot past the saved position, so the connector
 		// refuses it once, as the README step 6 of the runbook says. Skipping the
 		// transaction is the operator's decision, and logrepl.allowWALGap is how
@@ -553,4 +558,183 @@ func TestSource_KeyChange_ReachesTheDestination(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A DEFERRABLE primary key lets UPDATE t SET id = id + 1 pass through keys that
+// are still taken: pgoutput sends 1 to 2 and then 2 to 3, and applying them one
+// at a time deletes the row just written under 2. The source stops at the first
+// key change instead (the destination had lost a row, [3,row2] for the source's
+// [2,row1 3,row2]).
+func TestSource_KeyChange_DeferrablePrimaryKeyStops(t *testing.T) {
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	admin := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	_ = admin
+	table := test.RandomIdentifier(t)
+	ckExecf(ctx, t, conn, "CREATE TABLE %s (id int, v text, PRIMARY KEY (id) DEFERRABLE INITIALLY IMMEDIATE)", table)
+	ckExecf(ctx, t, conn, "ALTER TABLE %s REPLICA IDENTITY FULL", table) // DEFAULT refuses updates on a deferrable key
+	t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+table) })
+
+	s, err := compositeSource(ctx, t, map[string]string{"snapshotMode": "never"}, table, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (1, 'row1'), (2, 'row2')", table)
+	ckExecf(ctx, t, conn, "UPDATE %s SET id = id + 1", table)
+
+	recs, err := readUntilKeyError(ctx, t, s)
+	for _, r := range recs { // the inserts may be held back with the batch the stop fails, but nothing of the shift is emitted
+		if r.Operation != opencdc.OperationCreate {
+			t.Fatalf("record %v before the stop", r.Operation)
+		}
+	}
+	if !hasCode(err, logrepl.ErrorCodeKeyChangeUnsupported) || !strings.Contains(err.Error(), "DEFERRABLE") {
+		t.Fatalf("error %v, want key_change_unsupported naming the deferrable key", err)
+	}
+}
+
+// TestSource_KeyChange_ConvergesToTheSource runs random statements against a
+// source table, reads what the source emits and writes it to a destination table
+// in random batches, and requires the destination to end with the source's rows
+// (SELECT from the source table, not a model of the destination), for single and
+// composite keys, key-shifting statements included. The seed is logged;
+// CONDUIT_COMPOSITE_SEED reruns one.
+func TestSource_KeyChange_ConvergesToTheSource(t *testing.T) {
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	seed := time.Now().UnixNano()
+	if v, err := strconv.ParseInt(os.Getenv("CONDUIT_COMPOSITE_SEED"), 10, 64); err == nil {
+		seed = v
+	}
+	t.Logf("seed %d", seed)
+
+	for _, tc := range []struct {
+		name, ddl, cols string
+		composite       bool
+		identity        string
+	}{
+		{"single/default", "CREATE TABLE %s (a int PRIMARY KEY, b text, v int)", "a, v", false, "default"},
+		{"single/full", "CREATE TABLE %s (a int PRIMARY KEY, b text, v int)", "a, v", false, "full"},
+		{"composite/default", "CREATE TABLE %s (a int, b text, v int, PRIMARY KEY (a, b))", "a, b, v", true, "default"},
+		{"composite/full", "CREATE TABLE %s (a int, b text, v int, PRIMARY KEY (a, b))", "a, b, v", true, "full"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			rng := rand.New(rand.NewSource(seed)) //nolint:gosec // a test seed
+			src, dst := test.RandomIdentifier(t), test.RandomIdentifier(t)
+			ckExecf(ctx, t, conn, tc.ddl, src)
+			ckExecf(ctx, t, conn, tc.ddl, dst)
+			if tc.identity == "full" {
+				ckExecf(ctx, t, conn, "ALTER TABLE %s REPLICA IDENTITY FULL", src)
+			}
+			t.Cleanup(func() {
+				_, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+src)
+				_, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+dst)
+			})
+			s, err := compositeSource(ctx, t, map[string]string{"snapshotMode": "never"}, src, nil)
+			is.NoErr(err)
+			d := newKeyDestination(ctx, t, dst)
+
+			keyVals := func() (int, string) { return rng.Intn(6), string(rune('x' + rng.Intn(3))) }
+			insertCols := func(a int, b string) string {
+				return fmt.Sprintf("INSERT INTO %s (a, b, v) VALUES (%d, '%s', %d)", src, a, b, rng.Intn(1000))
+			}
+			for round := 0; round < 12; round++ {
+				ckExecf(ctx, t, conn, "DELETE FROM %s", src)
+				var stmts []string
+				for range 15 {
+					a, b := keyVals()
+					a2, b2 := keyVals()
+					switch rng.Intn(6) {
+					case 0, 1:
+						stmts = append(stmts, insertCols(a, b))
+					case 2:
+						stmts = append(stmts, fmt.Sprintf("UPDATE %s SET v = %d WHERE a = %d", src, rng.Intn(1000), a))
+					case 3: // a key change of one row
+						if tc.composite {
+							stmts = append(stmts, fmt.Sprintf("UPDATE %s SET a = %d, b = '%s' WHERE a = %d AND b = '%s'", src, a2, b2, a, b))
+						} else {
+							stmts = append(stmts, fmt.Sprintf("UPDATE %s SET a = %d WHERE a = %d", src, a2, a))
+						}
+					case 4: // every key shifted at once (a unique violation fails the statement, as in Postgres)
+						stmts = append(stmts, fmt.Sprintf("UPDATE %s SET a = a + 100", src))
+					case 5:
+						stmts = append(stmts, fmt.Sprintf("DELETE FROM %s WHERE a = %d", src, a))
+					}
+				}
+				for _, q := range stmts {
+					if _, err := conn.Exec(ctx, q); err != nil {
+						t.Logf("refused: %s: %v", q, err)
+					}
+				}
+				ckExecf(ctx, t, conn, "INSERT INTO %s (a, b, v) VALUES (-1, 'sentinel', 0)", src)
+
+				var recs []opencdc.Record
+				for sentinel := false; !sentinel; {
+					got := readNThroughMiddleware(ctx, t, s, 1)
+					recs = append(recs, got...)
+					ackAll(ctx, t, s, got)  // the source holds the next batch until this one is acked
+					for _, r := range got { // a read can return many records
+						k, _ := r.Key.(opencdc.StructuredData)
+						sentinel = sentinel || (r.Operation == opencdc.OperationCreate && fmt.Sprint(k["a"]) == "-1")
+					}
+				}
+				for rest := recs; len(rest) > 0; {
+					n := 1 + rng.Intn(len(rest))
+					_, err := d.Write(ctx, rest[:n])
+					is.NoErr(err)
+					rest = rest[n:]
+				}
+				want := dstRows(ctx, t, conn, src, tc.cols)
+				got := dstRows(ctx, t, conn, dst, tc.cols)
+				if !slices.Equal(got, want) {
+					t.Fatalf("round %d (seed %d): destination %v, source %v\nstatements: %v", round, seed, got, want, stmts)
+				}
+			}
+		})
+	}
+}
+
+// TestSource_KeyChange_HostileSessionSettings: the old key of a date, time,
+// timestamp, timestamptz, timetz or interval key travels as text, and the
+// destination parses it under its own session. Both sides run with settings that
+// do not parse each other's text unpinned (DateStyle SQL/DMY, IntervalStyle
+// sql_standard, a time zone away from UTC): the source pins the replication
+// session, and the text it sends is the canonical form, which any session reads
+// as the same value.
+func TestSource_KeyChange_HostileSessionSettings(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+	hostile := "&options=" + strings.ReplaceAll(url.QueryEscape("-c DateStyle=SQL,DMY -c IntervalStyle=sql_standard -c TimeZone=America/Los_Angeles"), "+", "%20")
+
+	const ddl = "CREATE TABLE %s (ts timestamptz, d date, iv interval, tm time, tz timetz, ts2 timestamp, v int, PRIMARY KEY (ts, d, iv, tm, tz, ts2))"
+	src, dst := test.RandomIdentifier(t), test.RandomIdentifier(t)
+	ckExecf(ctx, t, conn, ddl, src)
+	ckExecf(ctx, t, conn, ddl, dst)
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+src)
+		_, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+dst)
+	})
+
+	s, err := compositeSource(ctx, t, map[string]string{"snapshotMode": "never", "url": test.RepmgrConnString + hostile}, src, nil)
+	is.NoErr(err)
+	d := newKeyDestinationURL(ctx, t, dst, test.RegularConnString+hostile)
+
+	ckExecf(ctx, t, conn, `INSERT INTO %s VALUES ('2026-05-06 15:30:00.123456+05:30', '2026-05-06', '-1 days -02:00:00', '10:11:12.5', '10:11:12.5+03', '2026-05-06 10:00:00.5', 1)`, src)
+	ckExecf(ctx, t, conn, `UPDATE %s SET ts = '2026-05-07 01:00:00+00', iv = '1 year 2 mons 3 days 04:05:06.789'`, src)
+	ckExecf(ctx, t, conn, `UPDATE %s SET d = '2027-01-02'`, src)
+
+	recs := readNThroughMiddleware(ctx, t, s, 3)
+	is.Equal(recs[1].Operation, opencdc.OperationUpdate)
+	_, carried := recs[1].Metadata[types.MetadataOldKey]
+	is.True(carried) // carried, not refused
+	_, err = d.Write(ctx, recs)
+	is.NoErr(err)
+
+	var n int
+	is.NoErr(conn.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %s", dst)).Scan(&n))
+	is.Equal(n, 1) // the row moved twice: no stale row
+	is.NoErr(conn.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %[1]s s JOIN %[2]s d USING (ts, d, iv, tm, tz, ts2, v)", src, dst)).Scan(&n))
+	is.Equal(n, 1) // and it is the source's row
 }

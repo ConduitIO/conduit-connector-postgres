@@ -23,6 +23,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	pginternal "github.com/conduitio/conduit-connector-postgres/internal"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
+	"github.com/conduitio/conduit-connector-postgres/source/types"
 	"github.com/jackc/pglogrepl"
 	"github.com/matryer/is"
 )
@@ -256,7 +257,10 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 	col := func(name string, oid uint32) *pglogrepl.RelationMessageColumn {
 		return &pglogrepl.RelationMessageColumn{Name: name, DataType: oid}
 	}
-	rel := &pglogrepl.RelationMessage{RelationID: 1, RelationName: "c", Columns: []*pglogrepl.RelationMessageColumn{col("a", 23), col("b", 25), col("v", 25)}}
+	relOf := func(oidA, oidB uint32) *pglogrepl.RelationMessage {
+		return &pglogrepl.RelationMessage{RelationID: 1, RelationName: "c", Columns: []*pglogrepl.RelationMessageColumn{col("a", oidA), col("b", oidB), col("v", 25)}}
+	}
+	rel := relOf(23, 25)
 	tup := func(vals ...string) *pglogrepl.TupleData {
 		td := &pglogrepl.TupleData{}
 		for _, v := range vals {
@@ -271,7 +275,26 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 		}
 		return td
 	}
-	h := &CDCHandler{compositeKeys: map[string][]string{"c": {"a", "b"}}}
+	newHandler := func() *CDCHandler {
+		return &CDCHandler{
+			compositeKeys: map[string][]string{"c": {"a", "b"}},
+			loadTypeKind: func(_ context.Context, oid uint32) (typeKind, error) {
+				switch oid {
+				case 20001: // an enum
+					return typeKind{Enum: true}, nil
+				case 20002: // a domain over int4
+					return typeKind{Base: 23}, nil
+				case 20003: // a domain over a domain over a float8
+					return typeKind{Base: 20004}, nil
+				case 20004:
+					return typeKind{Base: 701}, nil
+				case 20005: // an array
+					return typeKind{Array: true}, nil
+				}
+				return typeKind{}, errors.New("unknown type")
+			},
+		}
+	}
 	full := map[string]any{"a": int32(5), "b": "q", "v": "x"}
 
 	for _, tc := range []struct {
@@ -281,6 +304,7 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 		want        map[string]string
 		wantStopped bool
 		rel         *pglogrepl.RelationMessage
+		deferrable  bool
 	}{
 		{name: "no old tuple: key unchanged", old: nil, new: tup("1", "q", "x"), newValues: full},
 		{name: "FULL: old tuple sent for a non-key update", old: tup("1", "q", "w"), new: tup("1", "q", "x"), newValues: full},
@@ -290,10 +314,22 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 		{name: "key column unchanged TOAST", old: tup("1", "q", "n"), new: tup("u", "q", "x"), newValues: full},
 		{name: "old tuple has no value for a key column", old: tup("1", "n", "n"), new: tup("5", "q", "x"), newValues: full, wantStopped: true},
 		{name: "invalid UTF-8", old: tup("1", "\xff", "n"), new: tup("5", "q", "x"), newValues: full, wantStopped: true},
-		{name: "key type whose text is not carried (timestamptz)", old: tup("1", "q", "n"), new: tup("5", "q", "x"), newValues: full, wantStopped: true,
-			rel: &pglogrepl.RelationMessage{RelationID: 1, RelationName: "c", Columns: []*pglogrepl.RelationMessageColumn{col("a", 23), col("b", 1184), col("v", 25)}}},
+		{name: "a deferrable primary key", old: tup("1", "q", "n"), new: tup("5", "q", "x"), newValues: full, wantStopped: true, deferrable: true},
 		{name: "unchanged TOASTed value the new row lacks", old: tup("1", "q", "n"), new: tup("5", "q", "u"),
 			newValues: map[string]any{"a": int32(5), "b": "q"}, wantStopped: true},
+		// The types.
+		{name: "timestamptz is carried", old: tup("2026-05-06 15:30:00.123456+05:30", "q", "n"), new: tup("2026-05-07 15:30:00+05:30", "q", "x"), newValues: full, rel: relOf(1184, 25),
+			want: map[string]string{"a": "2026-05-06 15:30:00.123456+05:30", "b": "q"}},
+		{name: "date, time, timestamp, interval, timetz are carried", old: tup("2026-05-06", "10:11:12.5", "n"), new: tup("2026-05-07", "10:11:12.5", "x"), newValues: full, rel: relOf(1082, 1083),
+			want: map[string]string{"a": "2026-05-06", "b": "10:11:12.5"}},
+		{name: "interval and timestamp", old: tup("-1 days -02:00:00", "2026-05-06 10:00:00", "n"), new: tup("1 day", "2026-05-06 10:00:00", "x"), newValues: full, rel: relOf(1186, 1114),
+			want: map[string]string{"a": "-1 days -02:00:00", "b": "2026-05-06 10:00:00"}},
+		{name: "an enum is carried", old: tup("red", "q", "n"), new: tup("blue", "q", "x"), newValues: full, rel: relOf(20001, 25), want: map[string]string{"a": "red", "b": "q"}},
+		{name: "a domain over int4 is carried", old: tup("1", "q", "n"), new: tup("2", "q", "x"), newValues: full, rel: relOf(20002, 25), want: map[string]string{"a": "1", "b": "q"}},
+		{name: "a domain over a domain over float8 is not", old: tup("1", "q", "n"), new: tup("2", "q", "x"), newValues: full, rel: relOf(20003, 25), wantStopped: true},
+		{name: "an array is not", old: tup("{1}", "q", "n"), new: tup("{2}", "q", "x"), newValues: full, rel: relOf(20005, 25), wantStopped: true},
+		{name: "a float is not (float4 to float8 leaves a stale row)", old: tup("0.100000001", "q", "n"), new: tup("0.2", "q", "x"), newValues: full, rel: relOf(700, 25), wantStopped: true},
+		{name: "a type that cannot be resolved is not", old: tup("1", "q", "n"), new: tup("2", "q", "x"), newValues: full, rel: relOf(29999, 25), wantStopped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			is := is.New(t)
@@ -301,7 +337,11 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 			if tc.rel != nil {
 				r = tc.rel
 			}
-			got, err := h.oldKeyOf(r, &pglogrepl.UpdateMessage{OldTuple: tc.old, NewTuple: tc.new}, tc.newValues, 10)
+			h := newHandler()
+			if tc.deferrable {
+				h.deferrablePK = map[string]bool{"c": true}
+			}
+			got, check, err := h.oldKeyOf(context.Background(), r, &pglogrepl.UpdateMessage{OldTuple: tc.old, NewTuple: tc.new}, tc.newValues, 10)
 			if tc.wantStopped {
 				is.True(err != nil)
 				is.True(strings.HasPrefix(err.Error(), ErrorCodeKeyChangeUnsupported+": "))
@@ -309,14 +349,21 @@ func TestCDCHandler_KeyChangeOldKey(t *testing.T) {
 			}
 			is.NoErr(err)
 			is.Equal(got, tc.want)
+			is.Equal(check != "", tc.want != nil) // the check rides with the old key
 		})
 	}
 
 	t.Run("a single-column table is carried too", func(t *testing.T) {
 		is := is.New(t)
 		h := &CDCHandler{tableKeys: map[string]string{"c": "a"}}
-		got, err := h.oldKeyOf(rel, &pglogrepl.UpdateMessage{OldTuple: tup("1", "q", "n"), NewTuple: tup("5", "q", "x")}, full, 10)
+		got, check, err := h.oldKeyOf(context.Background(), rel, &pglogrepl.UpdateMessage{OldTuple: tup("1", "q", "n"), NewTuple: tup("5", "q", "x")}, full, 10)
 		is.NoErr(err)
 		is.Equal(got, map[string]string{"a": "1"})
+		kc, err := types.ParseKeyCheck(check)
+		is.NoErr(err)
+		is.NoErr(kc.Verify(map[string]any{"a": int64(5)}))               // the new key, as an Avro record has it
+		is.NoErr(kc.Verify(map[string]any{"a": float64(5)}))             // as a JSON record has it
+		is.True(kc.Verify(map[string]any{"a": int64(6)}) != nil)         // a processor changed the value
+		is.True(kc.Verify(map[string]any{"a": int64(5), "b": 1}) != nil) // or the columns
 	})
 }

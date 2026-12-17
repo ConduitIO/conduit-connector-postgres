@@ -52,7 +52,9 @@ type CDCConfig struct {
 	// CompositeKeys is Config.CompositeKeys.
 	CompositeKeys map[string][]string
 	// PKConstraints is Config.PKConstraints.
-	PKConstraints  map[string]uint32
+	PKConstraints map[string]uint32
+	// DeferrablePK is Config.DeferrablePK.
+	DeferrablePK   map[string]bool
 	WithAvroSchema bool
 	// BatchSize is the maximum size of a batch that will be read from the DB
 	// in one go and processed by the CDCHandler.
@@ -283,6 +285,14 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 // under and routes skipped changes to its builder. A no-op in the default mode.
 func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler, server internal.ServerInfo) {
 	if c.Debezium == nil {
+		// The default mode decodes the dates, times and intervals pgoutput
+		// writes, and carries their text as the old key of an update. pgx accepts
+		// only the ISO DateStyle and the postgres IntervalStyle, so the session
+		// is pinned to them whatever the server, database or role set (a
+		// non-ISO DateStyle stopped the default mode before). TimeZone is left
+		// as it is: the offset is in the text, and pinning it would change how
+		// existing pipelines render timestamptz.
+		sub.SessionParams = DefaultSessionParams()
 		return
 	}
 	sub.SessionParams = debezium.ReplicationSessionParams()
@@ -1062,6 +1072,10 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 		return schema.LoadNotNull(ctx, pool, relationID)
 	}
 	handler.SetCompositeKeys(c.CompositeKeys, c.PKConstraints)
+	handler.deferrablePK = c.DeferrablePK
+	handler.loadTypeKind = func(ctx context.Context, oid uint32) (typeKind, error) {
+		return readTypeKind(ctx, pool, oid)
+	}
 	handler.loadPrimaryKey = func(ctx context.Context, relationID uint32) (pginternal.PrimaryKey, error) {
 		return pginternal.ReadPrimaryKey(ctx, pool, strconv.FormatUint(uint64(relationID), 10))
 	}

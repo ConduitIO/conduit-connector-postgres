@@ -86,7 +86,9 @@ type Config struct {
 	CompositeKeys map[string][]string
 	// PKConstraints holds the primary key constraint OID (pg_constraint) of
 	// every captured table, single-column included.
-	PKConstraints  map[string]uint32
+	PKConstraints map[string]uint32
+	// DeferrablePK is the tables whose primary key constraint is DEFERRABLE.
+	DeferrablePK   map[string]bool
 	WithSnapshot   bool
 	WithAvroSchema bool
 	BatchSize      int
@@ -403,6 +405,7 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		TableKeys:       c.conf.TableKeys,
 		CompositeKeys:   c.conf.CompositeKeys,
 		PKConstraints:   c.conf.PKConstraints,
+		DeferrablePK:    c.conf.DeferrablePK,
 		WithAvroSchema:  c.conf.WithAvroSchema,
 		BatchSize:       effectiveCDCBatchSize(c.conf.BatchSize),
 		// Seed the handler with the start position so DBZ-3 carry-forward fields

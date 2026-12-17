@@ -61,6 +61,13 @@ type CDCHandler struct {
 	// newCDCIteratorHandler. nil in a unit test that has no database, which
 	// then relies on the replica identity flags alone.
 	loadPrimaryKey func(ctx context.Context, relationID uint32) (pginternal.PrimaryKey, error)
+	// deferrablePK is the tables whose primary key constraint is DEFERRABLE.
+	deferrablePK map[string]bool
+	// loadTypeKind reads pg_type for a type that is not a built-in one (an enum
+	// or a domain); nil without a database, which then carries built-in types
+	// only. typeKinds caches it.
+	loadTypeKind func(ctx context.Context, oid uint32) (typeKind, error)
+	typeKinds    map[uint32]typeKind
 	// keyErrs holds, by relation, the verdict of checkRelationKey that stops the
 	// source at the relation's next change.
 	keyErrs map[uint32]error
@@ -416,9 +423,10 @@ func backfillFromOldRow(oldValues, newValues map[string]any, rawJSON, rawJSONBef
 }
 
 // updateMetadata is the metadata of an update record: the usual fields and,
-// for a key-changing update, the old key (types.MetadataOldKey). One record, one
+// for a key-changing update, the old key (types.MetadataOldKey) with the check
+// that binds it to the new key (types.MetadataKeyCheck). One record, one
 // position: the update says which key it replaces.
-func (h *CDCHandler) updateMetadata(rel *pglogrepl.RelationMessage, rawJSON, rawJSONBefore []string, oldKey map[string]string) (opencdc.Metadata, error) {
+func (h *CDCHandler) updateMetadata(rel *pglogrepl.RelationMessage, rawJSON, rawJSONBefore []string, oldKey map[string]string, check string) (opencdc.Metadata, error) {
 	md := h.buildRecordMetadata(rel, rawJSON, rawJSONBefore)
 	if oldKey == nil {
 		return md, nil
@@ -428,22 +436,15 @@ func (h *CDCHandler) updateMetadata(rel *pglogrepl.RelationMessage, rawJSON, raw
 		return nil, fmt.Errorf("failed to encode the old key: %w", err)
 	}
 	md[types.MetadataOldKey] = string(b)
+	md[types.MetadataKeyCheck] = check
 	return md, nil
 }
 
-// oldKeyTypes are the key column types whose text, as pgoutput sends it,
-// the destination parses back to the same value whatever its session settings:
-// bool, bytea, name, int8, int2, int4, text, oid, float4 and float8 (the source
-// pins extra_float_digits=3), bpchar, varchar, numeric and uuid. Dates, times,
-// intervals, enums, arrays and domains are left out: their text depends on
-// DateStyle, IntervalStyle and the type's own settings, and a key that parses
-// to another value would delete another row.
-var oldKeyTypes = map[uint32]bool{16: true, 17: true, 19: true, 20: true, 21: true, 23: true, 25: true, 26: true, 700: true, 701: true, 1042: true, 1043: true, 1700: true, 2950: true}
-
 // oldKeyOf returns the old key, in the form carried in the record metadata
 // (types.MetadataOldKey: key column to the text of its old value, as pgoutput
-// sent it), of an UPDATE that changes a primary key column, or nil when the key
-// is unchanged. It compares the key columns' values (the comparison the Debezium
+// sent it) and the check that binds it to the new key (types.MetadataKeyCheck),
+// of an UPDATE that changes a primary key column; both are empty when the key is
+// unchanged. It compares the key columns' values (the comparison the Debezium
 // mode uses), not the presence of an old tuple: USING INDEX sends a K tuple and
 // FULL an O tuple for updates that leave the key alone. It runs for
 // single-column and composite tables alike.
@@ -458,12 +459,16 @@ var oldKeyTypes = map[uint32]bool{16: true, 17: true, 19: true, 20: true, 21: tr
 //     INDEX (K, the index covers the key, checked at Open) and FULL (O), and
 //     rejects UPDATE under NOTHING on a published table, so this is a guard, not
 //     a case that arises;
-//   - a key column's type is not in oldKeyTypes, or its text is not valid UTF-8
-//     (a JSON string cannot carry it exactly);
+//   - the primary key is DEFERRABLE: its rows are only unique when the statement
+//     ends, so UPDATE t SET id = id + 1 sends 1 to 2 and 2 to 3, and deleting
+//     the old key 2 would delete the row just written under 2;
+//   - a key column's type is not one keyTypeCarried accepts (a float, an
+//     array), or its text is not valid UTF-8 (a JSON string cannot carry it
+//     exactly);
 //   - the new row lacks a column (an unchanged TOASTed value that DEFAULT and
 //     USING INDEX do not send and FULL backfills): deleting the old row and
 //     inserting the new one would lose that value.
-func (h *CDCHandler) oldKeyOf(rel *pglogrepl.RelationMessage, msg *pglogrepl.UpdateMessage, newValues map[string]any, lsn pglogrepl.LSN) (map[string]string, error) {
+func (h *CDCHandler) oldKeyOf(ctx context.Context, rel *pglogrepl.RelationMessage, msg *pglogrepl.UpdateMessage, newValues map[string]any, lsn pglogrepl.LSN) (oldKey map[string]string, check string, err error) {
 	table := h.tableName(rel)
 	cols := h.compositeKeys[table]
 	if len(cols) == 0 {
@@ -472,18 +477,25 @@ func (h *CDCHandler) oldKeyOf(rel *pglogrepl.RelationMessage, msg *pglogrepl.Upd
 		}
 	}
 	if len(cols) == 0 || msg.OldTuple == nil || msg.NewTuple == nil {
-		return nil, nil
+		return nil, "", nil
 	}
 	idx := make([]int, 0, len(cols))
 	for _, c := range cols {
 		i := slices.IndexFunc(rel.Columns, func(rc *pglogrepl.RelationMessageColumn) bool { return rc.Name == c })
 		if i < 0 {
-			return nil, nil // the relation check reports a key that is not in the table
+			return nil, "", nil // the relation check reports a key that is not in the table
 		}
 		idx = append(idx, i)
 	}
 	if !debezium.TupleKeyChanged(idx, msg.OldTuple, msg.NewTuple) {
-		return nil, nil
+		return nil, "", nil
+	}
+	// Invariant 3: a key shifted through keys that are still taken (a deferrable
+	// primary key) cannot be applied one record at a time.
+	// guard: key-change-deferrable-pk tests=^TestCDCHandler_KeyChangeOldKey$
+	if h.deferrablePK[table] {
+		return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
+			"the primary key is DEFERRABLE, so its rows are only unique when the statement ends and the key changes of one statement cannot be applied one record at a time")
 	}
 	old := make(map[string]string, len(cols))
 	for n, c := range cols {
@@ -492,8 +504,8 @@ func (h *CDCHandler) oldKeyOf(rel *pglogrepl.RelationMessage, msg *pglogrepl.Upd
 		switch {
 		case i >= len(msg.OldTuple.Columns) || msg.OldTuple.Columns[i].DataType != pglogrepl.TupleDataTypeText:
 			reason = fmt.Sprintf("the old tuple carries no text value for the key column %q", c)
-		case !oldKeyTypes[rel.Columns[i].DataType]:
-			reason = fmt.Sprintf("the key column %q has a type (OID %d) whose text is not carried (only integers, numeric, text, uuid, bool, bytea and floats are)", c, rel.Columns[i].DataType)
+		case !h.keyTypeCarried(ctx, rel.Columns[i].DataType):
+			reason = fmt.Sprintf("the key column %q has a type (OID %d) whose text is not carried (a float or an array)", c, rel.Columns[i].DataType)
 		case !utf8.Valid(msg.OldTuple.Columns[i].Data):
 			reason = fmt.Sprintf("the old value of the key column %q is not valid UTF-8", c)
 		}
@@ -501,7 +513,7 @@ func (h *CDCHandler) oldKeyOf(rel *pglogrepl.RelationMessage, msg *pglogrepl.Upd
 		// leaves the row under its old key at the destination (#386).
 		// guard: key-change-old-key-undeterminable tests=^TestCDCHandler_KeyChangeOldKey$
 		if reason != "" {
-			return nil, stopOnKeyChange(table, cols, lsn, h.lastTXLSN, reason)
+			return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN, reason)
 		}
 		old[c] = string(msg.OldTuple.Columns[i].Data)
 	}
@@ -510,11 +522,25 @@ func (h *CDCHandler) oldKeyOf(rel *pglogrepl.RelationMessage, msg *pglogrepl.Upd
 		// must not lose an unchanged value the new tuple did not send.
 		// guard: key-change-toast-omitted tests=^TestCDCHandler_KeyChangeOldKey$
 		if _, present := newValues[rc.Name]; !present {
-			return nil, stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
+			return nil, "", stopOnKeyChange(table, cols, lsn, h.lastTXLSN,
 				fmt.Sprintf("the new row has no value for the column %q (an unchanged TOASTed value, which only REPLICA IDENTITY FULL backfills)", rc.Name))
 		}
 	}
-	return old, nil
+	check, err = keyCheckOf(cols,
+		func(n int) uint32 { return rel.Columns[idx[n]].DataType },
+		func(n int) string {
+			// The new tuple's text for the column; an unchanged TOASTed key column
+			// is read from the old tuple (it did not change).
+			col := msg.NewTuple.Columns[idx[n]]
+			if col.DataType != pglogrepl.TupleDataTypeText {
+				col = msg.OldTuple.Columns[idx[n]]
+			}
+			return string(col.Data)
+		})
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to encode the key check: %w", err)
+	}
+	return old, check, nil
 }
 
 // stopOnKeyChange stops the source with a code and says how to go on, because
@@ -1016,7 +1042,7 @@ func (h *CDCHandler) handleUpdate(
 	if err := h.widenForNull(ctx, rel, lsn, newValues, fullOldRow(msg.OldTupleType, oldValues)); err != nil {
 		return err
 	}
-	oldKey, err := h.oldKeyOf(rel, msg, newValues, lsn)
+	oldKey, check, err := h.oldKeyOf(ctx, rel, msg, newValues, lsn)
 	if err != nil {
 		return err
 	}
@@ -1029,7 +1055,7 @@ func (h *CDCHandler) handleUpdate(
 	}
 	h.warnRawJSON(ctx, rel, newValues, append(slices.Clone(rawJSON), rawJSONBefore...))
 
-	md, err := h.updateMetadata(rel, rawJSON, rawJSONBefore, oldKey)
+	md, err := h.updateMetadata(rel, rawJSON, rawJSONBefore, oldKey, check)
 	if err != nil {
 		return err
 	}

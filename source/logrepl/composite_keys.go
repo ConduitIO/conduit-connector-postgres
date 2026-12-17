@@ -19,6 +19,7 @@ import (
 	"slices"
 
 	"github.com/conduitio/conduit-connector-postgres/internal"
+	"github.com/conduitio/conduit-connector-postgres/source/debezium"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 )
 
@@ -175,4 +176,18 @@ func compositeRowRef(cols []string, values map[string]any) string {
 		m[c] = values[c]
 	}
 	return internal.RowRef(m)
+}
+
+// DefaultSessionParams are the run-time parameters of the default mode's
+// replication connection: the text forms pgx decodes (ISO dates, postgres
+// intervals), exact floats and hex bytea. They are the Debezium mode's
+// settings (debezium.ReplicationSessionParams) except TimeZone and
+// lc_monetary, which would change what existing pipelines emit.
+func DefaultSessionParams() map[string]string {
+	all := debezium.ReplicationSessionParams()
+	out := make(map[string]string, 4)
+	for _, k := range []string{"DateStyle", "IntervalStyle", "extra_float_digits", "bytea_output"} {
+		out[k] = all[k]
+	}
+	return out
 }

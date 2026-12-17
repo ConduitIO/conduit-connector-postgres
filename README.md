@@ -574,12 +574,26 @@ no destination setting.
   the pipeline runs stops it before any record under the new shape is emitted. Dropping and
   adding the same primary key counts. See "Primary Key Changed" below.
 - **An update that changes a key column** (of a single-column or a composite key) is one
-  record: its `Key` is the new key and its metadata `postgres.key.old` is the JSON object of
-  the old key columns, as the text Postgres sent. The Postgres destination deletes the row under
-  the old key and upserts the new one in one transaction. Keys of integer, `numeric`, text, `uuid`,
-  `bool`, `bytea` and float types are carried; the source stops with
-  `postgres.source.key_change_unsupported` where the old key cannot be, for example a date or
-  timestamp key (see "Update That Changes a Primary Key").
+  record: its `Key` is the new key, its metadata `postgres.key.old` is the JSON object of the
+  old key columns as the text Postgres sent, and `postgres.key.check` binds the two (the key
+  columns and a digest of the integer and text values of the new key). The Postgres destination
+  deletes the row under the old key and upserts the new one in one transaction. Keys of integer,
+  `numeric`, text, `uuid`, `bool`, `bytea`, date, time, timestamp, `interval`, enum types and
+  domains over them are carried. The source stops with `postgres.source.key_change_unsupported`
+  where the old key cannot be carried (a float or array key, a `DEFERRABLE` primary key, an
+  unchanged TOASTed column the new row lacks; see "Update That Changes a Primary Key").
+  - **Other destinations** ignore the two fields and keep the old row under its old key. Only
+    the Postgres destination moves the row.
+  - **Processors.** A processor that changes the key (a rename, a hash, a prefix, a cast) must
+    rewrite or drop `postgres.key.old` and `postgres.key.check` too. The destination refuses
+    an update whose key no longer matches the check with
+    `postgres.destination.old_key_mismatch`, instead of deleting by the raw old key. Only integer
+    and text key values are in the digest: a processor that rewrites another key column and leaves
+    the fields can still delete the wrong row.
+  - **Dead-letter queue.** Replaying a record out of order can delete a row that was inserted
+    again under the old key in the meantime.
+  - **A float key** is not carried: a `float4` source key written to a `float8` destination column
+    does not match the stored value, so a key change on such a table stops the source.
 - **Partitioned tables.** A leaf partition's rows arrive under the leaf's own name and
   carry an empty key; see Limitations.
 
@@ -759,9 +773,10 @@ skipped, after its effect is applied by hand.
    to `<a>` or `<b>` does not skip it.
 6. Start the pipeline. The advance moved the slot past the pipeline's saved position,
    so the connector refuses it once with `postgres.source.slot_replaced` (see "Resuming
-   on a replication slot that was replaced"). Start it once with
-   `logrepl.allowWALGap: true`, and remove the setting after a record has been delivered.
-   Skipping the transaction is your decision, taken in step 4.
+   on a replication slot that was replaced"): a slot past the position with nothing to prove
+   the skipped changes were delivered is what that guard exists to stop, and an advance is
+   exactly that. Start it once with `logrepl.allowWALGap: true`, and remove the setting after
+   a record has been delivered. Skipping the transaction is your decision, taken in step 4.
 
 ### Unchanged TOASTed Columns
 
