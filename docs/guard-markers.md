@@ -86,6 +86,15 @@ five checks of `hasMarkerPosition` (`drift-marker-position-case-variant`, `-type
 `TestDestination_UnverifiedDriftMarkerIsRefused`. Three cases were added with the markers, because the existing ones were refused by an
 earlier check and left those guards surviving.
 
+## Destination decimals (#540)
+
+Three guards in `destination_exact.go` (the first described here; `destination-decimal-exec-refused` is the exec-mode counterpart, killed by `TestDestination_DecimalByColumnType` in the `exec` mode, and `destination-decimal-domain-base-checked` keeps a domain over a type that takes no decimal out of the type map, killed by `TestDestination_LearnDecimalDomains`): a decimal (`*big.Rat`) is written to a column only if the column's type stores it
+unchanged (`destination-decimal-exact-by-type`, in `ratPlan.Encode`: a whole number for an integer or oid column, a value the
+float holds for real and double precision, an exact decimal text for text, varchar and char). It is killed by
+`TestDestination_DecimalByColumnType` (a real server, every accepted and refused column type) and by the unit test
+`TestRatArg_Holds`. The refusal of the column types that take no decimal at all needs no marker: those types have no encode plan
+for a decimal, so the write fails to encode and becomes `postgres.destination.numeric_column_type`.
+
 ## TRUNCATE (#344)
 
 Two guards: the refusal of a TRUNCATE in `CDCHandler.Handle` (`logrepl-truncate-refused`, killed by

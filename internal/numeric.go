@@ -76,6 +76,21 @@ func RatToDecimalString(r *big.Rat) string {
 	return truncatedString(r, maxTruncationDigits)
 }
 
+// ExactDecimalString returns the decimal text of r and true if that text is
+// exactly r: r is a whole number, or has a terminating expansion that Postgres
+// accepts. For any other rational it returns false, where RatToDecimalString
+// returns a truncated text.
+func ExactDecimalString(r *big.Rat) (string, bool) {
+	if r.IsInt() {
+		return r.Num().String(), true
+	}
+	digits, terminates := terminatingDigits(r.Denom())
+	if !terminates || digits > maxExactDigits {
+		return "", false
+	}
+	return r.FloatString(digits), true
+}
+
 // terminatingDigits reports whether 1/den has a terminating decimal expansion
 // of at most maxExactDigits fractional digits and, if so, how many digits it
 // needs. It reports false for a longer expansion without computing it, so the

@@ -32,12 +32,19 @@ import (
 // search_path ("" leaves the server default).
 func openNumericDestination(ctx context.Context, t *testing.T, searchPath string) sdk.Destination {
 	t.Helper()
+	if searchPath != "" {
+		return openNumericDestinationWith(ctx, t, "&search_path="+searchPath)
+	}
+	return openNumericDestinationWith(ctx, t, "")
+}
+
+// openNumericDestinationWith opens a destination whose url is the test
+// connection string plus extra (connection parameters, starting with "&").
+func openNumericDestinationWith(ctx context.Context, t *testing.T, extra string) sdk.Destination {
+	t.Helper()
 	is := is.New(t)
 
-	url := test.RegularConnString
-	if searchPath != "" {
-		url += "&search_path=" + searchPath
-	}
+	url := test.RegularConnString + extra
 
 	d := NewDestination()
 	err := sdk.Util.ParseConfig(
@@ -56,12 +63,17 @@ func openNumericDestination(ctx context.Context, t *testing.T, searchPath string
 }
 
 func writeAmount(ctx context.Context, d sdk.Destination, table string, id int, amt *big.Rat) error {
+	return writeField(ctx, d, table, id, "amt", amt)
+}
+
+// writeField writes a record whose field is a decimal.
+func writeField(ctx context.Context, d sdk.Destination, table string, id int, field string, v *big.Rat) error {
 	_, err := d.Write(ctx, []opencdc.Record{{
 		Position:  opencdc.Position("p"),
 		Operation: opencdc.OperationCreate,
 		Metadata:  map[string]string{opencdc.MetadataCollection: table},
 		Key:       opencdc.StructuredData{"id": id},
-		Payload:   opencdc.Change{After: opencdc.StructuredData{"amt": amt}},
+		Payload:   opencdc.Change{After: opencdc.StructuredData{field: v}},
 	}})
 	return err
 }

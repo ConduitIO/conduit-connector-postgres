@@ -95,6 +95,15 @@ type Destination struct {
 	// written only inside Write, which connSem serializes, so it needs no lock
 	// of its own; it stays bounded by the number of distinct tables written.
 	schemaFingerprint map[string]string
+	// decimalKinds maps a table to how each of its columns takes a decimal,
+	// read from the catalog when the query exec mode describes no parameter
+	// types (exec, simple_protocol). It lives and dies with schemaFingerprint:
+	// the schema guard that checks the fingerprint checks these too (#540).
+	decimalKinds map[string]map[string]columnDecimal
+	// learnedDomains are the domains over a type that takes a decimal that this
+	// destination has met, by OID. Each connection's type map learns them again
+	// after a reconnect (registerLearnedDomains).
+	learnedDomains map[uint32]domainDecimal
 	// connConfig is the parsed configuration Open connected with, kept so a
 	// Write can replace a connection that pgx closed after an error with a
 	// fresh one (and so a fresh, empty statement cache).
@@ -238,6 +247,7 @@ func (d *Destination) Open(ctx context.Context) error {
 	}
 	d.conn = conn
 	registerExactCodecs(conn.TypeMap())
+	registerRatCodecs(conn.TypeMap())
 
 	d.getTableName, err = d.config.TableFunction()
 	if err != nil {
@@ -383,10 +393,17 @@ func (d *Destination) prepareRetry(
 		// Invariant 6: forget the stale fingerprints so the retry re-learns
 		// them, and reset pgx's statement and description caches so the
 		// retry re-prepares with the live column types, not the cached ones.
-		d.schemaFingerprint = nil
+		d.forgetSchema()
 		if err := d.resetStatementCache(ctx); err != nil {
 			return fmt.Errorf("failed to clear the statement cache after a schema change: %w", err)
 		}
+	case retryable && isUnsentBatch(err) && d.encodesWithDescribedTypes() && d.learnDecimalDomains(ctx, p):
+		// A decimal had no plan for a parameter, and the parameter is a domain
+		// over a type that takes one: it is registered, and the batch retried
+		// (#540). A domain that does not qualify is learned nothing, and the
+		// failure is reported by the next case.
+		d.recoveryLog(ctx, "decimal_domain").
+			Msg("a decimal was written to a domain over a type that takes decimals: registered it and retrying the batch")
 	case d.guardSchema && retryable && isStaleStatement(err):
 		// Only a pooler that does not track prepared statements (PgBouncer
 		// in transaction mode with max_prepared_statements=0) produces
@@ -500,7 +517,9 @@ func (d *Destination) ensureConn(ctx context.Context) error {
 	}
 	d.conn = conn
 	registerExactCodecs(conn.TypeMap())
-	d.schemaFingerprint = nil
+	registerRatCodecs(conn.TypeMap())
+	d.registerLearnedDomains()
+	d.forgetSchema()
 	total := d.stats.reconnects.Add(1)
 	d.recoveryLog(ctx, "reconnect").
 		Uint64("reconnects_total", total).
@@ -522,7 +541,7 @@ func (d *Destination) resetStatementCache(ctx context.Context) error {
 // resetting its cache, on one pgx closed by leaving it to ensureConn, which
 // replaces it with a new connection.
 func (d *Destination) clearStatementCache(ctx context.Context) error {
-	d.schemaFingerprint = nil
+	d.forgetSchema()
 	if d.conn == nil || d.conn.IsClosed() {
 		return nil
 	}
@@ -637,6 +656,9 @@ func (d *Destination) locateEncodeFailure(ctx context.Context, p *writePlan) (in
 			}
 			descs[w.sql] = sd
 		}
+		if err := d.refusedDecimal(ctx, sd, w.args); err != nil {
+			return i, err
+		}
 		if err := eqb.Build(d.conn.TypeMap(), sd, w.args); err != nil {
 			return i, err
 		}
@@ -723,6 +745,8 @@ type writePlan struct {
 	writes []plannedWrite
 	tables []string
 	seen   map[string]struct{}
+	// hasDecimals is true when an argument is a decimal (ratArg).
+	hasDecimals bool
 }
 
 // plannedWrite is one record's statement.
@@ -747,6 +771,12 @@ func (p *writePlan) add(record int, table, sql string, args []any, columns []str
 		columns = nil // a Sqlizer value changed the arguments
 	}
 	p.writes = append(p.writes, plannedWrite{sql: sql, args: args, table: table, record: record, columns: columns})
+	for _, a := range args {
+		if _, ok := a.(ratArg); ok {
+			p.hasDecimals = true
+			break
+		}
+	}
 	if p.seen == nil {
 		p.seen = make(map[string]struct{})
 	}
@@ -826,11 +856,12 @@ func (d *Destination) planWrites(ctx context.Context, recs []opencdc.Record) (*w
 // mode caches parameter types, one schema guard per distinct table after the
 // writes. It learns a table's schema fingerprint on first use.
 func (d *Destination) buildBatch(ctx context.Context, p *writePlan) (*pgx.Batch, error) {
-	b := &pgx.Batch{}
-	for _, w := range p.writes {
-		b.Queue(w.sql, w.args...)
-	}
-	if d.guardSchema {
+	// The exec and simple_protocol modes describe no parameter types, so a
+	// decimal is bound by the column types read from the catalog, and the
+	// schema guard keeps them current, as it does for the caching modes (#540).
+	fromCatalog := p.hasDecimals && !d.encodesWithDescribedTypes()
+	guard := d.guardSchema || fromCatalog
+	if guard {
 		for _, table := range p.tables {
 			if d.schemaFingerprint == nil {
 				d.schemaFingerprint = make(map[string]string)
@@ -842,10 +873,32 @@ func (d *Destination) buildBatch(ctx context.Context, p *writePlan) (*pgx.Batch,
 				}
 				d.schemaFingerprint[table] = fp
 			}
+		}
+	}
+	b := &pgx.Batch{}
+	for _, w := range p.writes {
+		args := w.args
+		if fromCatalog {
+			var err error
+			if args, err = d.bindDecimals(ctx, w); err != nil {
+				return nil, err
+			}
+		}
+		b.Queue(w.sql, args...)
+	}
+	if guard {
+		for _, table := range p.tables {
 			b.Queue(schemaGuardSQL, quoteIdent(table), d.schemaFingerprint[table])
 		}
 	}
 	return b, nil
+}
+
+// forgetSchema drops what was learned about the tables' schemas, so the next
+// batch learns it again.
+func (d *Destination) forgetSchema() {
+	d.schemaFingerprint = nil
+	d.decimalKinds = nil
 }
 
 // execBatch sends b and reads every result. It returns the table whose schema
@@ -935,6 +988,10 @@ func withholdEncodeError(err error) error {
 	var vnr *ValueNotRepresentableError
 	if errors.As(err, &vnr) {
 		return &scrubbedExecError{msg: vnr.Error(), err: err}
+	}
+	var nct *NumericColumnTypeError
+	if errors.As(err, &nct) {
+		return &scrubbedExecError{msg: nct.Error(), err: err}
 	}
 	return &scrubbedExecError{msg: withheldEncodeMessage, err: err}
 }
@@ -1951,9 +2008,9 @@ func (d *Destination) structuredDataFormatter(data opencdc.Data) (opencdc.Struct
 func (d *Destination) formatValue(col string, val interface{}) interface{} {
 	switch v := val.(type) {
 	case *big.Rat:
-		return d.formatBigRat(v)
+		return ratArg{column: col, r: v}
 	case big.Rat:
-		return d.formatBigRat(&v)
+		return ratArg{column: col, r: &v}
 	case float64:
 		return floatArg{column: col, f: v, bits: 64}
 	case float32:
@@ -2064,17 +2121,6 @@ func (v floatArg) Value() (driver.Value, error) {
 		return float32(v.f), nil
 	}
 	return v.f, nil
-}
-
-// formatBigRat formats a big.Rat into a string that can be written into a
-// NUMERIC/DECIMAL column. The column's scale is intentionally not applied
-// here, Postgres applies the live column definition on assignment (see
-// internal.RatToDecimalString).
-func (d *Destination) formatBigRat(v *big.Rat) string {
-	if v == nil {
-		return ""
-	}
-	return internal.RatToDecimalString(v)
 }
 
 // interruptOnDone makes a blocked read or write on conn fail once ctx is done,
