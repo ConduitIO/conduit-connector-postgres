@@ -23,6 +23,7 @@ destination-old-key-delete
 destination-old-key-invalid
 destination-old-key-mismatch
 destination-old-key-type
+drift-marker-modified-refused
 drift-marker-position-case-variant
 drift-marker-position-change-key
 drift-marker-position-lsn

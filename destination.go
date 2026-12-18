@@ -989,8 +989,8 @@ func logDriftWarnings(ctx context.Context, modifiedMarkers []string, strayDrift 
 	if len(modifiedMarkers) > 0 {
 		sdk.Logger(ctx).Warn().
 			Strs("markers", modifiedMarkers).
-			Msg("schema-drift markers proven by their position carried data a processor added; " +
-				"they were skipped as markers, and the added fields were not written")
+			Msg("schema-drift markers proven by their position were changed by a processor (the operation); " +
+				"they carry no key or payload, so they were skipped as markers")
 	}
 	if strayDrift > 0 {
 		// Once per batch, not per record: a processor that stamps the key on
@@ -1019,9 +1019,24 @@ func driftMarkerDisposition(rec opencdc.Record) (skip bool, added string, err er
 		return false, "", nil
 	}
 	if hasMarkerPosition(rec) {
-		// A proven marker is never a row. If a processor added data to it
-		// (a tenant column, a key), writing it would insert a wrong row; it
-		// is still skipped, and the added fields are named.
+		// A proven marker is never a row. If a processor added a key or a payload
+		// to it (a tenant column, an id), writing it would insert a wrong row,
+		// and skipping it would drop what the processor produced: neither is
+		// safe, so it is refused (decided by DeVaris, 2026-12-18).
+		//
+		// Invariant 3: a record that carries data is not acknowledged unwritten.
+		// guard: drift-marker-modified-refused tests=^TestDestination_ModifiedDriftMarkerIsRefused$
+		if fields := markerDataAdditions(rec); fields != "" {
+			return false, "", fmt.Errorf("%s: the schema-drift marker for table %q (its position was written by this "+
+				"connector's source) carries data a processor added: %s. It is neither written nor acknowledged: a marker "+
+				"is not a row, so writing it would insert a wrong row, and skipping it would drop what the processor "+
+				"produced. Fix: make the processor skip drift markers with a condition on it, for example "+
+				"condition: '{{ ne (index .Metadata %q) \"true\" }}', or, if the marker was meant to become a row, "+
+				"fix the processor (a drift marker marks where the schema changed, it is not data)",
+				ErrorCodeDriftMarkerModified, rec.Metadata[logrepl.MetadataSchemaDriftTable], fields, logrepl.MetadataSchemaDrift)
+		}
+		// A change of the operation alone carries no data: still a marker, skipped
+		// with a WARN that names it. Added metadata changes nothing.
 		if !isDriftMarker(rec) {
 			added = markerAdditions(rec)
 		}
@@ -1043,6 +1058,11 @@ func driftMarkerDisposition(rec opencdc.Record) (skip bool, added string, err er
 	}
 	return false, "", nil
 }
+
+// ErrorCodeDriftMarkerModified prefixes the error Write returns for a drift
+// marker whose position proves the source wrote it but that carries a key or a
+// payload a processor added.
+const ErrorCodeDriftMarkerModified = "postgres.destination.drift_marker_modified"
 
 // ErrorCodeDriftMarkerUnverified prefixes the error Write returns for a
 // record that looks like a schema-drift marker but whose position does not
@@ -1105,14 +1125,11 @@ func hasMarkerPosition(rec opencdc.Record) bool {
 	return true
 }
 
-// markerAdditions describes what a processor added to a proven marker, for
-// the WARN: its table, operation if not create, and the key and payload
-// fields it carries (names only, never values).
-func markerAdditions(rec opencdc.Record) string {
+// markerDataAdditions names the key and payload fields a processor added to a
+// proven marker, without their values ("after{column1} key{id}"), or "" if it
+// added none. The source's marker has no key and no payload.
+func markerDataAdditions(rec opencdc.Record) string {
 	var parts []string
-	if rec.Operation != opencdc.OperationCreate {
-		parts = append(parts, "operation="+rec.Operation.String())
-	}
 	for name, d := range map[string]opencdc.Data{"key": rec.Key, "before": rec.Payload.Before, "after": rec.Payload.After} {
 		if isEmptyData(d) {
 			continue
@@ -1129,6 +1146,20 @@ func markerAdditions(rec opencdc.Record) string {
 		}
 	}
 	slices.Sort(parts)
+	return strings.Join(parts, " ")
+}
+
+// markerAdditions describes what a processor added to a proven marker, for
+// the WARN: its table, operation if not create, and the key and payload
+// fields it carries (names only, never values).
+func markerAdditions(rec opencdc.Record) string {
+	var parts []string
+	if rec.Operation != opencdc.OperationCreate {
+		parts = append(parts, "operation="+rec.Operation.String())
+	}
+	if data := markerDataAdditions(rec); data != "" {
+		parts = append(parts, data)
+	}
 	return rec.Metadata[logrepl.MetadataSchemaDriftTable] + ": " + strings.Join(parts, " ")
 }
 

@@ -1454,8 +1454,16 @@ specification:
     - A record shaped like a marker (no key, no payload) without a marker's position
       stops the pipeline with `postgres.destination.drift_marker_unverified`. Nothing
       in that batch is written or acknowledged.
-    - A proven marker that a processor added a key or fields to is still skipped as
-      a marker, with a WARN that names the added fields.
+    - A proven marker that a processor added a key or a payload to stops the pipeline
+      with `postgres.destination.drift_marker_modified`. Nothing in that batch is
+      written or acknowledged. The error names the added fields (not their values):
+      skipping the marker would drop what the processor produced, and writing it
+      would insert a wrong row. Give the processor a condition that skips drift
+      markers, `condition: '{{ ne (index .Metadata "postgres.schema.drift") "true" }}'`,
+      or, if the marker was meant to become a row, fix the processor. A processor
+      that only adds metadata to a marker, or changes its operation without adding
+      data, leaves it a marker: it is skipped and acknowledged (the operation change
+      with a WARN).
 
     A marker loses its position when it passes through another system, such as Kafka
     or a file, because records read from there carry that system's position. In a

@@ -690,37 +690,109 @@ func TestDestination_UnverifiedDriftMarkerIsRefused(t *testing.T) {
 	}
 }
 
-// Review SHOULD (#418): a marker proven by its position that a processor
-// modified (here: added a key and a column value) was inserted as a wrong,
-// nearly empty row. It is a marker, so it is skipped and acked whatever its
-// shape, and a WARN names the added fields.
-func TestDestination_ProvenMarkerModifiedByProcessorIsSkipped(t *testing.T) {
-	is := is.New(t)
-	logs := &lockedBuffer{}
-	ctx0, d, tableName, conn := openDriftTestDestination(t)
-	ctx := zerolog.New(logs).WithContext(ctx0)
-	count := func() int {
+// provenMarker is a marker as the source emits it, as a processor may have
+// changed it.
+func provenMarker(table string, change func(*opencdc.Record)) opencdc.Record {
+	rec := opencdc.Record{
+		Position:  markerPosition(table),
+		Operation: opencdc.OperationCreate,
+		Metadata: map[string]string{
+			opencdc.MetadataCollection:       table,
+			logrepl.MetadataSchemaDrift:      "true",
+			logrepl.MetadataSchemaDriftTable: table,
+		},
+	}
+	if change != nil {
+		change(&rec)
+	}
+	return rec
+}
+
+// TestDestination_ModifiedDriftMarkerIsRefused: a marker proven by its position
+// that a processor added a key or a payload to was skipped and acked (so what the
+// processor produced was dropped) after #418 stopped it being inserted as a wrong
+// row. It is neither written nor acknowledged now, and the error names the fields
+// and the condition that keeps a processor off markers. Decided by DeVaris,
+// 2026-12-18.
+func TestDestination_ModifiedDriftMarkerIsRefused(t *testing.T) {
+	ctx, d, tableName, conn := openDriftTestDestination(t)
+	count := func(is *is.I) int {
 		var c int
 		is.NoErr(conn.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %q", tableName)).Scan(&c))
 		return c
 	}
-	before := count()
-	marker := opencdc.Record{
-		Position:  markerPosition(tableName),
-		Operation: opencdc.OperationCreate,
-		Metadata: map[string]string{
-			opencdc.MetadataCollection:       tableName,
-			logrepl.MetadataSchemaDrift:      "true",
-			logrepl.MetadataSchemaDriftTable: tableName,
-		},
-		Key:     opencdc.StructuredData{"id": 9401},
-		Payload: opencdc.Change{After: opencdc.StructuredData{"column1": "acme"}},
+	realRec := opencdc.Record{
+		Position: opencdc.Position("real"), Operation: opencdc.OperationCreate,
+		Metadata: map[string]string{opencdc.MetadataCollection: tableName},
+		Key:      opencdc.StructuredData{"id": 9501},
+		Payload:  opencdc.Change{After: driftTestPayload(1)},
 	}
-	n, err := d.Write(ctx, []opencdc.Record{marker})
-	is.NoErr(err)
-	is.Equal(n, 1)            // acked
-	is.Equal(count(), before) // nothing inserted
-	is.True(strings.Contains(logs.String(), "after{column1}"))
-	is.True(strings.Contains(logs.String(), "key{id}"))
-	is.True(strings.Contains(logs.String(), `"level":"warn"`))
+	for name, tc := range map[string]struct {
+		change func(*opencdc.Record)
+		fields []string
+	}{
+		"a key added": {func(r *opencdc.Record) { r.Key = opencdc.StructuredData{"id": 9401} }, []string{"key{id}"}},
+		"an after payload added": {func(r *opencdc.Record) {
+			r.Payload.After = opencdc.StructuredData{"column1": "acme", "tenant": "t1"}
+		}, []string{"after{column1,tenant}"}},
+		"a before payload added": {func(r *opencdc.Record) { r.Payload.Before = opencdc.StructuredData{"column1": "old"} }, []string{"before{column1}"}},
+		"a raw payload added":    {func(r *opencdc.Record) { r.Payload.After = opencdc.RawData("tenant=t1") }, []string{"after(raw)"}},
+		"a key and a payload": {func(r *opencdc.Record) {
+			r.Key = opencdc.StructuredData{"id": 9401}
+			r.Payload.After = opencdc.StructuredData{"column1": "acme"}
+		}, []string{"key{id}", "after{column1}"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			before := count(is)
+			n, err := d.Write(ctx, []opencdc.Record{realRec, provenMarker(tableName, tc.change)})
+			is.True(err != nil)
+			is.True(strings.HasPrefix(err.Error(), ErrorCodeDriftMarkerModified+": "))
+			for _, f := range tc.fields {
+				is.True(strings.Contains(err.Error(), f)) // names the added fields
+			}
+			is.True(strings.Contains(err.Error(), `condition: '{{ ne (index .Metadata "postgres.schema.drift") "true" }}'`)) // and the remedy
+			is.True(!strings.Contains(err.Error(), "acme"))                                                                  // never a value
+			is.Equal(n, 0)                                                                                                   // nothing acked
+			is.Equal(count(is), before)                                                                                      // nothing written, not even the real record before it
+		})
+	}
+}
+
+// TestDestination_ProvenMarkerIsSkipped: a marker the source wrote, unmodified,
+// or changed in ways that carry no data, is skipped and acknowledged.
+func TestDestination_ProvenMarkerIsSkipped(t *testing.T) {
+	logs := &lockedBuffer{}
+	ctx0, d, tableName, conn := openDriftTestDestination(t)
+	ctx := zerolog.New(logs).WithContext(ctx0)
+	for name, tc := range map[string]struct {
+		change  func(*opencdc.Record)
+		warning string // "" when no WARN is expected
+	}{
+		"unmodified": {nil, ""},
+		"metadata added by a processor": {func(r *opencdc.Record) {
+			r.Metadata["tenant"] = "t1"
+			r.Metadata["postgres.destination.note"] = "x"
+		}, ""},
+		"operation changed, no data": {func(r *opencdc.Record) { r.Operation = opencdc.OperationUpdate }, "operation=update"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			logs.Reset()
+			var before int
+			is.NoErr(conn.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %q", tableName)).Scan(&before))
+			n, err := d.Write(ctx, []opencdc.Record{provenMarker(tableName, tc.change)})
+			is.NoErr(err)
+			is.Equal(n, 1) // acked
+			var after int
+			is.NoErr(conn.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM %q", tableName)).Scan(&after))
+			is.Equal(after, before) // nothing inserted
+			if tc.warning == "" {
+				is.True(!strings.Contains(logs.String(), "changed by a processor"))
+			} else {
+				is.True(strings.Contains(logs.String(), tc.warning))
+				is.True(strings.Contains(logs.String(), "changed by a processor"))
+			}
+		})
+	}
 }
