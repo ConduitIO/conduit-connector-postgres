@@ -38,12 +38,13 @@ func (s *staticSource) ReadN(context.Context, int) ([]opencdc.Record, error) {
 }
 
 // Invariant 6: schema handling never silently mangles data. Debezium mode
-// attaches no payload schema, so an opted-in SDK payload schema
-// (sdk.schema.extract.payload.enabled: true) is inferred from After and,
-// before SDK v0.18.3, Before was encoded with it. A primary-key change under
-// the default replica identity carries a key-only old tuple: Before has NULL
-// (or the D15 fill) for every other column while After has values, so the
-// images differ in shape, and the read failed on every restart.
+// attaches no payload schema and refuses sdk.schema.extract.payload.enabled:
+// true at configuration time (guard dbz-schema-extract-refused), so this path
+// is not reachable today. The test is a backstop in case that refusal is ever
+// removed: an SDK-inferred schema built from After alone (before SDK v0.18.3)
+// could not encode the Before of a primary-key change under the default
+// replica identity, whose key-only old tuple leaves NULL (or the D15 fill) in
+// every other column while After has values.
 func TestBuilder_PrimaryKeyChange_PayloadSchema(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
