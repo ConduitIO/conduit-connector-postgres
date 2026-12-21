@@ -16,7 +16,6 @@ package logrepl
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -296,6 +295,18 @@ type CDCHandler struct {
 	// changeKey. Nil without a subscription.
 	txInfo func() (uint32, time.Time)
 
+	// resumeKeyChangeDelete is the change key of the start position when that
+	// position is the delete of a key change (position.Position.KeyChangeDelete,
+	// #553), and the zero key otherwise. The first change the stream then
+	// delivers must be that key change, and only its create is still owed
+	// (takeKeyChangeResume). Set before the subscription starts; read and
+	// cleared only on the subscription goroutine.
+	resumeKeyChangeDelete internal.ChangeKey
+	// createOnlyAfter is resumeKeyChangeDelete while handleUpdate handles the
+	// change takeKeyChangeResume matched to it (its delete was acked before
+	// the restart), and the zero key otherwise.
+	createOnlyAfter internal.ChangeKey
+
 	// afterMarkerQueued is a test seam, nil in production. emitDriftMarker
 	// calls it immediately after the marker has been handed to the batch
 	// channel, on the subscription goroutine. A test uses it to deliver the
@@ -426,24 +437,6 @@ func backfillFromOldRow(oldValues, newValues map[string]any, rawJSON, rawJSONBef
 		}
 	}
 	return rawJSON
-}
-
-// updateMetadata is the metadata of an update record: the usual fields and,
-// for a key-changing update, the old key (types.MetadataOldKey) with the check
-// that binds it to the new key (types.MetadataKeyCheck). One record, one
-// position: the update says which key it replaces.
-func (h *CDCHandler) updateMetadata(rel *pglogrepl.RelationMessage, rawJSON, rawJSONBefore []string, oldKey map[string]string, check string) (opencdc.Metadata, error) {
-	md := h.buildRecordMetadata(rel, rawJSON, rawJSONBefore)
-	if oldKey == nil {
-		return md, nil
-	}
-	b, err := json.Marshal(oldKey) // a map[string]string: sorted by column name
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode the old key: %w", err)
-	}
-	md[types.MetadataOldKey] = string(b)
-	md[types.MetadataKeyCheck] = check
-	return md, nil
 }
 
 // oldKeyOf returns the old key, in the form carried in the record metadata
@@ -730,6 +723,9 @@ func (h *CDCHandler) Handle(ctx context.Context, m pglogrepl.Message, lsn pglogr
 		Str("messageType", m.Type().String()).
 		Msg("handler received pglogrepl.Message")
 
+	if err := h.takeKeyChangeResume(m, lsn); err != nil {
+		return 0, err
+	}
 	switch m := m.(type) {
 	case *pglogrepl.RelationMessage:
 		// Cache the shape so the changes that follow can be decoded. The drift
@@ -1003,11 +999,16 @@ func (h *CDCHandler) handleInsert(
 
 // handleUpdate formats a record with UPDATE event data from Postgres and sends
 // it to the output channel.
+//
+//nolint:gocyclo // decode, TOAST backfill, Avro widening and the key change split (#553) each add a branch
 func (h *CDCHandler) handleUpdate(
 	ctx context.Context,
 	msg *pglogrepl.UpdateMessage,
 	lsn pglogrepl.LSN,
 ) error {
+	createOnlyAfter := h.createOnlyAfter
+	h.createOnlyAfter = internal.ChangeKey{}
+	createOnly := createOnlyAfter.Known()
 	if h.skipAfterDriftMarker(ctx, msg.RelationID, lsn) {
 		return nil
 	}
@@ -1041,6 +1042,7 @@ func (h *CDCHandler) handleUpdate(
 	}
 
 	oldValues, rawJSONBefore, err := h.relationSet.Values(msg.RelationID, msg.OldTuple)
+	oldErr := err
 	if err != nil && h.json.Halts() && msg.OldTupleType == pglogrepl.UpdateMessageTupleTypeOld {
 		// Invariant 6: with json.invalidUTF8 halt, json text that is not
 		// valid UTF-8 stops the source in a full old row too (REPLICA
@@ -1087,12 +1089,31 @@ func (h *CDCHandler) handleUpdate(
 	if err := h.widenForNull(ctx, rel, lsn, newValues, fullOldRow(msg.OldTupleType, oldValues)); err != nil {
 		return err
 	}
-	oldKey, check, err := h.oldKeyOf(ctx, rel, msg, newValues, lsn)
+	oldKey, _, err := h.oldKeyOf(ctx, rel, msg, newValues, lsn)
 	if err != nil {
 		return err
 	}
+	// Invariant 3 (#553): the change a resume from a key change's delete
+	// owes the create of must be that key change; anything else means the
+	// stream is not the one the position was taken from.
+	// guard: key-change-resume-not-a-key-change tests=^TestCDCHandler_KeyChangeResume$
+	if createOnly && oldKey == nil {
+		return keyChangeResumeMismatch(createOnlyAfter, h.currentChangeKey(), lsn,
+			"the change is an update that leaves the primary key alone")
+	}
 	h.avroShape(rel, newValues)
 	h.avroShape(rel, oldValues)
+	// Invariant 3 (#553): a key change reaches every destination as a delete
+	// of the old key and a create of the new one. A single update keyed by the
+	// new key leaves the old row in every destination that applies records by
+	// key.
+	// guard: key-change-split tests=^TestCDCHandler_KeyChangeSplit$|^TestSource_KeyChange_GenericDestination$ pkgs=./
+	if oldKey != nil {
+		return h.emitKeyChange(ctx, rel, msg, lsn, keyChangeValues{
+			oldValues: oldValues, oldErr: oldErr, rawJSONBefore: rawJSONBefore,
+			newValues: newValues, rawJSON: rawJSON,
+		}, createOnly)
+	}
 	before := h.buildRecordBefore(msg.OldTupleType, oldValues)
 	// guard: logrepl-json-no-before-unnamed tests=^TestHandler_JSONRawBytes_Base64$
 	if before == nil {
@@ -1100,13 +1121,9 @@ func (h *CDCHandler) handleUpdate(
 	}
 	h.warnRawJSON(ctx, rel, newValues, append(slices.Clone(rawJSON), rawJSONBefore...))
 
-	md, err := h.updateMetadata(rel, rawJSON, rawJSONBefore, oldKey, check)
-	if err != nil {
-		return err
-	}
 	rec := sdk.Util.Source.NewRecordUpdate(
 		h.buildPosition(lsn),
-		md,
+		h.buildRecordMetadata(rel, rawJSON, rawJSONBefore),
 		h.buildRecordKey(newValues, h.tableName(rel)),
 		before,
 		h.buildRecordPayload(newValues),

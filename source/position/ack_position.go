@@ -145,7 +145,7 @@ func (s *scanner) field(key ackKey, a *AckPosition) bool {
 		_, _, ok = s.integer(math.MaxInt64, math.MaxInt64+1)
 	case keyLowWatermark, keyDriftMarker, keySlotIdentity, keySystemIdentifier:
 		ok = s.skipString()
-	case keyLowKeyGap:
+	case keyLowKeyGap, keyKeyChangeDelete:
 		ok = s.literal("true") || s.literal("false")
 	case keyKeyColumns:
 		ok = s.compositeKeys()
@@ -240,6 +240,7 @@ const (
 	keyTxXid
 	keyTxCommitTime
 	keyLowKeyGap
+	keyKeyChangeDelete
 	keyKeyColumns
 	keyPKConstraints
 )
@@ -274,6 +275,8 @@ func knownKey(k []byte) ackKey {
 		return keyTxCommitTime
 	case "low_key_gap_checked":
 		return keyLowKeyGap
+	case "key_change_delete":
+		return keyKeyChangeDelete
 	case "key_columns":
 		return keyKeyColumns
 	case "pk_constraints":

@@ -37,6 +37,11 @@ float-digits-pinned
 import-delivery-unconfirmed-refused
 key-change-deferrable-pk
 key-change-old-key-undeterminable
+key-change-old-tuple-undecodable
+key-change-resume-armed
+key-change-resume-mismatch
+key-change-resume-not-a-key-change
+key-change-split
 key-change-toast-omitted
 legacy-entry-for-composite-table
 logrepl-ack-parses-history-for-pending-marker

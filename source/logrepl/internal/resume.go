@@ -82,6 +82,22 @@ func (k ChangeKey) Predecessor() ChangeKey {
 	}
 }
 
+// Successor is the inverse of Predecessor: the key of the first change a
+// subscription resumed at k delivers, when the stream is the one k was taken
+// from. For (C-1, MaxUint64), the key Predecessor gives the first change of the
+// transaction committing at C, it is (C, 1). It returns the zero key when k is
+// not Known.
+func (k ChangeKey) Successor() ChangeKey {
+	switch {
+	case !k.Known():
+		return ChangeKey{}
+	case k.Seq == math.MaxUint64:
+		return ChangeKey{CommitLSN: k.CommitLSN + 1, Seq: 1}
+	default:
+		return ChangeKey{CommitLSN: k.CommitLSN, Seq: k.Seq + 1}
+	}
+}
+
 // ResumePoint is the last change a restarted subscription may treat as
 // already delivered, taken from the checkpointed position (#331). Postgres
 // re-sends every transaction whose commit LSN is at or past the point it

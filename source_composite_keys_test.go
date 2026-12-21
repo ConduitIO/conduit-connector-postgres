@@ -454,19 +454,23 @@ func TestSource_CompositeKey_KeyChangeFailsClosed(t *testing.T) {
 			is.Equal(recs[2].Operation, opencdc.OperationUpdate)
 		})
 
-		t.Run(identity+"/key update carries its old key", func(t *testing.T) {
+		t.Run(identity+"/key update is a delete of the old key and a create", func(t *testing.T) {
 			is := is.New(t)
 			table := setup(t, identity)
 			s, err := compositeSource(ctx, t, never, table, nil)
 			is.NoErr(err)
 			ckExecf(ctx, t, conn, "INSERT INTO %s VALUES (1, 2, 3)", table)
 			ckExecf(ctx, t, conn, "UPDATE %s SET a = 9 WHERE a = 1 AND b = 2", table) // a key column changes
-			recs := readNThroughMiddleware(ctx, t, s, 2)
-			is.Equal(recs[1].Operation, opencdc.OperationUpdate)
-			is.Equal(recs[1].Metadata[types.MetadataOldKey], `{"a":"1","b":"2"}`)
-			is.Equal(len(recs[1].Key.(opencdc.StructuredData)), 2)
-			_, has := recs[0].Metadata[types.MetadataOldKey]
-			is.True(!has)
+			recs := readNThroughMiddleware(ctx, t, s, 3)
+			// #553: the old key is the delete's Key, not metadata.
+			is.Equal(recs[1].Operation, opencdc.OperationDelete)
+			is.Equal(recs[1].Key, opencdc.Data(opencdc.StructuredData{"a": int32(1), "b": int32(2)}))
+			is.Equal(recs[2].Operation, opencdc.OperationCreate)
+			is.Equal(recs[2].Key, opencdc.Data(opencdc.StructuredData{"a": int32(9), "b": int32(2)}))
+			for _, r := range recs {
+				_, has := r.Metadata[types.MetadataOldKey]
+				is.True(!has)
+			}
 		})
 	}
 
@@ -547,8 +551,10 @@ func TestSource_KeyChange_ReachesTheDestination(t *testing.T) {
 				snap := readNThroughMiddleware(ctx, t, s, 3)
 				ackAll(ctx, t, s, snap)
 				ckExecf(ctx, t, conn, tc.change, src)
-				upd := readNThroughMiddleware(ctx, t, s, 1)
-				is.Equal(upd[0].Operation, opencdc.OperationUpdate)
+				upd := readNThroughMiddleware(ctx, t, s, 2)
+				// #553: a delete of the old key, then a create of the new one.
+				is.Equal(upd[0].Operation, opencdc.OperationDelete)
+				is.Equal(upd[1].Operation, opencdc.OperationCreate)
 
 				// The destination table is named by the template, so the records are
 				// written to dst whatever collection they name.
@@ -725,10 +731,10 @@ func TestSource_KeyChange_HostileSessionSettings(t *testing.T) {
 	ckExecf(ctx, t, conn, `UPDATE %s SET ts = '2026-05-07 01:00:00+00', iv = '1 year 2 mons 3 days 04:05:06.789'`, src)
 	ckExecf(ctx, t, conn, `UPDATE %s SET d = '2027-01-02'`, src)
 
-	recs := readNThroughMiddleware(ctx, t, s, 3)
-	is.Equal(recs[1].Operation, opencdc.OperationUpdate)
-	_, carried := recs[1].Metadata[types.MetadataOldKey]
-	is.True(carried) // carried, not refused
+	// The insert, then a delete and a create for each key change (#553).
+	recs := readNThroughMiddleware(ctx, t, s, 5)
+	is.Equal(recs[1].Operation, opencdc.OperationDelete) // carried, not refused
+	is.Equal(recs[2].Operation, opencdc.OperationCreate)
 	_, err = d.Write(ctx, recs)
 	is.NoErr(err)
 

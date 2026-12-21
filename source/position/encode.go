@@ -155,6 +155,9 @@ func appendPosition(b []byte, p Position) (_ []byte, ok bool) {
 	if b, ok = appendCompositeSnapshots(b, p.CompositeSnapshots); !ok {
 		return b, false
 	}
+	if p.KeyChangeDelete {
+		b = append(b, `,"key_change_delete":true`...)
+	}
 	return append(b, '}'), true
 }
 
