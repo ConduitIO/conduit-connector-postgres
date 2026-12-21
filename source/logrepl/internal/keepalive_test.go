@@ -77,28 +77,21 @@ func TestWalsender_KeepaliveInsideATransactionNeverPassesItsCommit(t *testing.T)
 	is.NoErr(err)
 
 	const walSenderTimeout = 20 * time.Second
-	cfg, err := pgconn.ParseConfig(test.RepmgrConnString)
-	is.NoErr(err)
-	cfg.RuntimeParams["replication"] = "database"
-	cfg.RuntimeParams["wal_sender_timeout"] = fmt.Sprint(walSenderTimeout.Milliseconds())
-	conn, err := pgconn.ConnectConfig(ctx, cfg)
-	is.NoErr(err)
-	defer conn.Close(context.Background())
-	is.NoErr(pglogrepl.StartReplication(ctx, conn, slot, 0, pglogrepl.StartReplicationOptions{
-		PluginArgs: []string{"proto_version '1'", fmt.Sprintf("publication_names '%s'", slot)},
-	}))
-
-	w := rawWalsender{t: t, ctx: ctx, conn: conn, timeout: walSenderTimeout}
+	start := time.Now()
+	w := startRawWalsender(ctx, t, slot, walSenderTimeout)
+	defer w.conn.Close(context.Background())
 
 	// Read up to the transaction's first change, replying to every keepalive
 	// that asks for it.
-	commit := w.readToFirstChange()
+	commit, first := w.readToFirstChange()
 	changes := 1
+	t.Logf("first change of the transaction (commit %s) after %s", commit, time.Since(start).Round(time.Millisecond))
 
 	// Stop reading. Wait until the walsender took a reply sent now: it can
 	// only take it after it sent the change above, so from then on it is
 	// inside the transaction, and it cannot leave it while nothing is read.
 	took := w.waitReplyTaken(pool, w.reply(1))
+	t.Logf("the walsender took the reply after %s", time.Since(start).Round(time.Millisecond))
 	// wal_sender_timeout/2 later it asks for a reply with a keepalive, from
 	// inside the transaction. It drops the connection wal_sender_timeout
 	// after it took the reply: the reply below goes out well before that.
@@ -117,7 +110,8 @@ func TestWalsender_KeepaliveInsideATransactionNeverPassesItsCommit(t *testing.T)
 			changes += w.countInsert(data, commit)
 		}
 	}
-	t.Logf("keepalive inside the transaction (commit %s) after %d of %d changes: %s", commit, changes, rows, flush)
+	t.Logf("keepalive inside the transaction (commit %s) after %d of %d changes, %s: %s",
+		commit, changes, rows, time.Since(start).Round(time.Millisecond), flush)
 	is.True(changes < rows) // still inside it
 
 	// Report the keepalive's WAL end as flushed, then crash.
@@ -130,7 +124,7 @@ func TestWalsender_KeepaliveInsideATransactionNeverPassesItsCommit(t *testing.T)
 			w.reply(flush)
 		}
 	}
-	is.NoErr(conn.Close(ctx))
+	is.NoErr(w.conn.Close(ctx))
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 		s, err := ReadReplicationSlot(ctx, pool, slot)
 		is.NoErr(err)
@@ -141,13 +135,42 @@ func TestWalsender_KeepaliveInsideATransactionNeverPassesItsCommit(t *testing.T)
 		is.True(time.Now().Before(deadline))
 	}
 
-	// The slot decodes the whole transaction again.
-	var again int
-	is.NoErr(pool.QueryRow(ctx, `
-		SELECT count(*) FILTER (WHERE get_byte(data, 0) = 73)
-		FROM pg_logical_slot_peek_binary_changes($1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)`, slot, slot).Scan(&again))
-	t.Logf("after reporting %s and crashing, the slot decodes %d inserts again", flush, again)
-	is.Equal(again, rows)
+	// The slot sends the whole transaction again: replication restarted
+	// from it begins with the same transaction's first change. pgoutput
+	// without streaming never sends part of a transaction, so this is all of
+	// it. (Counting the changes with pg_logical_slot_peek_binary_changes
+	// stored all 160 MB of them in the server, which alone could take minutes
+	// on a slow host.)
+	again := startRawWalsender(ctx, t, slot, walSenderTimeout)
+	defer again.conn.Close(context.Background())
+	commitAgain, firstAgain := again.readToFirstChange()
+	t.Logf("after reporting %s and crashing, replication starts again at the first change of the transaction (commit %s), %s",
+		flush, commitAgain, time.Since(start).Round(time.Millisecond))
+	is.Equal(commitAgain, commit)
+	is.Equal(firstAgain, first)
+}
+
+// startRawWalsender starts pgoutput replication from slot (and the
+// publication of the same name) on a connection of its own.
+func startRawWalsender(ctx context.Context, t *testing.T, slot string, timeout time.Duration) rawWalsender {
+	t.Helper()
+	cfg, err := pgconn.ParseConfig(test.RepmgrConnString)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeParams["replication"] = "database"
+	cfg.RuntimeParams["wal_sender_timeout"] = fmt.Sprint(timeout.Milliseconds())
+	conn, err := pgconn.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pglogrepl.StartReplication(ctx, conn, slot, 0, pglogrepl.StartReplicationOptions{
+		PluginArgs: []string{"proto_version '1'", fmt.Sprintf("publication_names '%s'", slot)},
+	}); err != nil {
+		conn.Close(context.Background())
+		t.Fatal(err)
+	}
+	return rawWalsender{t: t, ctx: ctx, conn: conn, timeout: timeout}
 }
 
 // rawWalsender is the test's side of a replication connection, without the
@@ -228,16 +251,17 @@ func (w rawWalsender) countInsert(data []byte, commit pglogrepl.LSN) int {
 
 // readToFirstChange reads until the first change, replying at once to every
 // keepalive that asks for a reply, and returns the commit LSN of the
-// transaction the change belongs to. Only the test table is published, so
-// the first change is the test transaction's; the BEGIN before it carries
-// its commit LSN (a BEGIN alone can be an empty transaction on 13 and 14).
+// transaction the change belongs to and the change's key. Only the test
+// table is published, so the first change is the test transaction's; the
+// BEGIN before it carries its commit LSN (a BEGIN alone can be an empty
+// transaction on 13 and 14).
 //
 // Replying on request is what Subscription.handlePrimaryKeepaliveMessage
 // does. Replying on a timer checked between messages instead loses the
 // connection while the walsender is still decoding: its keepalive is then the
 // only message, and if it arrives before the timer runs out no reply goes out
 // before wal_sender_timeout (#534).
-func (w rawWalsender) readToFirstChange() pglogrepl.LSN {
+func (w rawWalsender) readToFirstChange() (pglogrepl.LSN, string) {
 	w.t.Helper()
 	var commit pglogrepl.LSN
 	for {
@@ -255,7 +279,8 @@ func (w rawWalsender) readToFirstChange() pglogrepl.LSN {
 		case *pglogrepl.BeginMessage:
 			commit = m.FinalLSN
 		case *pglogrepl.InsertMessage:
-			return commit
+			// The columns are id, then key.
+			return commit, string(m.Tuple.Columns[1].Data)
 		}
 	}
 }
