@@ -1587,7 +1587,7 @@ specification:
     resolved (a column that does not exist). Earlier versions stored these silently
     (`1` in a boolean column became `true`, `20261012` in a date column became a
     date, `5/2` in a `bytea` column became the bytes of `2.5`).
-  version: v0.28.2
+  version: v0.28.3
   author: Meroxa, Inc.
   source:
     parameters:

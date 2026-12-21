@@ -17,29 +17,38 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
 	"github.com/conduitio/conduit-connector-postgres/test"
+	"github.com/conduitio/conduit-connector-protocol/pconnector"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"go.uber.org/goleak"
 )
 
-// The SDK (v0.18.4) tears a source down by cancelling the context it gave to
-// Open, waiting for Open and any read-ahead goroutine to return, and only then
-// calling the connector's Teardown. A connector whose Read blocks on something
-// that ignores that context makes Teardown fail with
+// The SDK tears a source down by cancelling the context it gave to Open and
+// the one it gave to Read, waiting for Open and the Read to return, and only
+// then calling the connector's Teardown. A connector whose Read blocks on
+// something that ignores that context makes Teardown fail with
 // sdk.source.reader_not_stopped and skips its own Teardown, so the replication
-// connection and the slot stay held.
+// connection and the slot stay held. SDK v0.18.4 waited for Open and for the
+// read-ahead goroutine only; since v0.18.5 the adapter also waits for a Read
+// in passthrough mode, this connector's default
+// (ConduitIO/conduit-connector-sdk#453).
 //
 // These tests run the real middleware chain (Connector.NewSource) against a
 // live server. They hold the Open context open, as the engine does, and tear
 // down while a ReadN is parked in each phase.
 
 // teardownContractBound is how long Teardown and the parked ReadN get. The SDK
-// waits 30 s before it gives up with reader_not_stopped; a connector that
-// honours its context needs milliseconds.
+// waits 30 s before it gives up with reader_not_stopped, in both batching
+// modes since v0.18.5; a connector that honours its context needs
+// milliseconds.
 const teardownContractBound = 10 * time.Second
 
 // verifyNoLeaks fails the test if it leaves a goroutine behind. It registers a
@@ -53,6 +62,7 @@ func verifyNoLeaks(t *testing.T) {
 
 type teardownContractEnv struct {
 	table      string
+	config     func(extra map[string]string) map[string]string
 	newSrc     func(t *testing.T, extra map[string]string) sdk.Source
 	walsenders func(t *testing.T) int
 }
@@ -72,20 +82,24 @@ func newTeardownContractEnv(t *testing.T) *teardownContractEnv {
 		})
 	})
 
+	sourceConfig := func(extra map[string]string) map[string]string {
+		cfg := map[string]string{
+			"url": test.RepmgrConnString + "&application_name=" + table, "tables": table, "cdcMode": "logrepl",
+			"logrepl.slotName": table, "logrepl.publicationName": table,
+			"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
+		}
+		for k, v := range extra {
+			cfg[k] = v
+		}
+		return cfg
+	}
 	return &teardownContractEnv{
-		table: table,
+		table:  table,
+		config: sourceConfig,
 		newSrc: func(t *testing.T, extra map[string]string) sdk.Source {
 			t.Helper()
-			cfg := map[string]string{
-				"url": test.RepmgrConnString + "&application_name=" + table, "tables": table, "cdcMode": "logrepl",
-				"logrepl.slotName": table, "logrepl.publicationName": table,
-				"sdk.schema.extract.key.enabled": "false", "sdk.schema.extract.payload.enabled": "false",
-			}
-			for k, v := range extra {
-				cfg[k] = v
-			}
 			src := Connector.NewSource()
-			if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams); err != nil {
+			if err := sdk.Util.ParseConfig(ctx, sourceConfig(extra), src.Config(), Connector.NewSpecification().SourceParams); err != nil {
 				t.Fatal(err)
 			}
 			return src
@@ -342,5 +356,133 @@ func TestSource_Teardown_DuringOpen_LeavesNothingBehind(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// stuckRead stands in for the connector's Read and ReadN with calls that
+// ignore their context until released. Everything else, Open and Teardown
+// included, goes to the real source. It sits under the SDK middleware, where
+// the connector's own ReadN sits.
+type stuckRead struct {
+	sdk.Source
+	entered     chan struct{}
+	enterOnce   sync.Once
+	release     chan struct{}
+	releaseOnce sync.Once
+	tornDown    atomic.Int32
+}
+
+func newStuckRead(src sdk.Source) *stuckRead {
+	return &stuckRead{Source: src, entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (s *stuckRead) block() {
+	s.enterOnce.Do(func() { close(s.entered) })
+	<-s.release // ignores ctx
+}
+
+func (s *stuckRead) Read(context.Context) (opencdc.Record, error) {
+	s.block()
+	return opencdc.Record{}, context.Canceled
+}
+
+func (s *stuckRead) ReadN(context.Context, int) ([]opencdc.Record, error) {
+	s.block()
+	return nil, context.Canceled
+}
+
+func (s *stuckRead) Teardown(ctx context.Context) error {
+	s.tornDown.Add(1)
+	return s.Source.Teardown(ctx)
+}
+
+func (s *stuckRead) unblock() { s.releaseOnce.Do(func() { close(s.release) }) }
+
+// idleRunStream is the engine's end of Run's stream: it sends no acks and
+// takes any records, and its Recv returns io.EOF once closed.
+type idleRunStream struct{ closed chan struct{} }
+
+func (s idleRunStream) Client() pconnector.SourceRunStreamClient { return nil }
+func (s idleRunStream) Server() pconnector.SourceRunStreamServer { return s }
+func (s idleRunStream) Send(pconnector.SourceRunResponse) error  { return nil }
+func (s idleRunStream) Recv() (pconnector.SourceRunRequest, error) {
+	<-s.closed
+	return pconnector.SourceRunRequest{}, io.EOF
+}
+
+// TestSource_Teardown_PassthroughReadIgnoringCancel_ThroughSDKAdapter: with
+// this connector's default batching (passthrough), a ReadN that ignores its
+// context makes Teardown return sdk.source.reader_not_stopped and skip the
+// connector's Teardown, instead of closing the replication connection beside
+// the live ReadN (ConduitIO/conduit-connector-sdk#453, fixed in SDK v0.18.5).
+// With SDK v0.18.4 Teardown called the connector's Teardown after a minute
+// and returned an uncoded error, and this test fails.
+//
+// The test drives the SDK's plugin adapter the way the engine does
+// (Configure, Open, Run, Teardown) against a live server, with the
+// connector's spec and its pinned middleware, and gives Teardown a context
+// without a deadline, so it runs into the adapter's own 30 s bound. A
+// Teardown context that expires first would not prove the fix: SDK v0.18.4's
+// batch middleware also reports reader_not_stopped when handed an expired
+// context. Once the ReadN returns, a second Teardown releases the walsender.
+func TestSource_Teardown_PassthroughReadIgnoringCancel_ThroughSDKAdapter(t *testing.T) {
+	verifyNoLeaks(t)
+	env := newTeardownContractEnv(t)
+	ctx := context.Background()
+
+	stuck := newStuckRead(newSource())
+	t.Cleanup(stuck.unblock)
+	a := sdk.NewSourcePlugin(sdk.SourceWithMiddleware(stuck), pconnector.PluginConfig{}, Connector.NewSpecification().SourceParams)
+	if _, err := a.Configure(ctx, pconnector.SourceConfigureRequest{Config: env.config(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Open(ctx, pconnector.SourceOpenRequest{}); err != nil {
+		t.Fatal(err)
+	}
+
+	stream := idleRunStream{closed: make(chan struct{})}
+	runErr := make(chan error, 1)
+	go func() { runErr <- a.Run(ctx, stream) }()
+	select {
+	case <-stuck.entered:
+	case <-time.After(teardownContractBound):
+		t.Fatal("Run did not call ReadN")
+	}
+
+	start := time.Now()
+	_, err := a.Teardown(ctx, pconnector.SourceTeardownRequest{})
+	took := time.Since(start)
+	if code, ok := sdk.CodeFromError(err); !ok || code != sdk.CodeSourceReaderNotStopped {
+		t.Fatalf("Teardown returned %v, want an error coded %s", err, sdk.CodeSourceReaderNotStopped)
+	}
+	if n := stuck.tornDown.Load(); n != 0 {
+		t.Fatalf("the connector's Teardown ran %d times beside the live ReadN", n)
+	}
+	if took < 29*time.Second || took > 45*time.Second {
+		t.Fatalf("Teardown took %s, want the SDK's 30 s bound", took)
+	}
+	select {
+	case err := <-runErr:
+		if code, _ := sdk.CodeFromError(err); code != sdk.CodeSourceReaderNotStopped {
+			t.Fatalf("Run returned %v, want an error coded %s", err, sdk.CodeSourceReaderNotStopped)
+		}
+	case <-time.After(teardownContractBound):
+		t.Fatal("Run did not return after Teardown")
+	}
+	if n := env.walsenders(t); n != 1 {
+		t.Fatalf("%d walsenders after the skipped Teardown, want the source's one still held", n)
+	}
+
+	stuck.unblock()
+	close(stream.closed)
+	if _, err := a.Teardown(ctx, pconnector.SourceTeardownRequest{}); err != nil {
+		t.Fatalf("second Teardown: %v", err)
+	}
+	if n := stuck.tornDown.Load(); n != 1 {
+		t.Fatalf("the connector's Teardown ran %d times, want 1", n)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if n := env.walsenders(t); n != 0 {
+		t.Fatalf("%d walsenders left after the second Teardown", n)
 	}
 }
