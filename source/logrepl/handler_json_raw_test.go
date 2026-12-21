@@ -162,6 +162,23 @@ func TestHandler_JSONRawBytes_Base64(t *testing.T) {
 			},
 			skip: 1,
 		}, {
+			// USING INDEX sends a key-only old row when another index column
+			// changes and the key does not: one update, no Before, and
+			// nothing named for the Before it does not have.
+			name: "update, key-only old row, key unchanged",
+			handle: func(ctx context.Context, h *CDCHandler) error {
+				return h.handleUpdate(ctx, &pglogrepl.UpdateMessage{
+					RelationID: 1, OldTupleType: pglogrepl.UpdateMessageTupleTypeKey,
+					OldTuple: row(withAvro, "1", rawJSON, rawJSON, nil),
+					NewTuple: row(withAvro, "1", valid, rawJSON, nil),
+				}, 1)
+			},
+			want: want{
+				key:   opencdc.StructuredData{"id": int64(1)},
+				after: payload(withAvro, map[string]any{"id": int64(1), "j": valid, "jb": rawJSONB64}),
+				raw:   `["jb"]`,
+			},
+		}, {
 			name: "delete, full old row",
 			handle: func(ctx context.Context, h *CDCHandler) error {
 				return h.handleDelete(ctx, &pglogrepl.DeleteMessage{
