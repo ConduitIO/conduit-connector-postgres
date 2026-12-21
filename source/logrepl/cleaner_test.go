@@ -143,9 +143,11 @@ func holdSlot(ctx context.Context, t *testing.T, slot, pub string) (rc *pgconn.P
 // program exits before reading it, after the program has already run. A short
 // command like kill does exactly that under load (CI hit it, 68 of 3200 runs
 // in a loaded reproduction), so the command is followed by a cat that drains
-// stdin and the reported error means the command itself failed.
+// stdin and the reported error means the command itself failed. The shell's
+// exit status is the command's, not cat's: `cmd; cat >/dev/null` would report
+// cat's status and turn a failed kill into a silent success.
 func execProgram(ctx context.Context, conn *pgx.Conn, cmd, payload string) error {
-	_, err := conn.Exec(ctx, fmt.Sprintf("COPY (SELECT %s) TO PROGRAM '%s; cat >/dev/null'", payload, cmd))
+	_, err := conn.Exec(ctx, fmt.Sprintf("COPY (SELECT %s) TO PROGRAM '%s; rc=$?; cat >/dev/null; exit $rc'", payload, cmd))
 	return err
 }
 
@@ -181,6 +183,18 @@ func Test_execProgram_ProgramIgnoresStdin(t *testing.T) {
 	ctx := context.Background()
 	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
 	is.NoErr(execProgram(ctx, conn, "true", "repeat('x', 1048576)"))
+}
+
+// A failing command must surface as an error, not be swallowed by the drain.
+// Without this, a SIGSTOP that never reached the walsender would leave
+// Test_Cleanup_TerminatesActiveSlotHolder green without exercising its race.
+func Test_execProgram_FailingCommandErrors(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	is.True(execProgram(ctx, conn, "exit 3", "1") != nil)
+	is.True(execProgram(ctx, conn, "kill -STOP 999999", "1") != nil)
+	is.NoErr(execProgram(ctx, conn, "true", "1"))
 }
 
 // Test_Cleanup_TerminatesActiveSlotHolder: pg_terminate_backend returns before
