@@ -64,38 +64,45 @@ func (s *Source) Config() sdk.SourceConfig {
 	return &s.config
 }
 
+// NewSource returns the source wrapped in the SDK middleware its
+// configuration declares.
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(
-		&Source{
-			tableKeys:     make(map[string]string),
-			compositeKeys: make(map[string][]string),
-			pkConstraints: make(map[string]uint32),
-			deferrable:    make(map[string]bool),
-			config: source.Config{
-				DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
-					// Pin the SDK's source batching off (sdk.batch.size 0, delay 0),
-					// which is what this connector shipped with. Since SDK v0.18.0
-					// the default is 100/adaptive, and that would lower the CDC
-					// batch (effectiveCDCBatchSize(100) is 100, not the internal
-					// 8192) and the snapshot FETCH size (see
-					// docs/design-documents/20261027-default-source-batching.md in
-					// ConduitIO/conduit). Non-nil pointers to 0 are what make
-					// specgen emit default "0" into connector.yaml (the SDK's
-					// overwriteDefaults treats a non-nil pointer as set).
-					// TestSourceSpec_BatchingPinned guards this.
-					SourceWithBatch: sdk.SourceWithBatch{
-						BatchSize:  lang.Ptr(0),
-						BatchDelay: lang.Ptr(time.Duration(0)),
-					},
-					// disable schema extraction by default, postgres will build its own schema
-					SourceWithSchemaExtraction: sdk.SourceWithSchemaExtraction{
-						PayloadEnabled: lang.Ptr(false),
-						KeyEnabled:     lang.Ptr(false),
-					},
+	return sdk.SourceWithMiddleware(newSource())
+}
+
+// newSource returns the source without the SDK middleware, with the
+// middleware defaults this connector pins. Tests wrap it to put a stub between
+// the middleware and the connector.
+func newSource() *Source {
+	return &Source{
+		tableKeys:     make(map[string]string),
+		compositeKeys: make(map[string][]string),
+		pkConstraints: make(map[string]uint32),
+		deferrable:    make(map[string]bool),
+		config: source.Config{
+			DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
+				// Pin the SDK's source batching off (sdk.batch.size 0, delay 0),
+				// which is what this connector shipped with. Since SDK v0.18.0
+				// the default is 100/adaptive, and that would lower the CDC
+				// batch (effectiveCDCBatchSize(100) is 100, not the internal
+				// 8192) and the snapshot FETCH size (see
+				// docs/design-documents/20261027-default-source-batching.md in
+				// ConduitIO/conduit). Non-nil pointers to 0 are what make
+				// specgen emit default "0" into connector.yaml (the SDK's
+				// overwriteDefaults treats a non-nil pointer as set).
+				// TestSourceSpec_BatchingPinned guards this.
+				SourceWithBatch: sdk.SourceWithBatch{
+					BatchSize:  lang.Ptr(0),
+					BatchDelay: lang.Ptr(time.Duration(0)),
+				},
+				// disable schema extraction by default, postgres will build its own schema
+				SourceWithSchemaExtraction: sdk.SourceWithSchemaExtraction{
+					PayloadEnabled: lang.Ptr(false),
+					KeyEnabled:     lang.Ptr(false),
 				},
 			},
 		},
-	)
+	}
 }
 
 func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
