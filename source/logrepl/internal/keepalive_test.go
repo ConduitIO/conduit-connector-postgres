@@ -67,8 +67,13 @@ func TestWalsender_KeepaliveInsideATransactionNeverPassesItsCommit(t *testing.T)
 	defer cancel()
 	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 	slot, table := beaconSlot(ctx, t, pool)
-	const rows = 100000 // about 25 MB of changes, far more than the socket buffers hold
-	_, err := pool.Exec(ctx, fmt.Sprintf(`INSERT INTO %q (key, column1) SELECT convert_to('t' || g, 'UTF8'), repeat('x', 200) FROM generate_series(1, %d) g`, table, rows))
+	// The walsender must not be able to put the whole transaction into the
+	// socket and proxy buffers between it and the test: CI runners buffered
+	// up to 13 MB of changes in 5 seconds, and all of 25 MB in 10 (#534).
+	// Each 4000 byte JSON string is stored compressed in a few dozen bytes,
+	// so the WAL stays small, but pgoutput sends it whole: about 160 MB.
+	const rows = 40000
+	_, err := pool.Exec(ctx, fmt.Sprintf(`INSERT INTO %q (key, column7) SELECT convert_to('t' || g, 'UTF8'), to_json(repeat('x', 4000)) FROM generate_series(1, %d) g`, table, rows))
 	is.NoErr(err)
 
 	const walSenderTimeout = 20 * time.Second
