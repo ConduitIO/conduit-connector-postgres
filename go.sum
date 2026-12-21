@@ -18,8 +18,8 @@ github.com/conduitio/conduit-commons v0.14.0 h1:9k4ltjCtBNMVhuJiHpSrbNrfGfVKaqzi
 github.com/conduitio/conduit-commons v0.14.0/go.mod h1:jF8iC+LHDVECm/OcymFsuY5cFC3oMNLnpey2sCQ3AI0=
 github.com/conduitio/conduit-connector-protocol v0.12.1 h1:9cej2SoxnhUToGtdxY4muRFVeeDwiad3n34nq7HKHu0=
 github.com/conduitio/conduit-connector-protocol v0.12.1/go.mod h1:zruT/OMBo4I3P4/uhnkhphZfa0wgsXYzckqRQdwa3Zk=
-github.com/conduitio/conduit-connector-sdk v0.18.3 h1:LeaMv11SmbNTfnYcHjXjLpl/fc38qrN7p74E0gr5IBQ=
-github.com/conduitio/conduit-connector-sdk v0.18.3/go.mod h1:KgjSIhrTzHj0GyvoVJSXRB6q9BV9DcVPGf2biLsIQCU=
+github.com/conduitio/conduit-connector-sdk v0.18.4 h1:qRHJNE+j3/GSr3o8MEnwUqItwBwblvO+KDxQO9vxnXk=
+github.com/conduitio/conduit-connector-sdk v0.18.4/go.mod h1:KgjSIhrTzHj0GyvoVJSXRB6q9BV9DcVPGf2biLsIQCU=
 github.com/conduitio/evolviconf v0.1.1 h1:IKacjKLc8r0h0Epi0Eo1O4/aoZLb4Z7JFb3xKd6gCTw=
 github.com/conduitio/evolviconf v0.1.1/go.mod h1:y8ogfy/dDvXKWzKVUKY8089qPV61OvoKLnyyiGJNuwo=
 github.com/conduitio/evolviconf/evolviyaml v0.1.0 h1:nMW7CROIMtHhscm/QLMpMs7uCPp6O2dS4CfU9bhugd4=

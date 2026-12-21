@@ -116,7 +116,12 @@ func runGoldenWorkload(t *testing.T, compat string) []opencdc.Record {
 	is.NoErr(err)
 	t.Cleanup(func() {
 		// Registered first, so it runs last: after the source and the slot.
-		if _, err := admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
+		// Bounded: DROP DATABASE waits for every backend in the cluster, so one
+		// stopped or stuck backend elsewhere would otherwise hold this test
+		// until the package timeout and hide which test left it.
+		dctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if _, err := admin.Exec(dctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
 			t.Errorf("drop database %s: %v", name, err)
 		}
 	})

@@ -137,17 +137,64 @@ func holdSlot(ctx context.Context, t *testing.T, slot, pub string) (rc *pgconn.P
 	return rc, pid
 }
 
-// signalBackend sends sig to a Postgres backend from inside the server
-// (COPY ... TO PROGRAM, the test role is a superuser). SIGSTOP on a walsender
-// holds its slot for as long as the test wants: a SIGTERM stays pending until
-// SIGCONT, which makes "pg_terminate_backend has returned but the backend has
-// not exited yet" deterministic instead of a few milliseconds wide.
+// execProgram runs cmd on the Postgres server through COPY ... TO PROGRAM (the
+// test role is a superuser). COPY writes payload to the program's stdin and
+// fails with "could not close pipe to external command: Broken pipe" when the
+// program exits before reading it, after the program has already run. A short
+// command like kill does exactly that under load (CI hit it, 68 of 3200 runs
+// in a loaded reproduction), so the command is followed by a cat that drains
+// stdin and the reported error means the command itself failed. The shell's
+// exit status is the command's, not cat's: `cmd; cat >/dev/null` would report
+// cat's status and turn a failed kill into a silent success.
+func execProgram(ctx context.Context, conn *pgx.Conn, cmd, payload string) error {
+	_, err := conn.Exec(ctx, fmt.Sprintf("COPY (SELECT %s) TO PROGRAM '%s; rc=$?; cat >/dev/null; exit $rc'", payload, cmd))
+	return err
+}
+
+// signalBackend sends sig to a Postgres backend from inside the server.
+// SIGSTOP on a walsender holds its slot for as long as the test wants: a
+// SIGTERM stays pending until SIGCONT, which makes "pg_terminate_backend has
+// returned but the backend has not exited yet" deterministic instead of a few
+// milliseconds wide.
+//
+// A backend left stopped is not only this test's problem: DROP DATABASE waits
+// for every backend in the cluster to absorb a signal barrier, so one stopped
+// walsender hangs any other package's DROP DATABASE until the test timeout.
+// Callers register the matching CONT (contBackend) before the first STOP.
 func signalBackend(ctx context.Context, t *testing.T, conn *pgx.Conn, sig string, pid int32) {
 	t.Helper()
-	_, err := conn.Exec(ctx, fmt.Sprintf("COPY (SELECT 1) TO PROGRAM 'kill -%s %d'", sig, pid))
-	if err != nil {
+	if err := execProgram(ctx, conn, fmt.Sprintf("kill -%s %d", sig, pid), "1"); err != nil {
 		t.Fatalf("kill -%s %d: %v", sig, pid, err)
 	}
+}
+
+// contBackend resumes pid. It is idempotent (kill -CONT on a running or dead
+// pid is harmless) and bounded, so it is safe in a t.Cleanup on any path.
+func contBackend(conn *pgx.Conn, pid int32) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = execProgram(ctx, conn, fmt.Sprintf("kill -CONT %d", pid), "1")
+}
+
+// A program that exits without reading its input must not fail the helper.
+// With 1 MiB of input the unfixed COPY hits EPIPE every time, not 2% of runs.
+func Test_execProgram_ProgramIgnoresStdin(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	is.NoErr(execProgram(ctx, conn, "true", "repeat('x', 1048576)"))
+}
+
+// A failing command must surface as an error, not be swallowed by the drain.
+// Without this, a SIGSTOP that never reached the walsender would leave
+// Test_Cleanup_TerminatesActiveSlotHolder green without exercising its race.
+func Test_execProgram_FailingCommandErrors(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	is.True(execProgram(ctx, conn, "exit 3", "1") != nil)
+	is.True(execProgram(ctx, conn, "kill -STOP 999999", "1") != nil)
+	is.NoErr(execProgram(ctx, conn, "true", "1"))
 }
 
 // Test_Cleanup_TerminatesActiveSlotHolder: pg_terminate_backend returns before
@@ -166,21 +213,26 @@ func Test_Cleanup_TerminatesActiveSlotHolder(t *testing.T) {
 	test.CreateReplicationSlot(t, conn, "conduitslot_cleanup")
 	_, pid := holdSlot(ctx, t, "conduitslot_cleanup", "conduitpub_cleanup")
 
-	resumed := make(chan struct{})
-	// Registered before the STOP, and idempotent with the goroutine's CONT
-	// (kill -CONT on a running or dead pid is harmless), so no failure path
-	// leaves the walsender stopped.
+	// resumed is set only once the goroutine exists: a failed STOP fails the
+	// test before it starts, and a cleanup that waited on a channel nobody
+	// closes hung the run (and every other package's DROP DATABASE, see
+	// signalBackend). The CONT is registered before the STOP and is idempotent
+	// with the goroutine's, so no failure path leaves the walsender stopped.
+	var resumed chan struct{}
 	t.Cleanup(func() {
-		<-resumed
-		_, _ = ctrl.Exec(context.Background(), fmt.Sprintf("COPY (SELECT 1) TO PROGRAM 'kill -CONT %d'", pid))
+		if resumed != nil {
+			<-resumed
+		}
+		contBackend(ctrl, pid)
 	})
 	signalBackend(ctx, t, ctrl, "STOP", pid)
+	resumed = make(chan struct{})
 	go func() {
 		defer close(resumed)
 		// Long enough that a slow runner still issues the unfixed drop while the
 		// walsender is stopped, short enough to be well inside the 10s bound.
 		time.Sleep(2 * time.Second)
-		_, _ = ctrl.Exec(ctx, fmt.Sprintf("COPY (SELECT 1) TO PROGRAM 'kill -CONT %d'", pid))
+		contBackend(ctrl, pid)
 	}()
 
 	err := Cleanup(ctx, CleanupConfig{URL: test.RepmgrConnString, SlotName: "conduitslot_cleanup", PublicationName: "conduitpub_cleanup"})
@@ -206,9 +258,7 @@ func Test_Cleanup_SlotStillHeld_FailsNamingHolder(t *testing.T) {
 
 	// Registered before the STOP so no failure path leaves the walsender
 	// stopped; it then dies and the slot cleanup drops the slot.
-	t.Cleanup(func() {
-		_, _ = ctrl.Exec(context.Background(), fmt.Sprintf("COPY (SELECT 1) TO PROGRAM 'kill -CONT %d'", pid))
-	})
+	t.Cleanup(func() { contBackend(ctrl, pid) })
 	signalBackend(ctx, t, ctrl, "STOP", pid)
 	_, err := ctrl.Exec(ctx, "SELECT pg_terminate_backend($1)", pid)
 	is.NoErr(err)
