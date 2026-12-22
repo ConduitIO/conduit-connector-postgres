@@ -197,3 +197,37 @@ func TestCombinedIterator_FailedStartReleasesTheConnection(t *testing.T) {
 	}
 	is.Equal(walsenders(), 0) // the failed start's replication connection is closed
 }
+
+// Review N4 on #558: the owner check of a resume reads the whole WAL a slot
+// with no owner mark retains (every slot last used by v0.28.4). When it runs
+// out of logrepl.slotIdentity.checkTimeout, the refusal says so, and that
+// raising the timeout for that start is the remedy.
+func TestCheckResumeOwner_Timeout_NamesUpgradeCost(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pool := test.ConnectPool(ctx, t, url)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	test.CreatePublication(t, conn, table, []string{table})
+	test.CreateReplicationSlot(t, conn, table) // no owner mark, like a v0.28.4 slot
+	server, err := internal.ReadServerInfo(ctx, pool)
+	is.NoErr(err)
+	if !server.BeaconsSupported() {
+		t.Skip("the owner check needs a server that carries beacons")
+	}
+
+	c := freshConfig(table, "conn-a")
+	c.LSN = 1 // a saved position
+	c.IdentityCheckTimeout = time.Nanosecond
+	err = checkResumeOwner(ctx, pool, c, server, slotIdentityCheck{outcome: identityCovered})
+	is.True(err != nil)
+	is.Equal(CodeOf(err), CodeSlotIdentityCheckFailed)
+	is.True(strings.Contains(err.Error(), "upgrading from v0.28.4"))
+	is.True(strings.Contains(err.Error(), "Raise logrepl.slotIdentity.checkTimeout for this start"))
+
+	c.IdentityCheckTimeout = 0 // the default
+	is.NoErr(checkResumeOwner(ctx, pool, c, server, slotIdentityCheck{outcome: identityCovered}))
+}

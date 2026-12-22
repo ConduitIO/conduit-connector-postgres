@@ -109,7 +109,7 @@ func checkResumeOwner(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, serv
 			return err
 		}
 		// Fail closed: the check did not run.
-		return newSlotIdentityCheckFailedError(c.SlotName, "the owner", timeout, err)
+		return newSlotOwnerCheckFailedError(c.SlotName, timeout, err)
 	}
 	// Invariant 3 (#557): a saved position does not make another source's
 	// slot this one's. Streaming from it consumes that source's changes.
@@ -127,6 +127,25 @@ func checkResumeOwner(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, serv
 				"this source consumes, and its own restart is refused", c.SlotName, reason)
 	}
 	return nil
+}
+
+// newSlotOwnerCheckFailedError is CodeSlotIdentityCheckFailed for the owner
+// check of a resume (review N4 on #558). A slot that carries no owner mark of
+// this connector yet (every slot last used by v0.28.4 or earlier) is read to
+// the end of the WAL it retains, since only the last mark decides: no shorter
+// read can prove another source's mark is not further on. Measured on
+// Postgres 17.5: about 1 GB of retained WAL in 15 seconds, so a backlog of
+// tens of GB can outlast the default timeout of 10 minutes.
+func newSlotOwnerCheckFailedError(slot string, timeout time.Duration, err error) *SlotError {
+	e := newSlotIdentityCheckFailedError(slot, "the owner", timeout, err)
+	e.Message += ". On a slot that carries no owner mark of this connector yet, which is every slot on the first start " +
+		"after upgrading from v0.28.4 or earlier, the check reads every change the slot retains (about 1 GB of WAL " +
+		"in 15 seconds), so a large backlog can take longer than the timeout. It is a one-time cost: the run that " +
+		"follows marks the slot, and later checks stop at that mark"
+	e.Fix = "Raise logrepl.slotIdentity.checkTimeout for this start, to well above the time the server needs to decode " +
+		"the WAL the slot retains (pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) in pg_replication_slots; " +
+		"for example 1h for tens of GB), and set it back once the source runs. " + e.Fix
+	return e
 }
 
 func newSlotOwnedByOtherOnResumeError(c CDCConfig, reason string) *SlotError {
