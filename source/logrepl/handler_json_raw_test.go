@@ -91,6 +91,9 @@ func TestHandler_JSONRawBytes_Base64(t *testing.T) {
 			name   string
 			handle func(context.Context, *CDCHandler) error
 			want   want
+			// skip is the number of records emitted before the one checked:
+			// a key change's delete of the old key comes first (#553).
+			skip int
 		}{{
 			name: "insert, invalid j",
 			handle: func(ctx context.Context, h *CDCHandler) error {
@@ -157,6 +160,24 @@ func TestHandler_JSONRawBytes_Base64(t *testing.T) {
 				after: payload(withAvro, map[string]any{"id": int64(1), "j": valid, "jb": rawJSONB64}),
 				raw:   `["jb"]`,
 			},
+			skip: 1,
+		}, {
+			// USING INDEX sends a key-only old row when another index column
+			// changes and the key does not: one update, no Before, and
+			// nothing named for the Before it does not have.
+			name: "update, key-only old row, key unchanged",
+			handle: func(ctx context.Context, h *CDCHandler) error {
+				return h.handleUpdate(ctx, &pglogrepl.UpdateMessage{
+					RelationID: 1, OldTupleType: pglogrepl.UpdateMessageTupleTypeKey,
+					OldTuple: row(withAvro, "1", rawJSON, rawJSON, nil),
+					NewTuple: row(withAvro, "1", valid, rawJSON, nil),
+				}, 1)
+			},
+			want: want{
+				key:   opencdc.StructuredData{"id": int64(1)},
+				after: payload(withAvro, map[string]any{"id": int64(1), "j": valid, "jb": rawJSONB64}),
+				raw:   `["jb"]`,
+			},
 		}, {
 			name: "delete, full old row",
 			handle: func(ctx context.Context, h *CDCHandler) error {
@@ -175,7 +196,12 @@ func TestHandler_JSONRawBytes_Base64(t *testing.T) {
 				ctx := context.Background()
 				is := is.New(t)
 				h, ch := newJSONRawTestHandler(ctx, t, withAvro, types.JSONInvalidUTF8Base64, "id")
-				is.NoErr(tc.handle(ctx, h))
+				errc := make(chan error, 1)
+				go func() { errc <- tc.handle(ctx, h) }() // the channel holds one batch
+				for range tc.skip {
+					<-ch
+				}
+				is.NoErr(<-errc)
 				rec, encErr := receiveAndEncode(ctx, t, ch)
 				is.NoErr(encErr) // the record encodes: it is delivered, not dropped
 				is.Equal(rec.Key, tc.want.key)

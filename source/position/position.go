@@ -84,7 +84,10 @@ const (
 //     starts again (duplicates, never a gap). A position without KeyColumns
 //     (versions 6 and below, or one v0.26.0 rewrote after a rollback) is
 //     read as before. PKConstraints adds the OID of each table's primary key
-//     constraint.
+//     constraint. KeyChangeDelete (#553) was added under version 7 without a
+//     bump: a build that does not know it resumes one change early and
+//     delivers that change again, which is a duplicate, never a gap, so no
+//     build has to tell the two apart (see the field).
 //
 // Backward/forward compatibility contract (see the DBZ-3 design doc,
 // docs/design-documents/20260724-dbz3-postgres-cdc-parity.md, "Upgrade / rollback"):
@@ -233,6 +236,28 @@ type Position struct {
 	// CompositeSnapshots is the snapshot progress of the composite tables,
 	// while their snapshot runs. See CompositeSnapshotPosition.
 	CompositeSnapshots CompositeSnapshotPositions `json:"composite_snapshots,omitempty"`
+
+	// KeyChangeDelete is set only on the position of the delete record of a
+	// key-changing UPDATE (#553, docs/design-documents/20261221-key-change-delete-create.md).
+	// Such an update is emitted as two records, a delete of the old key and
+	// then a create of the new key, from one change. The create carries the
+	// change's own key (TxCommitLSN, TxSeq). The delete carries the key just
+	// below it (logrepl/internal.ChangeKey.Predecessor) and this field.
+	//
+	// The key below says what is true when only the delete was acked: every
+	// change before this one was delivered, this one was not. A build that
+	// does not know the field resumes there and delivers the whole change
+	// again (the delete a second time, never a gap). This build resumes there
+	// too and, because of the field, emits only the create of that change
+	// (logrepl.keyChangeResume). The field also keeps the delete's position
+	// apart from the record before it, which can carry the same key.
+	//
+	// In stream order a position with the field sits after the position with
+	// the same key and without it, and before the next key
+	// (TestCDCPosition_PropertyKeyChangePair in logrepl). No
+	// position format version: a reader that drops the field gets
+	// duplicates, never a gap, so no reader has to be refused.
+	KeyChangeDelete bool `json:"key_change_delete,omitempty"`
 }
 
 type SnapshotPositions map[string]SnapshotPosition

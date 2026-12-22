@@ -265,6 +265,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 		}
 	}
 	armDebezium(c, sub, handler, server)
+	armKeyChangeResume(c, sub, handler)
 	// The handler stamps each record's position with the subscription's
 	// current change key. Set before the subscription goroutine starts.
 	handler.changeKey = sub.CurrentChange
@@ -594,6 +595,20 @@ func verifyHeldSlot(c CDCConfig, limit pglogrepl.LSN, beacons *internal.Beacons,
 			}
 		}
 		return nil
+	}
+}
+
+// armKeyChangeResume arms the handler's resume check when the start position
+// is the delete of a key change (position.Position.KeyChangeDelete, #553). Set
+// before the subscription starts.
+func armKeyChangeResume(c CDCConfig, sub *internal.Subscription, handler *CDCHandler) {
+	// Invariant 3 (#553): the position is the delete of a key change, so that
+	// change's create is still owed: the first change delivered must be it,
+	// and only its create is emitted. The Debezium mode emits a key change as
+	// one record and delivers the whole change again.
+	// guard: key-change-resume-armed tests=^TestSource_KeyChange_ResumeAfterDelete$ pkgs=./
+	if key := sub.Resume.Key; key.Known() && c.StartPosition.KeyChangeDelete && handler.dbz == nil && c.Import == nil {
+		handler.resumeKeyChangeDelete = key
 	}
 }
 

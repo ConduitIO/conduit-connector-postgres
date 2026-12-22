@@ -66,6 +66,7 @@ func genPosition(t *rapid.T) Position {
 		TxSeq:                   rapid.Uint64().Draw(t, "tx seq"),
 		SlotIdentity:            genSlotIdentity(t),
 		LowKeyGapChecked:        rapid.Bool().Draw(t, "low key gap checked"),
+		KeyChangeDelete:         rapid.Bool().Draw(t, "key change delete"),
 	}
 	if p.TxCommitLSN != "" && rapid.Bool().Draw(t, "tx identity set") {
 		p.TxXid = rapid.Uint32Range(3, 1<<31).Draw(t, "tx xid")

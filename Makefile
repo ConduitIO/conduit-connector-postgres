@@ -76,6 +76,13 @@ test-downgrade:
 	# Needs git tag v0.23.1 and no database; see test/downgrade/run.sh.
 	test/downgrade/run.sh v0.23.1
 
+.PHONY: test-downgrade-key-change
+test-downgrade-key-change:
+	# #553: v0.28.2 resumes from the delete position of a key change this build
+	# wrote and delivers the change again, whole. Needs git tag v0.28.2 and the
+	# test database on CONDUIT_PG_TEST_PORT; see test/downgrade/run-key-change.sh.
+	test/downgrade/run-key-change.sh v0.28.2
+
 .PHONY: test-tls
 test-tls:
 	# SCRAM channel-binding tests against TLS servers (Ed25519 certificate, TLS

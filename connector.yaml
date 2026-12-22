@@ -562,36 +562,37 @@ specification:
       refused with `postgres.source.primary_key_changed`, and a primary key that changes while
       the pipeline runs stops it before any record under the new shape is emitted. Dropping and
       adding the same primary key counts. See "Primary Key Changed" below.
-    - **An update that changes a key column** (of a single-column or a composite key) is one
-      record: its `Key` is the new key, its metadata `postgres.key.old` is the JSON object of the
-      old key columns as the text Postgres sent, and `postgres.key.check` binds the two (the key
-      text of the new key). The Postgres destination checks, in the database and before any
-      delete, that the record's Key is the key the check was made for, then deletes the row under the
-      old key and upserts the new one in one transaction. Keys of integer,
-      `numeric`, text, `uuid`, `bool`, `bytea`, date, time, timestamp, `interval`, enum types and
-      domains over them are carried. The source stops with `postgres.source.key_change_unsupported`
-      where the old key cannot be carried (a float or array key, a `DEFERRABLE` primary key, an
-      unchanged TOASTed column the new row lacks,
-      [#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530); see "Update That
-      Changes a Primary Key").
-      - **The destination's key column types** must be the source's, or an exact equivalent
-        (`smallint` into `integer` or `bigint`, `integer` into `bigint`, `character varying` into
-        `text`; a domain needs the same name and the same base type): the old key is text, and a `timestamptz` read into a `timestamp` column loses its
-        offset, a `timetz` into `time` too, `numeric(10,2)` rounds into `numeric(10,0)`, so the delete
-        could remove another row. The destination refuses the update with
-        `postgres.destination.old_key_type_mismatch` and writes nothing.
-      - **Other destinations** ignore the two fields and keep the old row under its old key. Only
-        the Postgres destination moves the row.
-      - **Processors.** A processor that changes the key (a rename, a hash, a prefix, a cast, a time
-        zone shift, a remap of uuids) must rewrite or drop `postgres.key.old` and `postgres.key.check`
-        too. The destination refuses an update whose Key is not the key the check was made for, for
-        every carried key type, with `postgres.destination.old_key_mismatch`; nothing is deleted or
-        written. The comparison is made by Postgres through the column's own input function, so
-        `2.50` and `2.5`, or one instant in two zones, are the same key.
-      - **Dead-letter queue.** Replaying a record out of order can delete a row that was inserted
-        again under the old key in the meantime.
-      - **A float key** is not carried: a `float4` source key written to a `float8` destination column
-        does not match the stored value, so a key change on such a table stops the source.
+    - **An update that changes a key column** (of a single-column or a composite key) is two
+      records, from v0.29.0 on ([#553](https://github.com/ConduitIO/conduit-connector-postgres/issues/553)):
+      a `delete` of the old key, then a `create` of the new key. The delete is the one a `DELETE`
+      of the old row would give (its `Before` is the old row under `REPLICA IDENTITY FULL`); the
+      create carries the new row. Any destination that applies records by key, this connector's
+      destination included, then ends with the source's rows; no destination needs to read
+      connector metadata. The Debezium output is unchanged (one record, which the Debezium
+      processor writes as delete, tombstone and create).
+      - **Positions.** The create has the change's own position. The delete's position carries
+        the change key just below it and `key_change_delete: true`, so a restart after only the
+        delete was acknowledged delivers the create, and nothing else of the change. A restart
+        whose first change is not that key change stops with
+        `postgres.source.key_change_resume_mismatch`.
+      - **What still stops the source.** `postgres.source.key_change_unsupported`: a
+        `DEFERRABLE` primary key, an unchanged TOASTed column the new row lacks
+        ([#530](https://github.com/ConduitIO/conduit-connector-postgres/issues/530)), or a key
+        type outside integer, `numeric`, text, `uuid`, `bool`, `bytea`, date, time, timestamp,
+        `interval`, enum types and domains over them (a float or array key). See "Update That
+        Changes a Primary Key".
+      - **Records from v0.27.0 to v0.28.2** are one `update` with the old key in the metadata
+        fields `postgres.key.old` and `postgres.key.check`. The Postgres destination still
+        applies them as before: it checks that the record's Key is the key the check was made
+        for (`postgres.destination.old_key_mismatch`) and that the key column types match
+        (`postgres.destination.old_key_type_mismatch`), then deletes the row under the old key
+        and upserts the new one in one transaction. Other destinations keep the old row for those
+        records.
+      - **Transactions at the destination.** The Postgres destination writes the delete and the
+        create in one transaction when they are in one batch, which is the usual case. When a
+        batch ends between them, the row is absent until the next batch commits.
+      - **Rollback** to v0.28.2 from a position at such a delete delivers that key change again
+        as one update: a duplicate, never a gap. Key changes after it are emitted the old way.
     - **Partitioned tables.** A leaf partition's rows arrive under the leaf's own name and
       carry an empty key; see Limitations.
 
@@ -600,15 +601,17 @@ specification:
     `Payload.Before` is set only when Postgres sends the whole old row, which it does
     under `REPLICA IDENTITY FULL`. Under `DEFAULT` and `USING INDEX`, Postgres sends only
     the identity columns of the old row, so deletes and key-changing updates carry no
-    `Before`. The deleted row's key is in the record `Key`. A key-changing update carries
-    the new key in `Key` and the old key in the metadata field `postgres.key.old`. If you
-    need the old row, set `REPLICA IDENTITY FULL` on the table.
+    `Before`. The deleted row's key is in the record `Key`. A key-changing update is a
+    `delete` of the old key and a `create` of the new key; the delete carries the old row as
+    `Before` only under `REPLICA IDENTITY FULL`. If you need the old row, set
+    `REPLICA IDENTITY FULL` on the table.
 
-    A primary-key-changing `UPDATE` is delivered with its old key in the metadata field
-    `postgres.key.old`, so the Postgres destination deletes the row under the old key and
-    upserts the new one in one transaction (before v0.27.0 it left the row under its old key,
-    [#386](https://github.com/ConduitIO/conduit-connector-postgres/issues/386)). Other
-    destinations can ignore the field or use it the same way.
+    A primary-key-changing `UPDATE` is delivered as a delete of the old key and a create of the
+    new key, so every destination that applies records by key removes the old row (v0.27.0 to
+    v0.28.2 sent one update with the old key in `postgres.key.old`, which only the Postgres
+    destination read, [#553](https://github.com/ConduitIO/conduit-connector-postgres/issues/553);
+    before v0.27.0 even the Postgres destination kept the old row,
+    [#386](https://github.com/ConduitIO/conduit-connector-postgres/issues/386)).
 
     ### Delete With a Missing Key
 
@@ -763,8 +766,8 @@ specification:
     transaction that commits at LSN <b>) changed a column of its primary key ..., and its old key
     cannot be carried: <reason>`. The replication slot retains WAL while it is stuck.
 
-    **Diagnosis.** An `UPDATE` changed a primary-key column. Normally that is delivered as one
-    update record that carries the old key, and the destination moves the row. The source stops
+    **Diagnosis.** An `UPDATE` changed a primary-key column. Normally that is delivered as a
+    delete of the old key and a create of the new one. The source stops
     only where the old key cannot be carried, and the error says which: the primary key is
     `DEFERRABLE` (its rows are only unique when the statement ends, so `UPDATE t SET id = id + 1`
     passes through keys that are still taken and cannot be applied one record at a time), the key

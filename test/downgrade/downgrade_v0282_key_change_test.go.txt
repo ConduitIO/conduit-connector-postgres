@@ -1,0 +1,88 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package postgres
+
+// This file is NOT compiled in this tree. test/downgrade/run-key-change.sh
+// copies it into a checkout of the v0.28.2 tag (the last release that emits a
+// key change as one update) as downgrade_v0282_key_change_test.go and runs it
+// there, after TestKeyChangeDowngrade_Write has run in the tree under test.
+// See docs/design-documents/20261221-key-change-delete-create.md, "Upgrade and
+// rollback".
+//
+// v0.28.2 opens at each delete position the newer build wrote. It does not
+// know key_change_delete, so it resumes one change early and delivers that key
+// change again, whole, as its own single update with postgres.key.old: a
+// duplicate of the delete, and nothing skipped.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
+	"github.com/conduitio/conduit-connector-postgres/test"
+	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/matryer/is"
+)
+
+func TestKeyChangeDowngrade_ReadByV0282(t *testing.T) {
+	in := os.Getenv("CONDUIT_KEYCHANGE_HANDOFF")
+	if in == "" {
+		t.Fatal("CONDUIT_KEYCHANGE_HANDOFF is not set")
+	}
+	is := is.New(t)
+	ctx := test.Context(t)
+	var handoff map[string]struct {
+		Table, Slot, Publication string
+		Position                 json.RawMessage
+	}
+	b, err := os.ReadFile(in)
+	is.NoErr(err)
+	is.NoErr(json.Unmarshal(b, &handoff))
+	conn := test.ConnectSimple(ctx, t, test.RegularConnString)
+
+	for name, want := range map[string][]string{
+		// The delete of the first change of its transaction: v0.28.2 delivers
+		// that change again as one update, and everything after it.
+		"first": {`update id=10 old={"id":"1"}`, "create id=5 old=", `update id=50 old={"id":"5"}`, "create id=7 old="},
+		// The delete in the middle of a transaction: the insert before it is
+		// not delivered again, the key change is, whole.
+		"mid": {`update id=50 old={"id":"5"}`, "create id=7 old="},
+	} {
+		h := handoff[name]
+		t.Cleanup(func() {
+			_ = logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: h.Slot, PublicationName: h.Publication})
+			_, _ = conn.Exec(context.Background(), "DROP TABLE IF EXISTS "+h.Table)
+		})
+		s := NewSource()
+		is.NoErr(sdk.Util.ParseConfig(ctx, map[string]string{
+			"url": test.RepmgrConnString, "tables": h.Table, "snapshotMode": "never", "cdcMode": "logrepl",
+			"logrepl.slotName": h.Slot, "logrepl.publicationName": h.Publication, "logrepl.withAvroSchema": "false",
+		}, s.Config(), Connector.NewSpecification().SourceParams))
+		is.NoErr(s.Open(ctx, opencdc.Position(h.Position)))
+		recs := readNThroughMiddleware(ctx, t, s, len(want))
+		is.NoErr(s.Teardown(ctx))
+		got := make([]string, len(recs))
+		for i, r := range recs {
+			k := r.Key.(opencdc.StructuredData)
+			got[i] = fmt.Sprintf("%s id=%v old=%s", r.Operation, k["id"], r.Metadata["postgres.key.old"])
+		}
+		t.Logf("v0.28.2 from the %s delete %s: %v", name, h.Position, got)
+		is.Equal(got, want)
+	}
+}

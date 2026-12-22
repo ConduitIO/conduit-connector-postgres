@@ -52,6 +52,10 @@ func TestSource_DeleteAndKeyChange_ReplicaIdentity(t *testing.T) {
 		wantKey  row
 		wantBef  row // nil: Before must be absent
 		wantAftr row
+		// wantCreate is the create of the new key that follows the delete
+		// of the old key when the change is a key change (#553); nil
+		// otherwise.
+		wantCreate row
 	}{{
 		name:    "default_nullable_delete",
 		ddl:     []string{`CREATE TABLE %[1]s (id int PRIMARY KEY, i int, t text)`},
@@ -110,23 +114,23 @@ func TestSource_DeleteAndKeyChange_ReplicaIdentity(t *testing.T) {
 		},
 		openErr: logrepl.ErrorCodeReplicaIdentityExcludesKey,
 	}, {
-		name:     "default_key_change_update",
-		ddl:      []string{`CREATE TABLE %[1]s (id int PRIMARY KEY, i int NOT NULL, t text NOT NULL)`},
-		change:   `UPDATE %[1]s SET id = 2 WHERE id = 1`,
-		wantOp:   opencdc.OperationUpdate,
-		wantKey:  row{"id": "2"},
-		wantAftr: row{"id": "2", "i": "10", "t": "a"},
+		name:       "default_key_change_update",
+		ddl:        []string{`CREATE TABLE %[1]s (id int PRIMARY KEY, i int NOT NULL, t text NOT NULL)`},
+		change:     `UPDATE %[1]s SET id = 2 WHERE id = 1`,
+		wantOp:     opencdc.OperationDelete,
+		wantKey:    row{"id": "1"},
+		wantCreate: row{"id": "2", "i": "10", "t": "a"},
 	}, {
 		name: "full_key_change_update",
 		ddl: []string{
 			`CREATE TABLE %[1]s (id int PRIMARY KEY, i int NOT NULL, t text NOT NULL)`,
 			`ALTER TABLE %[1]s REPLICA IDENTITY FULL`,
 		},
-		change:   `UPDATE %[1]s SET id = 2 WHERE id = 1`,
-		wantOp:   opencdc.OperationUpdate,
-		wantKey:  row{"id": "2"},
-		wantBef:  fullOld,
-		wantAftr: row{"id": "2", "i": "10", "t": "a"},
+		change:     `UPDATE %[1]s SET id = 2 WHERE id = 1`,
+		wantOp:     opencdc.OperationDelete,
+		wantKey:    row{"id": "1"},
+		wantBef:    fullOld,
+		wantCreate: row{"id": "2", "i": "10", "t": "a"},
 	}}
 
 	for _, tc := range cases {
@@ -186,8 +190,20 @@ func TestSource_DeleteAndKeyChange_ReplicaIdentity(t *testing.T) {
 				_, err = conn.Exec(ctx, fmt.Sprintf(next, table))
 				is.NoErr(err)
 
-				recs := readNThroughMiddleware(ctx, t, s, 2)
-				is.Equal(recs[1].Operation, opencdc.OperationCreate) // the source moved past the change
+				n := 2
+				if tc.wantCreate != nil {
+					n = 3
+				}
+				recs := readNThroughMiddleware(ctx, t, s, n)
+				is.Equal(recs[n-1].Operation, opencdc.OperationCreate) // the source moved past the change
+				if tc.wantCreate != nil {
+					// #553: the key change's create of the new key.
+					c := recs[1]
+					is.Equal(c.Operation, opencdc.OperationCreate)
+					is.Equal(decodeRow(ctx, t, c, c.Key, true), row{"id": tc.wantCreate["id"]})
+					is.Equal(decodeRow(ctx, t, c, c.Payload.After, false), tc.wantCreate)
+					is.Equal(decodeRow(ctx, t, c, c.Payload.Before, false), nil)
+				}
 
 				got := recs[0]
 				is.Equal(got.Operation, tc.wantOp)

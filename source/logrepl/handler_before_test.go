@@ -123,6 +123,8 @@ func TestHandler_Before_KeyOnlyOldTuple(t *testing.T) {
 	keyOnly := tuple(txt("1"), null(), null())
 	full := tuple(txt("1"), txt("10"), txt("a"))
 
+	// A key-changing update is a delete and a create (#553); its Before is
+	// checked by TestCDCHandler_KeyChangeSplit.
 	tests := []struct {
 		name       string
 		handle     func(context.Context, *CDCHandler) error
@@ -146,27 +148,6 @@ func TestHandler_Before_KeyOnlyOldTuple(t *testing.T) {
 		},
 		wantKey:    opencdc.StructuredData{"id": int64(1)},
 		wantBefore: opencdc.StructuredData{"id": int64(1), "i": int32(10), "t": "a"},
-	}, {
-		name: "key-changing update, key-only old tuple: no Before",
-		handle: func(ctx context.Context, h *CDCHandler) error {
-			return h.handleUpdate(ctx, &pglogrepl.UpdateMessage{
-				RelationID: 1, OldTupleType: pglogrepl.UpdateMessageTupleTypeKey, OldTuple: keyOnly,
-				NewTuple: tuple(txt("2"), txt("10"), txt("a")),
-			}, 1)
-		},
-		wantKey:   opencdc.StructuredData{"id": int64(2)},
-		wantAfter: opencdc.StructuredData{"id": int64(2), "i": int32(10), "t": "a"},
-	}, {
-		name: "key-changing update, full old tuple: Before is the old row",
-		handle: func(ctx context.Context, h *CDCHandler) error {
-			return h.handleUpdate(ctx, &pglogrepl.UpdateMessage{
-				RelationID: 1, OldTupleType: pglogrepl.UpdateMessageTupleTypeOld, OldTuple: full,
-				NewTuple: tuple(txt("2"), txt("10"), txt("a")),
-			}, 1)
-		},
-		wantKey:    opencdc.StructuredData{"id": int64(2)},
-		wantBefore: opencdc.StructuredData{"id": int64(1), "i": int32(10), "t": "a"},
-		wantAfter:  opencdc.StructuredData{"id": int64(2), "i": int32(10), "t": "a"},
 	}}
 
 	for _, tc := range tests {

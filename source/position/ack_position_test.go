@@ -336,7 +336,7 @@ func TestParseAckPosition_PropertyAgreesWithFullParse(t *testing.T) {
 			at := rapid.IntRange(0, len(b)).Draw(t, "at")
 			b = append(b[:at:at], append([]byte{rapid.Byte().Draw(t, "byte")}, b[at:]...)...)
 		case 4: // a field given the wrong JSON type
-			for _, f := range append([]string{"type", "tx_seq", "version", "timeline", "tx_xid", "slot_identity", "low_key_gap_checked", "snapshots"}, lsnFields...) {
+			for _, f := range append([]string{"type", "tx_seq", "version", "timeline", "tx_xid", "slot_identity", "low_key_gap_checked", "key_change_delete", "snapshots"}, lsnFields...) {
 				if rapid.Bool().Draw(t, "retype "+f) {
 					b = retype(b, f, rapid.SampledFrom([]string{`1`, `"x"`, `true`, `null`, `[]`, `{}`, `-1`, `1.5`, `1e99`}).Draw(t, "value of "+f))
 				}

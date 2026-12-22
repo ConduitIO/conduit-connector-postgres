@@ -89,7 +89,12 @@ func TestHandler_OldValuesLogDoesNotContainRowData(t *testing.T) {
 			},
 		},
 	}, 1)
-	is.NoErr(err)
+	// The old key cannot be decoded and the key changed, so the update is not
+	// emitted (its delete would have no key, #553). The error does not quote
+	// the value either.
+	is.True(err != nil)
+	is.True(strings.Contains(err.Error(), "failed to decode the old key"))
+	is.True(!strings.Contains(err.Error(), secret))
 
 	out := buf.String()
 	is.True(strings.Contains(out, "could not parse old values from UpdateMessage"))
