@@ -83,6 +83,21 @@ test-downgrade-key-change:
 	# test database on CONDUIT_PG_TEST_PORT; see test/downgrade/run-key-change.sh.
 	test/downgrade/run-key-change.sh v0.28.2
 
+# #557: a source that ran on v0.28.4 resumes on this build with no setting, another
+# connector with the same slot name is refused and its delete keeps the slot, and the
+# upgraded source's delete drops it. Needs git tag v0.28.4. Own compose project
+# (pgupgrade) on its own host ports; only that project is torn down.
+UPGRADE_PG_PORT ?= 56190
+UPGRADE_BOUNCER_PORT ?= 56191
+.PHONY: test-upgrade-owned-slot
+test-upgrade-owned-slot:
+	CONDUIT_PG_TEST_PORT=$(UPGRADE_PG_PORT) CONDUIT_PG_TEST_BOUNCER_PORT=$(UPGRADE_BOUNCER_PORT) \
+		docker compose -p pgupgrade -f test/docker-compose.yml up --force-recreate --quiet-pull -d --wait pg-0
+	CONDUIT_PG_TEST_PORT=$(UPGRADE_PG_PORT) test/upgrade/run-owned-slot.sh v0.28.4; ret=$$?; \
+		CONDUIT_PG_TEST_PORT=$(UPGRADE_PG_PORT) CONDUIT_PG_TEST_BOUNCER_PORT=$(UPGRADE_BOUNCER_PORT) \
+			docker compose -p pgupgrade -f test/docker-compose.yml down --volumes; \
+		exit $$ret
+
 .PHONY: test-tls
 test-tls:
 	# SCRAM channel-binding tests against TLS servers (Ed25519 certificate, TLS

@@ -32,6 +32,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	postgres "github.com/conduitio/conduit-connector-postgres"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
+	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -78,6 +79,11 @@ func admin(ctx context.Context, t *testing.T) *pgx.Conn {
 // scenario names the objects one test owns.
 type scenario struct {
 	table string // also the slot and the publication name
+	// created is set once the scenario's connector got its first start.
+	// Conduit announces that start once (LifecycleOnCreated), and only that
+	// one; a later start with no position is a restart, which the connector
+	// refuses with postgres.source.start_position_lost if its slot is gone.
+	created *bool
 }
 
 var counter int
@@ -99,7 +105,7 @@ func newScenario(ctx context.Context, t *testing.T, conn *pgx.Conn) scenario {
 		_, _ = c.Exec(context.Background(), "DROP PUBLICATION IF EXISTS "+name)
 		_, _ = c.Exec(context.Background(), "DROP TABLE IF EXISTS "+name)
 	})
-	return scenario{table: name}
+	return scenario{table: name, created: new(bool)}
 }
 
 // dropSlot drops the slot, ending its walsender first.
@@ -134,9 +140,21 @@ func (s scenario) open(ctx context.Context, url string, pos opencdc.Position, ex
 	for k, v := range extra {
 		cfg[k] = v
 	}
+	// One connector per scenario, as Conduit runs it: a restart with no
+	// saved position proves by this ID that the slot is its own (#557).
+	ctx = test.WithConnectorID(ctx, "externalstate:"+s.table)
 	src := postgres.Connector.NewSource()
 	if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), postgres.Connector.NewSpecification().SourceParams); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if pos == nil && !*s.created {
+		// Only the connector's first start is announced, as Conduit does
+		// (#558 review round 2, N5): a restart before the first ack must meet
+		// the connector's start_position_lost check, not a fresh start.
+		if err := src.LifecycleOnCreated(ctx, cfg); err != nil {
+			return nil, fmt.Errorf("lifecycle on created: %w", err)
+		}
+		*s.created = true
 	}
 	if err := src.Open(ctx, pos); err != nil {
 		_ = src.Teardown(context.Background())

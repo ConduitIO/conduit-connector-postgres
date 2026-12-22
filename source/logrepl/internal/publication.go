@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/conduitio/conduit-connector-postgres/internal"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -29,6 +30,10 @@ import (
 type CreatePublicationOptions struct {
 	Tables            []string
 	PublicationParams []string
+	// OwnerTag, when set, is written into the publication's comment
+	// (PublicationCommentPrefix) in the same transaction as the CREATE, so
+	// the connector can later prove it created the publication (#557).
+	OwnerTag string
 }
 
 // CreatePublication creates a publication.
@@ -49,13 +54,20 @@ func CreatePublication(ctx context.Context, conn *pgxpool.Pool, name string, opt
 		publicationParams = fmt.Sprintf("WITH (%s)", strings.Join(opts.PublicationParams, ", "))
 	}
 
-	if _, err := conn.Exec(
-		ctx,
-		fmt.Sprintf("CREATE PUBLICATION %q %s %s", name, forTableString, publicationParams),
-	); err != nil {
+	err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("CREATE PUBLICATION %q %s %s", name, forTableString, publicationParams)); err != nil {
+			return err
+		}
+		if opts.OwnerTag == "" {
+			return nil
+		}
+		// A comment cannot take a parameter; the tag is hex.
+		_, err := tx.Exec(ctx, fmt.Sprintf("COMMENT ON PUBLICATION %q IS '%s%s'", name, PublicationCommentPrefix, opts.OwnerTag))
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("failed to create publication %q: %w", name, err)
 	}
-
 	return nil
 }
 

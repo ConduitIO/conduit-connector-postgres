@@ -145,7 +145,7 @@ func newInterleaveCombinedPolicy(ctx context.Context, t *testing.T, pool *pgxpoo
 
 func cleanupSlot(t *testing.T, pool *pgxpool.Pool, table string) {
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{
+		_ = forceCleanup(context.Background(), CleanupConfig{
 			URL: pool.Config().ConnString(), SlotName: table, PublicationName: table,
 		})
 	})
@@ -208,7 +208,7 @@ func TestInterleavedTx_AckOfHigherLSNDoesNotKillSubscription(t *testing.T) {
 	is.NoErr(it.StartSubscriber(ctx))
 	t.Cleanup(func() {
 		_ = it.Teardown(ctx)
-		_ = Cleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 
 	interleave(ctx, t, pool, table)
@@ -363,7 +363,7 @@ func TestCopy_FlushGateHoldsWhileRowsUnacked(t *testing.T) {
 	is.NoErr(it.StartSubscriber(ctx))
 	t.Cleanup(func() {
 		_ = it.Teardown(ctx)
-		_ = Cleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 
 	copyRows(ctx, t, pool, table, "c1", "c2", "c3", "c4", "c5")

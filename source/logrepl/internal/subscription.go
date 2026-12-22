@@ -63,6 +63,13 @@ type Subscription struct {
 	// subscription creation (F0 in the offset-import design).
 	ConfirmedFlushLSN pglogrepl.LSN
 
+	// CreatedConfirmedLSN is the confirmed_flush_lsn of the slot this call
+	// created, as CREATE_REPLICATION_SLOT returned it (its consistent
+	// point); 0 when the call did not create the slot. ConfirmedFlushLSN is
+	// read after the create, so it is another slot's if the created one was
+	// dropped and created again in between (review R1 on #558).
+	CreatedConfirmedLSN pglogrepl.LSN
+
 	// OnSkip, when set, is called for every change the resume point or the
 	// import's partial rule skips, before it is dropped. The Debezium mode
 	// uses it to keep numbering a transaction's events across the skipped
@@ -211,6 +218,52 @@ type Subscription struct {
 	// The report never goes below it (see reportedPositions). Only touched on
 	// the goroutine running Run.
 	reportedFlush pglogrepl.LSN
+
+	// boundMu guards heldConfirmed, heldKnown and flushBound, which are
+	// written on the Run goroutine and read by ConfirmedFlushBound from the
+	// iterator's.
+	boundMu sync.Mutex
+	// heldConfirmed is the slot's confirmed_flush_lsn as read once the stream
+	// held it (checkHeldSlot, or checkImportSlot's floor); heldKnown says it
+	// was read.
+	heldConfirmed pglogrepl.LSN
+	heldKnown     bool
+	// flushBound is the highest flush position this run tried to send, set
+	// before the send: a send that failed may still have reached the server.
+	flushBound pglogrepl.LSN
+}
+
+// ConfirmedFlushBound is the highest confirmed_flush_lsn the slot this run
+// streamed from can have: the slot's own when the stream took hold of it, or
+// the highest flush position this run sent since, whichever is higher. ok is
+// false when the stream never held the slot (no bound is known).
+//
+// Only the walsender moves a held slot's confirmed_flush_lsn, and only to a
+// flush position its client reported; an inactive slot's does not move at
+// all. A slot of the same name found later with a higher confirmed_flush_lsn
+// is therefore another slot (created later, so its consistent point is past
+// every WAL position that existed before, including everything this run
+// reported) or one another client consumed or advanced (review R6 on #558).
+func (s *Subscription) ConfirmedFlushBound() (bound pglogrepl.LSN, ok bool) {
+	s.boundMu.Lock()
+	defer s.boundMu.Unlock()
+	return maxLSN(s.heldConfirmed, s.flushBound), s.heldKnown
+}
+
+// raiseFlushBound records a flush position about to be sent (see
+// ConfirmedFlushBound).
+func (s *Subscription) raiseFlushBound(flush pglogrepl.LSN) {
+	s.boundMu.Lock()
+	defer s.boundMu.Unlock()
+	s.flushBound = maxLSN(s.flushBound, flush)
+}
+
+// setHeldConfirmed records the slot's confirmed_flush_lsn as read while the
+// stream holds it (see ConfirmedFlushBound).
+func (s *Subscription) setHeldConfirmed(lsn pglogrepl.LSN) {
+	s.boundMu.Lock()
+	defer s.boundMu.Unlock()
+	s.heldConfirmed, s.heldKnown = lsn, true
 }
 
 type Handler func(context.Context, pglogrepl.Message, pglogrepl.LSN) (pglogrepl.LSN, error)
@@ -265,8 +318,37 @@ func CreateSubscription(
 	startLSN pglogrepl.LSN,
 	h Handler,
 ) (*Subscription, error) {
-	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, true)
+	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, slotCreate)
 }
+
+// ErrSlotExists is returned by CreateNewSubscription when the slot already
+// exists: someone else created it after the caller checked that it did not.
+var ErrSlotExists = errors.New("replication slot already exists")
+
+// CreateNewSubscription is CreateSubscription for a slot that must not exist
+// yet: a fresh start that found no slot (#557). A slot of that name created
+// in the meantime is someone else's, so it fails with ErrSlotExists instead
+// of taking that slot over.
+func CreateNewSubscription(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	slotName,
+	publication string,
+	tables []string,
+	startLSN pglogrepl.LSN,
+	h Handler,
+) (*Subscription, error) {
+	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, slotCreateNew)
+}
+
+// slotMode is how newSubscription gets its slot.
+type slotMode int
+
+const (
+	slotOpen      slotMode = iota // the slot must exist
+	slotCreate                    // create it, or use the one that exists
+	slotCreateNew                 // create it; one that exists is refused
+)
 
 // OpenSubscription is CreateSubscription for a slot that must already exist:
 // it never issues CREATE_REPLICATION_SLOT. Import mode uses it (#341, Nits:
@@ -282,7 +364,7 @@ func OpenSubscription(
 	startLSN pglogrepl.LSN,
 	h Handler,
 ) (*Subscription, error) {
-	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, false)
+	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, slotOpen)
 }
 
 func newSubscription(
@@ -293,7 +375,7 @@ func newSubscription(
 	tables []string,
 	startLSN pglogrepl.LSN,
 	h Handler,
-	createSlot bool,
+	mode slotMode,
 ) (*Subscription, error) {
 	var err error
 
@@ -309,7 +391,7 @@ func newSubscription(
 	}()
 
 	var result pglogrepl.CreateReplicationSlotResult
-	if createSlot {
+	if mode != slotOpen {
 		result, err = pglogrepl.CreateReplicationSlot(
 			ctx,
 			conn.Conn().PgConn(),
@@ -326,6 +408,13 @@ func newSubscription(
 			if !IsPgDuplicateErr(err) {
 				return nil, err
 			}
+			// Invariant 3 (#557): a fresh start that found no slot must not
+			// take over one created since; it is not this source's.
+			// guard: logrepl-create-new-slot-exclusive tests=^TestSlotOwner_SlotCreatedAfterCheck_Refused$ pkgs=./source/logrepl
+			if mode == slotCreateNew {
+				err = fmt.Errorf("%w: %q: %w", ErrSlotExists, slotName, err)
+				return nil, err
+			}
 			err = nil
 
 			sdk.Logger(ctx).Warn().
@@ -336,6 +425,14 @@ func newSubscription(
 	// created: CREATE_REPLICATION_SLOT succeeded in this call (a duplicate
 	// error leaves SnapshotName empty).
 	created := result.SnapshotName != ""
+	var createdConfirmed pglogrepl.LSN
+	if created {
+		if createdConfirmed, err = pglogrepl.ParseLSN(result.ConsistentPoint); err != nil {
+			err = &SlotCreatedError{ConsistentPoint: result.ConsistentPoint,
+				Err: fmt.Errorf("failed to parse the consistent point of replication slot %q: %w", slotName, err)}
+			return nil, err
+		}
+	}
 
 	// AfterSlotCreateHook is a test seam, see its doc.
 	if hook := AfterSlotCreateHook; created && hook != nil {
@@ -383,6 +480,8 @@ func newSubscription(
 		Resume:            ResumePoint{LSN: startLSN},
 		RestartLSN:        slotInfo.RestartLSN,
 		ConfirmedFlushLSN: slotInfo.ConfirmedFlushLSN,
+
+		CreatedConfirmedLSN: createdConfirmed,
 
 		conn: conn,
 		pool: pool,
@@ -968,6 +1067,12 @@ func (s *Subscription) sendStandbyStatusUpdate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Recorded before the send: a send that returns an error may still have
+	// reached the server, and the bound must cover it (ConfirmedFlushBound).
+	// Without it, a walsender ended with the slot kept would read as a
+	// replaced slot once the run reported past where it started.
+	// guard: logrepl-flush-bound-recorded tests=^TestCDCIterator_WalsenderTerminatedMidRun_SlotKept_NotReplaced$ pkgs=./source/logrepl
+	s.raiseFlushBound(flush)
 	if err := pglogrepl.SendStandbyStatusUpdate(ctx, pgConn, pglogrepl.StandbyStatusUpdate{
 		WALWritePosition: write,
 		WALFlushPosition: flush,
@@ -1094,6 +1199,7 @@ func (s *Subscription) checkImportSlot(ctx context.Context) error {
 			Fix: "Something else consumed Conduit's slot. Stop it. " + dbzoffset.FixBackToDebezium,
 		}
 	}
+	s.setHeldConfirmed(slot.ConfirmedFlushLSN)
 	return nil
 }
 
@@ -1108,7 +1214,14 @@ func (s *Subscription) checkHeldSlot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return s.VerifyHeld(ctx, slot)
+	if err := s.VerifyHeld(ctx, slot); err != nil {
+		return err
+	}
+	// Invariant 3 (review R6 on #558): the bound a stream error checks the
+	// slot against; without it a slot replaced mid-stream stops uncoded.
+	// guard: logrepl-held-confirmed-recorded tests=^TestCDCIterator_SlotReplacedMidRun_SlotReplaced$ pkgs=./source/logrepl
+	s.setHeldConfirmed(slot.ConfirmedFlushLSN)
+	return nil
 }
 
 // requestBeacon asks for a new slot identity beacon when an idle slot could
@@ -1260,6 +1373,8 @@ func (s *Subscription) doneReplication() {
 	// talk on (startReplication released the old one), and using it
 	// panicked with a nil pointer dereference (#346).
 	if s.replicating && s.connUsable() {
+		// guard: logrepl-owner-mark-at-stop tests=^TestSlotOwner_DeleteAfterBusyStop_DropsOwnSlot$ pkgs=./
+		s.markOwner(tctx)
 		// SendStandbyCopyDone waits for the server's reply and ignores tctx,
 		// so a hung server would keep Run, the connection and the slot busy
 		// forever. A deadline on the socket bounds every step below.
@@ -1271,6 +1386,21 @@ func (s *Subscription) doneReplication() {
 	}
 
 	close(s.done)
+}
+
+// markOwner writes the owner mark (Beacons.EmitOwnerMark) while the stream
+// still holds the slot, so that the stopped slot decodes this source's owner
+// tag and a later delete can prove the slot is its own (#557). Only for a
+// stream that passed every start check (replicating). A failure is logged and
+// costs nothing but that proof: the delete then keeps the slot.
+func (s *Subscription) markOwner(ctx context.Context) {
+	if s.Beacons == nil {
+		return
+	}
+	if err := s.Beacons.EmitOwnerMark(ctx); err != nil {
+		sdk.Logger(ctx).Warn().Err(err).Str("slot", s.SlotName).
+			Msg("could not write the slot owner mark at stop; deleting this connector may keep the replication slot")
+	}
 }
 
 // sentStandbyDone signals replication done and submits the last flushed LSN.

@@ -42,7 +42,7 @@ func TestCDCIterator_SlotDroppedAfterCheck_RefusedAndNoSlotCreated(t *testing.T)
 	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 	table := test.SetupTestTable(ctx, t, pool)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 
 	pos := slotGapRun1(ctx, t, pool, table)
@@ -77,7 +77,7 @@ func TestCDCIterator_AllowWALGap_WarnsOnceWhenSlotRecreated(t *testing.T) {
 			pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 			table := test.SetupTestTable(ctx, t, pool)
 			t.Cleanup(func() {
-				_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+				_ = forceCleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 			})
 
 			pos := slotGapRun1(ctx, t, pool, table)
@@ -116,7 +116,7 @@ func TestCDCIterator_AllowWALGap_WarnsWhenCreateSucceedsThenFails(t *testing.T) 
 	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 	table := test.SetupTestTable(ctx, t, pool)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 
 	pos := slotGapRun1(ctx, t, pool, table)
@@ -175,7 +175,7 @@ func TestCDCIterator_AllowWALGap_IntactSlotDoesNotWarn(t *testing.T) {
 	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 	table := test.SetupTestTable(ctx, t, pool)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 	pos := slotGapRun1(ctx, t, pool, table)
 

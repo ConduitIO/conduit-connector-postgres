@@ -125,7 +125,7 @@ func newTruncateTables(t *testing.T, allowSkip bool) *truncateFixture {
 	t.Helper()
 	is := is.New(t)
 	logs := &lockedBuffer{}
-	ctx := zerolog.New(logs).WithContext(context.Background())
+	ctx := zerolog.New(logs).WithContext(test.WithConnectorID(context.Background(), "test:"+t.Name()))
 	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
 
 	suffix := time.Now().UnixNano() % 100000000

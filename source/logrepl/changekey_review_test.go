@@ -185,7 +185,7 @@ func TestFlushGate_IdleAndAfterCopyAdvances(t *testing.T) {
 	is.NoErr(it.StartSubscriber(ctx))
 	t.Cleanup(func() {
 		_ = it.Teardown(ctx)
-		_ = Cleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 
 	// Phase A: nothing ever emitted; unrelated WAL must still move the slot.

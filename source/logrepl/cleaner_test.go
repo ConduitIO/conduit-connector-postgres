@@ -29,101 +29,167 @@ import (
 	"github.com/matryer/is"
 )
 
-func Test_Cleanup(t *testing.T) {
-	conn := test.ConnectSimple(context.Background(), t, test.RepmgrConnString)
-
-	tests := []struct {
-		desc  string
-		setup func(t *testing.T)
-		conf  CleanupConfig
-
-		wantErr error
-	}{
-		{
-			desc: "drops slot and pub",
-			conf: CleanupConfig{
-				URL:             test.RepmgrConnString,
-				SlotName:        "conduitslot1",
-				PublicationName: "conduitpub1",
-			},
-			setup: func(t *testing.T) {
-				table := test.SetupTestTable(context.Background(), t, conn)
-				test.CreatePublication(t, conn, "conduitpub1", []string{table})
-				test.CreateReplicationSlot(t, conn, "conduitslot1")
-			},
-		},
-		{
-			desc: "drops pub slot unspecified",
-			conf: CleanupConfig{
-				URL:             test.RepmgrConnString,
-				PublicationName: "conduitpub2",
-			},
-			setup: func(t *testing.T) {
-				table := test.SetupTestTable(context.Background(), t, conn)
-				test.CreatePublication(t, conn, "conduitpub2", []string{table})
-			},
-		},
-		{
-			desc: "drops slot pub unspecified",
-			conf: CleanupConfig{
-				URL:      test.RepmgrConnString,
-				SlotName: "conduitslot3",
-			},
-			setup: func(t *testing.T) {
-				test.CreateReplicationSlot(t, conn, "conduitslot3")
-			},
-		},
-		{
-			desc: "drops pub slot missing",
-			conf: CleanupConfig{
-				URL:             test.RepmgrConnString,
-				SlotName:        "conduitslot4",
-				PublicationName: "conduitpub4",
-			},
-			setup: func(t *testing.T) {
-				table := test.SetupTestTable(context.Background(), t, conn)
-				test.CreatePublication(t, conn, "conduitpub4", []string{table})
-			},
-			wantErr: errors.New(`replication slot "conduitslot4" does not exist`),
-		},
-		{
-			desc: "drops slot, pub missing", // no op
-			conf: CleanupConfig{
-				URL:             test.RepmgrConnString,
-				SlotName:        "conduitslot5",
-				PublicationName: "conduitpub5",
-			},
-			setup: func(t *testing.T) {
-				test.CreateReplicationSlot(t, conn, "conduitslot5")
-			},
-		},
+// Cleanup with nothing to clean is not an error: names that are empty, a slot
+// or a publication that does not exist.
+func Test_Cleanup_NothingToDrop(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	for _, c := range []CleanupConfig{
+		{URL: test.RepmgrConnString, OwnerID: "c"},
+		{URL: test.RepmgrConnString, OwnerID: "c", SlotName: "conduitslot_missing", PublicationName: "conduitpub_missing"},
+	} {
+		is.NoErr(Cleanup(ctx, c))
 	}
+}
 
-	for _, tc := range tests {
-		t.Run(tc.desc, func(t *testing.T) {
-			is := is.New(t)
+// ownedSlot runs a CDC iterator as connector owner on a fresh start, so it
+// creates slot and publication (both named table), stamps the slot and
+// stops. The slot then carries owner's mark and the publication its tag.
+func ownedSlot(ctx context.Context, t *testing.T, url, table, owner string) {
+	t.Helper()
+	is := is.New(t)
+	pool := test.ConnectPool(ctx, t, url)
+	i, err := NewCDCIterator(ctx, pool, CDCConfig{
+		Tables: []string{table}, TableKeys: map[string]string{table: "id"},
+		PublicationName: table, SlotName: table, BatchSize: 2, OwnerID: owner,
+	})
+	is.NoErr(err)
+	is.NoErr(i.StartSubscriber(ctx))
+	waitForTest(t, "stream started", i.subscriberReady)
+	is.NoErr(i.Teardown(ctx))
+}
 
-			if tc.setup != nil {
-				tc.setup(t)
-			}
+func slotCount(ctx context.Context, t *testing.T, url, slot string) int {
+	t.Helper()
+	conn := test.ConnectSimple(ctx, t, url)
+	var n int
+	is.New(t).NoErr(conn.QueryRow(ctx, "SELECT count(*) FROM pg_replication_slots WHERE slot_name=$1", slot).Scan(&n))
+	return n
+}
 
-			err := Cleanup(context.Background(), tc.conf)
+func publicationCount(ctx context.Context, t *testing.T, url, pub string) int {
+	t.Helper()
+	conn := test.ConnectSimple(ctx, t, url)
+	var n int
+	is.New(t).NoErr(conn.QueryRow(ctx, "SELECT count(*) FROM pg_publication WHERE pubname=$1", pub).Scan(&n))
+	return n
+}
 
-			if tc.wantErr != nil {
-				is.True(strings.Contains(err.Error(), tc.wantErr.Error()))
-			} else {
-				is.NoErr(err)
-			}
-		})
-	}
+// The slot and the publication a connector created are dropped when it is
+// deleted (in a database of its own, so no other slot keeps the publication).
+func Test_Cleanup_OwnSlotAndPublication_Dropped(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	url := test.CreateDatabase(ctx, t, test.RepmgrConnString)
+	table := test.SetupEmptyTestTable(ctx, t, test.ConnectSimple(ctx, t, url))
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	ownedSlot(ctx, t, url, table, "conn-a")
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: url, SlotName: table, PublicationName: table, OwnerID: "conn-a"}))
+	is.Equal(slotCount(ctx, t, url, table), 0)
+	is.Equal(publicationCount(ctx, t, url, table), 0)
+}
+
+// Another connector's delete keeps both (#557).
+func Test_Cleanup_OtherConnectorsSlot_Kept(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	url := test.CreateDatabase(ctx, t, test.RepmgrConnString)
+	table := test.SetupEmptyTestTable(ctx, t, test.ConnectSimple(ctx, t, url))
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	ownedSlot(ctx, t, url, table, "conn-a")
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: url, SlotName: table, PublicationName: table, OwnerID: "conn-b"}))
+	is.Equal(slotCount(ctx, t, url, table), 1)
+	is.Equal(publicationCount(ctx, t, url, table), 1)
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: url, SlotName: table, PublicationName: table})) // no connector ID
+	is.Equal(slotCount(ctx, t, url, table), 1)
+}
+
+// A slot and publication created by hand (or by a connector version before
+// v0.28.5) are kept (#557).
+func Test_Cleanup_ForeignSlot_Kept(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	table := test.SetupTestTable(ctx, t, conn)
+	test.CreatePublication(t, conn, table, []string{table})
+	test.CreateReplicationSlot(t, conn, table)
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table, OwnerID: "conn-a"}))
+	is.Equal(slotCount(ctx, t, test.RepmgrConnString, table), 1)
+	is.Equal(publicationCount(ctx, t, test.RepmgrConnString, table), 1)
+}
+
+// A delete that carries no connector ID (an embedder, or an older host) keeps
+// a slot created by hand or by a connector version before v0.28.5. Such a
+// slot holds no owner mark, so its owner reads as "", and with no ID this
+// connector's tag is "" as well: only the mine == "" half of the guard tells
+// them apart (review F2 on #558).
+func Test_Cleanup_NoConnectorID_UnmarkedSlot_Kept(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	table := test.SetupTestTable(ctx, t, conn)
+	test.CreatePublication(t, conn, table, []string{table})
+	test.CreateReplicationSlot(t, conn, table)
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table}))
+	is.Equal(slotCount(ctx, t, test.RepmgrConnString, table), 1)
+	is.Equal(publicationCount(ctx, t, test.RepmgrConnString, table), 1)
+}
+
+// A publication this connector did not create is kept even when no slot is
+// left that could use it (#557).
+func Test_Cleanup_ForeignPublication_Kept(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	url := test.CreateDatabase(ctx, t, test.RepmgrConnString)
+	conn := test.ConnectSimple(ctx, t, url)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	test.CreatePublication(t, conn, table, []string{table})
+	t.Cleanup(func() { _ = forceCleanup(context.Background(), CleanupConfig{URL: url, PublicationName: table}) })
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: url, PublicationName: table, OwnerID: "conn-a"}))
+	is.Equal(publicationCount(ctx, t, url, table), 1)
+}
+
+// The connector's own publication is kept while any logical slot remains in
+// the database: that slot may stream from it (#557).
+func Test_Cleanup_PublicationWithOtherSlot_Kept(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	url := test.CreateDatabase(ctx, t, test.RepmgrConnString)
+	conn := test.ConnectSimple(ctx, t, url)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	ownedSlot(ctx, t, url, table, "conn-a")
+	other := table + "_other"
+	test.CreateReplicationSlot(t, conn, other)
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: url, SlotName: table, PublicationName: table, OwnerID: "conn-a"}))
+	is.Equal(slotCount(ctx, t, url, table), 0) // its own slot goes
+	is.Equal(publicationCount(ctx, t, url, table), 1)
 }
 
 // holdSlot starts replication on slot over its own connection, so the slot has
 // an active walsender, and returns that walsender's pid.
 func holdSlot(ctx context.Context, t *testing.T, slot, pub string) (rc *pgconn.PgConn, pid int32) {
 	t.Helper()
+	return holdSlotAt(ctx, t, test.RepmgrConnString, slot, pub)
+}
+
+// holdSlotAt is holdSlot in the database of url.
+func holdSlotAt(ctx context.Context, t *testing.T, url, slot, pub string) (rc *pgconn.PgConn, pid int32) {
+	t.Helper()
 	is := is.New(t)
-	cfg, err := pgconn.ParseConfig(test.RepmgrConnString)
+	cfg, err := pgconn.ParseConfig(url)
 	is.NoErr(err)
 	cfg.RuntimeParams["replication"] = "database"
 	rc, err = pgconn.ConnectConfig(ctx, cfg)
@@ -132,7 +198,7 @@ func holdSlot(ctx context.Context, t *testing.T, slot, pub string) (rc *pgconn.P
 	is.NoErr(pglogrepl.StartReplication(ctx, rc, slot, 0, pglogrepl.StartReplicationOptions{
 		PluginArgs: []string{"proto_version '1'", fmt.Sprintf("publication_names '%s'", pub)},
 	}))
-	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	conn := test.ConnectSimple(ctx, t, url)
 	is.NoErr(conn.QueryRow(ctx, "SELECT active_pid FROM pg_replication_slots WHERE slot_name=$1 AND active", slot).Scan(&pid))
 	return rc, pid
 }
@@ -187,7 +253,7 @@ func Test_execProgram_ProgramIgnoresStdin(t *testing.T) {
 
 // A failing command must surface as an error, not be swallowed by the drain.
 // Without this, a SIGSTOP that never reached the walsender would leave
-// Test_Cleanup_TerminatesActiveSlotHolder green without exercising its race.
+// Test_Cleanup_SlotStillHeld_FailsNamingHolder green without exercising its race.
 func Test_execProgram_FailingCommandErrors(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -197,50 +263,51 @@ func Test_execProgram_FailingCommandErrors(t *testing.T) {
 	is.NoErr(execProgram(ctx, conn, "true", "1"))
 }
 
-// Test_Cleanup_TerminatesActiveSlotHolder: pg_terminate_backend returns before
-// the walsender exits, so a drop issued right after it used to fail with
-// "replication slot ... is active" and leave the slot behind. The walsender is
-// stopped (SIGSTOP) so its SIGTERM stays pending for 2s, then continued;
-// Cleanup has to wait for the slot to be released and then drop it.
-func Test_Cleanup_TerminatesActiveSlotHolder(t *testing.T) {
+// Test_Cleanup_WaitsForOwnHolderToRelease: the walsender of the deleted
+// connector's own stream can still hold its slot for a moment after the stop.
+// Cleanup waits for it to let go (it never terminates it), then proves and
+// drops the slot. Without the wait the slot is active, cannot be peeked, and
+// is kept.
+func Test_Cleanup_WaitsForOwnHolderToRelease(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	url := test.CreateDatabase(ctx, t, test.RepmgrConnString)
+	table := test.SetupEmptyTestTable(ctx, t, test.ConnectSimple(ctx, t, url))
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	ownedSlot(ctx, t, url, table, "conn-a")
+
+	rc, _ := holdSlotAt(ctx, t, url, table, table)
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		time.Sleep(1500 * time.Millisecond)
+		_ = rc.Close(context.Background())
+	}()
+	t.Cleanup(func() { <-released })
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: url, SlotName: table, PublicationName: table, OwnerID: "conn-a"}))
+	is.Equal(slotCount(ctx, t, url, table), 0)
+}
+
+// Test_Cleanup_ActiveHolder_NotTerminated: a slot another connection streams
+// from is kept, and that connection is not terminated (#557: before, Cleanup
+// ran pg_terminate_backend on whoever held the slot, which could be another
+// source sharing the slot name).
+func Test_Cleanup_ActiveHolder_NotTerminated(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
 	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
-	ctrl := test.ConnectSimple(ctx, t, test.RepmgrConnString)
-
 	table := test.SetupTestTable(ctx, t, conn)
-	test.CreatePublication(t, conn, "conduitpub_cleanup", []string{table})
-	test.CreateReplicationSlot(t, conn, "conduitslot_cleanup")
-	_, pid := holdSlot(ctx, t, "conduitslot_cleanup", "conduitpub_cleanup")
+	test.CreatePublication(t, conn, table, []string{table})
+	test.CreateReplicationSlot(t, conn, table)
+	_, pid := holdSlot(ctx, t, table, table)
 
-	// resumed is set only once the goroutine exists: a failed STOP fails the
-	// test before it starts, and a cleanup that waited on a channel nobody
-	// closes hung the run (and every other package's DROP DATABASE, see
-	// signalBackend). The CONT is registered before the STOP and is idempotent
-	// with the goroutine's, so no failure path leaves the walsender stopped.
-	var resumed chan struct{}
-	t.Cleanup(func() {
-		if resumed != nil {
-			<-resumed
-		}
-		contBackend(ctrl, pid)
-	})
-	signalBackend(ctx, t, ctrl, "STOP", pid)
-	resumed = make(chan struct{})
-	go func() {
-		defer close(resumed)
-		// Long enough that a slow runner still issues the unfixed drop while the
-		// walsender is stopped, short enough to be well inside the 10s bound.
-		time.Sleep(2 * time.Second)
-		contBackend(ctrl, pid)
-	}()
-
-	err := Cleanup(ctx, CleanupConfig{URL: test.RepmgrConnString, SlotName: "conduitslot_cleanup", PublicationName: "conduitpub_cleanup"})
-	is.NoErr(err)
-
-	var n int
-	is.NoErr(conn.QueryRow(ctx, "SELECT count(*) FROM pg_replication_slots WHERE slot_name=$1", "conduitslot_cleanup").Scan(&n))
-	is.Equal(n, 0) // slot must be gone
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table, OwnerID: "conn-a"}))
+	var holder int32
+	is.NoErr(conn.QueryRow(ctx, "SELECT coalesce(active_pid, 0) FROM pg_replication_slots WHERE slot_name=$1", table).Scan(&holder))
+	is.Equal(holder, pid) // still held by the same walsender
 }
 
 // A slot that stays held past the timeout is not dropped and the error names the

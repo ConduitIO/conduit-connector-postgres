@@ -95,7 +95,7 @@ func lsnQuery(ctx context.Context, t *testing.T, pool *pgxpool.Pool, q string) p
 func config(table string, pos opencdc.Position) logrepl.Config {
 	return logrepl.Config{
 		Position: pos, Tables: []string{table}, TableKeys: map[string]string{table: "id"},
-		PublicationName: table, SlotName: table, BatchSize: 10,
+		PublicationName: table, SlotName: table, BatchSize: 10, OwnerID: "test:" + table, // one connector across restarts (#557)
 	}
 }
 

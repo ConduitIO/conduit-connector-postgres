@@ -266,7 +266,7 @@ func TestCombinedIterator_LegacyCDCPositionLowKeyCheck(t *testing.T) {
 	_, err := pool.Exec(ctx, fmt.Sprintf(`INSERT INTO %q (id, column1) VALUES (0, 'zero')`, table))
 	is.NoErr(err)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 
 	conf := func(pos opencdc.Position) Config {

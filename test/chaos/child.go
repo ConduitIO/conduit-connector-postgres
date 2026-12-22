@@ -33,6 +33,7 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/snapshot"
+	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
@@ -160,12 +161,19 @@ func runRealChild() {
 		cfg["snapshot.fetchSize"] = strconv.Itoa(batchSize)
 	}
 
+	// Conduit runs a connector under a stable connector ID, and the source
+	// proves by it that a slot it finds on a start with no saved position
+	// is its own (#557): a kill before the first ack restarts with no
+	// position on the slot this child created. Every run of one scenario is
+	// the same connector, so the ID is derived from the slot.
+	ctx = test.WithConnectorID(ctx, "chaos:"+slot)
+
 	if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), postgres.Connector.NewSpecification().SourceParams); err != nil {
 		childFatalf("parse config: %v", err)
 	}
 
-	if err := src.Open(ctx, resumePosition); err != nil {
-		childFatalf("open: %v", err)
+	if err := openAsConduit(ctx, src, cfg, run, resumePosition); err != nil {
+		childFatalf("%v", err)
 	}
 	printMarkerf("OPENED")
 
@@ -278,6 +286,22 @@ func handleDriftHalt(ctx context.Context, src sdk.Source, err error, haltExpecte
 // window when it is the marker (durable but not yet acked — a kill here IS
 // the approval), then ack. Failures are fatal via childFatalf, with the
 // exact messages the inline loop used.
+// openAsConduit opens the source as Conduit does: it announces the
+// connector's first start once (LifecycleOnCreated) before it opens it. A
+// later start with no position is a restart before the first ack, which is
+// refused if the slot is gone (#558).
+func openAsConduit(ctx context.Context, src sdk.Source, cfg config.Config, run int, pos opencdc.Position) error {
+	if run == 1 {
+		if err := src.LifecycleOnCreated(ctx, cfg); err != nil {
+			return fmt.Errorf("lifecycle on created: %w", err)
+		}
+	}
+	if err := src.Open(ctx, pos); err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+	return nil
+}
+
 func appendAndAck(ctx context.Context, src sdk.Source, ledger *Ledger, run int, table string, rec opencdc.Record) {
 	entry, err := buildLedgerEntry(run, table, rec)
 	if err != nil {

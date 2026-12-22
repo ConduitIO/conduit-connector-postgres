@@ -59,7 +59,7 @@ func unverifiableSetup(ctx context.Context, t *testing.T) (*pgxpool.Pool, string
 	requireBeaconlessServer(ctx, t, pool)
 	table := test.SetupTestTable(ctx, t, pool)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 	return pool, table
 }

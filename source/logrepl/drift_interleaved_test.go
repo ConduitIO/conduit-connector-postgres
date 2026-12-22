@@ -68,7 +68,7 @@ func TestDriftHalt_InterleavedAckDoesNotArmBeforeMarker(t *testing.T) {
 	is.NoErr(it.StartSubscriber(ctx))
 	t.Cleanup(func() {
 		_ = it.Teardown(ctx)
-		_ = Cleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: a, PublicationName: a})
+		_ = forceCleanup(ctx, CleanupConfig{URL: pool.Config().ConnString(), SlotName: a, PublicationName: a})
 	})
 
 	// Baseline DML on both tables first: pgoutput sends a RelationMessage

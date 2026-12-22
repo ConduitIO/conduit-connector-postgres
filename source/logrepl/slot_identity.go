@@ -154,6 +154,11 @@ type slotIdentityCheck struct {
 	// confirmed is the slot's confirmed_flush_lsn when it was checked, 0 when
 	// the slot was not read.
 	confirmed pglogrepl.LSN
+	// confirmedRead: confirmed is the slot's as a fresh start read it before
+	// its owner check, and holds even when 0 (a NULL confirmed_flush_lsn), so
+	// heldConfirmedLimit never falls back to the slot the subscription found
+	// (review R1 on #558).
+	confirmedRead bool
 	// bound is the saved position's CoveredThrough, 0 when it has none.
 	bound pglogrepl.LSN
 	// beaconLSN is the end LSN of the beacon found (identityBeacon).
@@ -468,21 +473,41 @@ func warnEmitMessagePublic(ctx context.Context, pool *pgxpool.Pool, serverVersio
 		return
 	}
 	sig := internal.EmitMessageSignature(serverVersion)
+	bytesSig := internal.EmitMessageBytesSignature(serverVersion)
 	sdk.Logger(ctx).Warn().
 		Str("code", string(CodeSlotBeaconPublic)).
-		Msgf("every role that can connect may call %s and write logical decoding messages into the WAL. "+
-			"The connector's slot identity beacons are authenticated and cannot be forged that way, but as hardening "+
-			"run `REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC` and `GRANT EXECUTE ON FUNCTION %s TO <connector role>`", sig, sig, sig)
+		Msgf("every role that can connect may call pg_logical_emit_message and write logical decoding messages into "+
+			"the WAL. The slot identity beacons are authenticated and cannot be forged that way, but the slot owner "+
+			"tags are not: any such role that knows or guesses a Conduit connector ID can write a tag naming that "+
+			"connector as the owner of this source's slot, and deleting that connector then drops this slot with every "+
+			"change it had not delivered. Fix: `REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC; REVOKE EXECUTE ON FUNCTION %s "+
+			"FROM PUBLIC; GRANT EXECUTE ON FUNCTION %s TO <connector role>`", sig, bytesSig, sig)
 }
 
 // warnReplacedAccepted logs the accepted data loss of logrepl.allowWALGap on
 // a slot that is not the position's.
 func warnReplacedAccepted(ctx context.Context, c CDCConfig, confirmed pglogrepl.LSN) {
+	saved, msg := replacedAcceptedText(c)
 	sdk.Logger(ctx).Warn().
 		Str("code", string(CodeSlotReplaced)).
 		Str("slot", c.SlotName).
-		Str("saved_position", describeSavedPosition(c)).
+		Str("saved_position", saved).
 		Stringer("confirmed_flush_lsn", confirmed).
-		Msg("DATA LOSS ACCEPTED (logrepl.allowWALGap): the replication slot is not the slot of the saved position; " +
-			"every change between the saved position and the slot's confirmed_flush_lsn is skipped and will not be delivered")
+		Msg(msg)
+}
+
+// replacedAcceptedText is warnReplacedAccepted's saved_position field and
+// message. A start with no saved position (a fresh start whose checked slot
+// changed before the stream held it) has none to name: describeSavedPosition
+// would call it "snapshot in progress".
+func replacedAcceptedText(c CDCConfig) (saved, msg string) {
+	if !hasSavedPosition(c) {
+		return "none (this start has no saved position)",
+			"DATA LOSS ACCEPTED (logrepl.allowWALGap): the replication slot changed after this start checked it, and " +
+				"this start has no saved position, so the slot it checked was its only record of where to read from; " +
+				"every change that slot held and had not delivered is skipped and will not be delivered"
+	}
+	return describeSavedPosition(c),
+		"DATA LOSS ACCEPTED (logrepl.allowWALGap): the replication slot is not the slot of the saved position; " +
+			"every change between the saved position and the slot's confirmed_flush_lsn is skipped and will not be delivered"
 }

@@ -90,6 +90,27 @@ type CDCConfig struct {
 	// v0.17.5, which has no identity (#512), refused otherwise with
 	// CodeSlotIdentityUnverified.
 	AllowUnverifiedSlot bool
+	// OwnerID is the Conduit connector ID (#557). The connector's beacons
+	// carry an owner tag derived from it, which proves later that this
+	// connector created the slot; it also tags a publication the connector
+	// creates. Empty: nothing is tagged, and nothing can be proven.
+	OwnerID string
+	// AllowSlotTakeover lets a fresh start use an existing slot that this
+	// connector cannot prove it created, with a warning; refused otherwise
+	// with CodeSlotOwnedElsewhere (#557).
+	AllowSlotTakeover bool
+	// AllowPublicationFilters accepts, with a warning on every start, a
+	// publication with a row filter or a column list on a configured table
+	// (Postgres 15+); refused otherwise with CodePublicationFiltered.
+	AllowPublicationFilters bool
+	// NotFirstStart is set by the source for a start with no saved position
+	// that the host did not announce as the connector's first start (Conduit
+	// calls LifecycleOnCreated once, before a new connector's first Open). A
+	// fresh start that then finds no slot is refused with
+	// CodeStartPositionLost: an earlier run streamed from a slot that is gone,
+	// and nothing it read was acknowledged. False keeps the plain fresh
+	// start, for callers that open the iterator directly.
+	NotFirstStart bool
 	// IdentityCheckTimeout bounds the slot identity check's peek (#442);
 	// zero means defaultIdentityCheckTimeout.
 	IdentityCheckTimeout time.Duration
@@ -107,6 +128,9 @@ type CDCIterator struct {
 	config  CDCConfig
 	sub     *internal.Subscription
 	handler *CDCHandler
+	// pool reads whether the slot still exists when the stream fails
+	// (streamError).
+	pool *pgxpool.Pool
 
 	// batchesCh is a channel shared between this iterator and a CDCHandler,
 	// to which the CDCHandler is sending batches of records.
@@ -179,11 +203,14 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 	}
 	c.StartPosition.SystemIdentifier, c.StartPosition.Timeline = history.SystemID, history.Timeline
 
-	if err := ensurePublication(ctx, pool, c); err != nil {
+	if err := ensurePublication(ctx, pool, c, server); err != nil {
 		return nil, err
 	}
 
-	ident, err := resolveSlotIdentity(ctx, pool, c, server)
+	// Invariant 3 (#557): a fresh start uses an existing slot only if this
+	// connector created it (or logrepl.allowSlotTakeover). A saved position
+	// is its own evidence, checked by resolveSlotIdentity.
+	slotExisted, ident, err := checkSlotOwnerAndIdentity(ctx, pool, c, server)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +245,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 		}
 	}()
 
-	newSub := subscriptionOpener(c)
+	newSub := subscriptionOpener(c, slotExisted)
 	sub, err := newSub(
 		ctx,
 		pool,
@@ -274,6 +301,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 	started = true
 	return &CDCIterator{
 		config:       c,
+		pool:         pool,
 		batchesCh:    batchesCh,
 		sub:          sub,
 		handler:      handler,
@@ -308,9 +336,25 @@ func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler, s
 
 // subscriptionOpener picks how NewCDCIterator gets its subscription: creating
 // the slot only for a fresh start (or the explicit allowWALGap opt-in).
-func subscriptionOpener(c CDCConfig) func(context.Context, *pgxpool.Pool, string, string, []string, pglogrepl.LSN, internal.Handler) (*internal.Subscription, error) {
+// slotExisted is checkSlotOwnership's answer for a fresh start: it found the
+// slot and accepted it.
+func subscriptionOpener(c CDCConfig, slotExisted bool) func(context.Context, *pgxpool.Pool, string, string, []string, pglogrepl.LSN, internal.Handler) (*internal.Subscription, error) {
+	// Invariant 3 (review N1 on #558): the fresh start accepted the
+	// slot that exists (its own, or a takeover). A slot dropped after
+	// that check must not be created again at the current WAL: the
+	// changes the dropped slot retained, and those made while no slot
+	// existed, would be skipped. subscriptionError refuses it with
+	// CodeStartPositionLost.
+	// guard: logrepl-fresh-start-accepted-slot-never-created tests=^TestStartPositionLost_SlotDroppedAfterOwnerCheck_Refused$
+	if c.Import == nil && !hasSavedPosition(c) && slotExisted {
+		return internal.OpenSubscription
+	}
 	newSub := internal.CreateSubscription
 	switch {
+	case c.Import == nil && !hasSavedPosition(c) && !slotExisted:
+		// Invariant 3 (#557): the fresh start found no slot, so one that
+		// appears before the create is someone else's and is refused.
+		newSub = internal.CreateNewSubscription
 	case c.Import != nil:
 		// Import mode never creates the slot: a slot created now would start
 		// at the current WAL and miss everything since Debezium's offset.
@@ -351,6 +395,11 @@ func warnIfSlotCreatedForSavedPosition(ctx context.Context, c CDCConfig, sub *in
 // subscriptionError maps the error of opening or creating the subscription
 // to the coded error the operator acts on.
 func subscriptionError(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, err error) error {
+	if errors.Is(err, internal.ErrSlotExists) {
+		// Invariant 3 (#557): the fresh start found no slot, and one
+		// appeared before CREATE_REPLICATION_SLOT.
+		return newSlotOwnedElsewhereError(c, "another source or client created it after this start checked that it did not exist")
+	}
 	if !errors.Is(err, internal.ErrMissingSlot) {
 		return fmt.Errorf("failed to initialize subscription: %w", err)
 	}
@@ -362,6 +411,11 @@ func subscriptionError(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, err
 			Message: fmt.Sprintf("replication slot %q does not exist (it was dropped after the preflight)", c.SlotName),
 			Fix:     "Conduit's slot does not exist, and import mode never creates one. " + dbzoffset.FixBackToDebezium,
 		}
+	}
+	if !hasSavedPosition(c) {
+		// A fresh start opens only a slot it found and accepted
+		// (subscriptionOpener); this one was dropped since.
+		return newSlotDroppedDuringStartError(c)
 	}
 	return newSlotGapError(c.SlotName, slotGapPositions{saved: describeSavedPosition(c), newSlotStart: currentWAL(ctx, pool)})
 }
@@ -475,6 +529,8 @@ func armSlotIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, sub *
 	}
 	if server.BeaconsSupported() && ident.identity != "" {
 		sub.Beacons = internal.NewBeacons(pool, c.SlotName, ident.identity)
+		// Every beacon names this connector as the slot's owner (#557).
+		sub.Beacons.SetOwner(internal.OwnerTag(c.OwnerID, c.SlotName))
 		sub.Beacons.SetPreStreamLimit(limit)
 		sub.Beacons.SetFailureTimeout(c.BeaconFailureTimeout)
 		warnEmitMessagePublic(ctx, pool, server.Version)
@@ -544,14 +600,26 @@ func streamHolderHook(pool *pgxpool.Pool, slot string, serverVersion int, beacon
 }
 
 // heldConfirmedLimit is the highest confirmed_flush_lsn the slot may have
-// until the stream holds it: what the identity check accepted, or, for a
-// slot this run created or a fresh start, what the subscription read right
-// after creating or opening it. Nothing holds the slot in between (on
-// Postgres 17 it is inactive right after CREATE_REPLICATION_SLOT), and a slot
-// that replaced it was created later, so its confirmed_flush_lsn is past
-// this.
+// until the stream holds it: for a slot this run created, the consistent
+// point CREATE_REPLICATION_SLOT returned; otherwise what the identity check
+// accepted, or what a fresh start read before it accepted an existing slot
+// (review R1 on #558). Nothing holds the slot in between (on Postgres 17 it
+// is inactive right after CREATE_REPLICATION_SLOT), and a slot that replaced
+// it was created later, so its confirmed_flush_lsn is past this: creating a
+// logical slot writes a running-xacts record and starts at or after its end,
+// so its consistent point is past all WAL that existed before.
 func heldConfirmedLimit(sub *internal.Subscription, ident slotIdentityCheck) pglogrepl.LSN {
-	if sub.TXSnapshotID == "" && ident.confirmed != 0 {
+	// Invariant 3 (review R1 on #558): not sub.ConfirmedFlushLSN, which is
+	// read after the create and would be the replacement's if the created
+	// slot was dropped and created again in between.
+	// guard: logrepl-created-slot-limit-consistent-point tests=^TestSlotIdentity_SlotReplacedRightAfterCreate_Refused$
+	if sub.TXSnapshotID != "" {
+		return sub.CreatedConfirmedLSN
+	}
+	// Invariant 3 (review L3 on #558): confirmedRead keeps a NULL read (0)
+	// as the limit, which refuses any slot.
+	// guard: logrepl-checked-slot-limit tests=^TestHeldConfirmedLimit$
+	if ident.confirmed != 0 || ident.confirmedRead {
 		return ident.confirmed
 	}
 	return sub.ConfirmedFlushLSN
@@ -561,12 +629,38 @@ func heldConfirmedLimit(sub *internal.Subscription, ident slotIdentityCheck) pgl
 // refused like a replaced one, anything else is slot_beacon_failed.
 func beaconError(c CDCConfig, serverVersion int, err error) error {
 	if errors.Is(err, internal.ErrSlotNotHeld) {
+		if !hasSavedPosition(c) {
+			return newSlotChangedAfterCheckError(c, 0, err.Error())
+		}
 		e := newSlotReplacedError(c.SlotName, describeSavedPosition(c), 0)
 		e.Message = fmt.Sprintf("replication slot %q changed after this start checked it (%v): it was dropped and created again, "+
 			"or another client moved it. Common causes: a third party recreating the slot, another pipeline or tool consuming it", c.SlotName, err)
 		return e
 	}
 	return newSlotBeaconError(c.SlotName, serverVersion, err)
+}
+
+// newSlotChangedAfterCheckError is CodeSlotReplaced for a slot that moved past
+// the limit this start checked it at. With a saved position it is
+// newSlotReplacedError; a start with no saved position (review R1 on #558)
+// has only the slot it checked to read from, so its text says that.
+func newSlotChangedAfterCheckError(c CDCConfig, confirmed pglogrepl.LSN, detail string) *SlotError {
+	if hasSavedPosition(c) {
+		return newSlotReplacedError(c.SlotName, describeSavedPosition(c), confirmed)
+	}
+	return &SlotError{
+		Code: CodeSlotReplaced,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q changed after this start checked it (%s): it was dropped and created "+
+			"again under the same name, or another client consumed or advanced it. This start has no saved position, so "+
+			"the slot it checked was its only record of where to read from, and streaming from the slot as it is now would "+
+			"skip every change the checked slot held that was not delivered. Common causes: a script that drops and "+
+			"creates the slot, another source with the same logrepl.slotName starting for the first time, or another "+
+			"client consuming the slot", c.SlotName, detail),
+		Fix: "Find out what replaced or moved the slot and stop it. Then recreate the source connector, which starts it as " +
+			"new (a snapshot with snapshotMode: initial, the default), and accept that changes the checked slot held may be " +
+			"missing at the destination; for a pipeline from a configuration file, give the source connector a new id",
+	}
 }
 
 // verifyHeldSlot returns the check run once the stream holds the slot
@@ -582,7 +676,8 @@ func verifyHeldSlot(c CDCConfig, limit pglogrepl.LSN, beacons *internal.Beacons,
 		// guard: logrepl-verifyheld-limit tests=^TestSlotIdentity_RecreatedAfterIdentityCheck_Refused$|^TestSlotIdentity_FreshStartSlotReplacedMidSnapshot_Refused$
 		if slot.ConfirmedFlushLSN > limit {
 			if !c.AllowWALGap {
-				return newSlotReplacedError(c.SlotName, describeSavedPosition(c), slot.ConfirmedFlushLSN)
+				return newSlotChangedAfterCheckError(c, slot.ConfirmedFlushLSN,
+					fmt.Sprintf("its confirmed_flush_lsn %s is past %s, where it was when this start checked it", slot.ConfirmedFlushLSN, limit))
 			}
 			warnReplacedAccepted(ctx, c, slot.ConfirmedFlushLSN)
 			// The accepted slot gets an identity of its own, stamped now.
@@ -680,7 +775,11 @@ func (i *CDCIterator) StartSubscriber(ctx context.Context) error {
 
 	<-i.sub.Ready()
 	if err := i.sub.StartErr(); err != nil {
-		return fmt.Errorf("logical replication did not start: %w", err)
+		// The slot is not held between NewCDCIterator and here, which can be
+		// hours during a snapshot, so anyone can drop it (review N3 on #558).
+		// Coded like a slot lost mid-stream.
+		return i.slotLostOr(err, "before this source started streaming from it (during the snapshot, or between the "+
+			"start and the stream)", fmt.Errorf("logical replication did not start: %w", err))
 	}
 
 	sdk.Logger(ctx).Info().
@@ -788,7 +887,7 @@ func (i *CDCIterator) nextRecordsBatchBlocking(ctx context.Context) ([]opencdc.R
 		return nil, ctx.Err()
 	case <-i.sub.Done():
 		if err := i.sub.Err(); err != nil {
-			return nil, fmt.Errorf("logical replication error: %w", err)
+			return nil, i.streamError(err)
 		}
 		if err := ctx.Err(); err != nil {
 			// subscription is done because the context is canceled, we went
@@ -803,6 +902,92 @@ func (i *CDCIterator) nextRecordsBatchBlocking(ctx context.Context) ([]opencdc.R
 			Int("records", len(batch)).
 			Msg("CDCIterator.NextN received batch of records (blocking)")
 		return batch, nil
+	}
+}
+
+// CodeSlotLost: the stream stopped and its replication slot no longer
+// exists: it was dropped while the source streamed from it.
+const CodeSlotLost Code = "postgres.source.slot_lost"
+
+// slotLostCheckTimeout bounds the read of whether the slot still exists.
+const slotLostCheckTimeout = 5 * time.Second
+
+// streamError is the error of a stream that stopped with err. When the slot
+// is gone it is CodeSlotLost: dropping an active slot terminates its
+// walsender first, which the stream sees only as a server error (SQLSTATE
+// 57P01, "terminating connection due to administrator command"). A slot that
+// exists, or a check that cannot tell, leaves err as it is: the stream stops
+// either way.
+func (i *CDCIterator) streamError(err error) error {
+	return i.slotLostOr(err, "while this source streamed from it", fmt.Errorf("logical replication error: %w", err))
+}
+
+// slotLostOr returns CodeSlotLost when the slot no longer exists,
+// CodeSlotReplaced when a slot of that name exists but is not the one this
+// run streamed from, and otherwise (the same slot, or the check cannot tell)
+// fallback. when says when the slot was lost, for the message.
+func (i *CDCIterator) slotLostOr(err error, when string, fallback error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), slotLostCheckTimeout)
+	defer cancel()
+	st, checkErr := internal.ReadSlotHolder(ctx, i.pool, i.config.SlotName)
+	if checkErr != nil {
+		return fallback
+	}
+	if st.Exists {
+		// Invariant 3 (review R6 on #558): dropping the slot and creating it
+		// again under the same name while the source streams ends the
+		// walsender with the same 57P01 a plain terminate gives. The slot
+		// that is there now is another one when it is not a logical slot of
+		// this database, or when its confirmed_flush_lsn is past every
+		// position this run's slot could have reached (a slot created later
+		// starts past all WAL that existed before, see ConfirmedFlushBound).
+		// A walsender ended with the slot kept leaves it at or below the
+		// bound, and the error is the server's, as before.
+		// guard: logrepl-stream-slot-replaced tests=^TestCDCIterator_SlotReplacedMidRun_SlotReplaced$
+		if bound, ok := i.sub.ConfirmedFlushBound(); ok && (st.Elsewhere || st.ConfirmedFlushLSN > bound) {
+			return newSlotReplacedWhileStreamingError(i.config.SlotName, when, err, st, bound)
+		}
+		return fallback
+	}
+	return &SlotError{
+		Code: CodeSlotLost,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q was dropped %s (%v). The changes it "+
+			"retained past the last acknowledged position are gone, so the source stops; a restart is refused for the "+
+			"same reason (postgres.source.slot_wal_gap, or postgres.source.start_position_lost before the first "+
+			"acknowledgement)", i.config.SlotName, when, err),
+		Fix: "Find out what dropped the slot (an operator, a script, another connector's delete) and stop it. Then " +
+			"recreate the source connector to snapshot the tables again. Only with a saved position (the source " +
+			"acknowledged a record before), if the changes in the gap are not needed, start once with " +
+			"`logrepl.allowWALGap: true` and remove it after the first record was delivered; before the first " +
+			"acknowledgement logrepl.allowWALGap does not apply, and the restart is refused with " +
+			"postgres.source.start_position_lost whatever it says",
+	}
+}
+
+// newSlotReplacedWhileStreamingError is CodeSlotReplaced for a slot that was
+// dropped and created again (or consumed by another client) while this run
+// streamed from it (review R6 on #558).
+func newSlotReplacedWhileStreamingError(slot, when string, err error, st internal.SlotState, bound pglogrepl.LSN) *SlotError {
+	what := fmt.Sprintf("its confirmed_flush_lsn %s is past %s, the highest position this source's slot could have "+
+		"reached", st.ConfirmedFlushLSN, bound)
+	if st.Elsewhere {
+		what = "it is not a logical slot of this database"
+	}
+	return &SlotError{
+		Code: CodeSlotReplaced,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q was replaced %s (%v): a slot of that name exists, but %s, so it was "+
+			"dropped and created again under the same name, or another client consumed or advanced it. The changes the "+
+			"original slot retained past the last acknowledged position are gone, so the source stops; a restart is "+
+			"refused for the same reason (postgres.source.slot_replaced, or postgres.source.slot_owned_elsewhere before "+
+			"the first acknowledgement)", slot, when, err, what),
+		Fix: "Find out what replaced or moved the slot (an operator, a script that drops and creates it, another " +
+			"source with the same logrepl.slotName, another client consuming it) and stop it. Then recreate the source " +
+			"connector to snapshot the tables again; for a pipeline from a configuration file, give the source " +
+			"connector a new id. Only with a saved position (the source acknowledged a record before), if the changes " +
+			"in the gap are not needed, start once with `logrepl.allowWALGap: true` and remove it after the first " +
+			"record was delivered",
 	}
 }
 
@@ -832,7 +1017,7 @@ func (i *CDCIterator) nextRecordsBatch(ctx context.Context) ([]opencdc.Record, e
 		return nil, ctx.Err()
 	case <-i.sub.Done():
 		if err := i.sub.Err(); err != nil {
-			return nil, fmt.Errorf("logical replication error: %w", err)
+			return nil, i.streamError(err)
 		}
 		if err := ctx.Err(); err != nil {
 			// Return what we have with the context error
@@ -1121,14 +1306,33 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 // slot's start makes pgoutput skip the earlier WAL of its tables. The
 // preflight checked that it exists and covers the tables. An existing
 // publication is used as it is, so it can stream tables that are not in
-// c.Tables (see CDCHandler.tableName). It must publish TRUNCATE unless
-// logrepl.allowTruncateSkip (checkPublicationTruncate), in import mode too.
-func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
+// c.Tables (see CDCHandler.tableName), but it must publish every change of
+// c.Tables (checkPublicationCoverage, #511). It must publish TRUNCATE unless
+// logrepl.allowTruncateSkip (checkPublicationTruncate), in import mode too, and
+// it must not filter the rows or columns of c.Tables unless
+// logrepl.allowPublicationFilters (checkPublicationFilters).
+func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) error {
 	if err := createPublicationIfMissing(ctx, pool, c); err != nil {
 		return err
 	}
 	// Whoever created it, it must publish TRUNCATE (#344).
-	return checkPublicationTruncate(ctx, pool, c)
+	if err := checkPublicationTruncate(ctx, pool, c); err != nil {
+		return err
+	}
+	// Whoever created it, it must not filter rows or columns of c.Tables, in
+	// import mode too (review N6 on #558): an import skips the coverage check
+	// below, so this is its only check that Postgres streams every row and
+	// column of c.Tables.
+	// guard: logrepl-publication-filters-checked-in-import tests=^TestPublicationFilters_ImportMode_Refused$
+	if err := checkPublicationFilters(ctx, pool, c, server); err != nil {
+		return err
+	}
+	if c.Import != nil {
+		// The import preflight checked the tables (postgres.import.publication_mismatch).
+		return nil
+	}
+	// Whoever created it, it must publish every change of c.Tables (#511).
+	return checkPublicationCoverage(ctx, pool, c)
 }
 
 // createPublicationIfMissing creates the publication for c.Tables unless it
@@ -1141,7 +1345,9 @@ func createPublicationIfMissing(ctx context.Context, pool *pgxpool.Pool, c CDCCo
 		ctx,
 		pool,
 		c.PublicationName,
-		internal.CreatePublicationOptions{Tables: c.Tables},
+		// The owner tag in its comment lets a delete of this connector
+		// prove it created the publication (#557).
+		internal.CreatePublicationOptions{Tables: c.Tables, OwnerTag: internal.PublicationOwnerTag(c.OwnerID, c.PublicationName)},
 	)
 	if err == nil {
 		return nil

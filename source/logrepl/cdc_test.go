@@ -53,7 +53,7 @@ func TestCDCIterator_New(t *testing.T) {
 				test.CreatePublication(t, pool, table, []string{table})
 
 				t.Cleanup(func() {
-					is.NoErr(Cleanup(ctx, CleanupConfig{
+					is.NoErr(forceCleanup(ctx, CleanupConfig{
 						URL:      pool.Config().ConnString(),
 						SlotName: table,
 					}))
@@ -82,7 +82,7 @@ func TestCDCIterator_New(t *testing.T) {
 				table := test.SetupTestTable(ctx, t, pool)
 
 				t.Cleanup(func() {
-					is.NoErr(Cleanup(ctx, CleanupConfig{
+					is.NoErr(forceCleanup(ctx, CleanupConfig{
 						URL:             pool.Config().ConnString(),
 						PublicationName: table,
 					}))
@@ -755,7 +755,7 @@ func testCDCIteratorPolicy(ctx context.Context, t *testing.T, pool *pgxpool.Pool
 
 	t.Cleanup(func() {
 		is.NoErr(i.Teardown(ctx))
-		is.NoErr(Cleanup(ctx, CleanupConfig{
+		is.NoErr(forceCleanup(ctx, CleanupConfig{
 			URL:             pool.Config().ConnString(),
 			SlotName:        table,
 			PublicationName: table,

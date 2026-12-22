@@ -379,6 +379,10 @@ type Beacons struct {
 	abandoned    atomic.Bool
 	probe        pglogrepl.LSN
 
+	// owner is the owner tag every beacon of this run carries (#557,
+	// SetOwner), "" for none. Under mu.
+	owner string
+
 	// cap is the r of the last received beacon.
 	cap atomic.Uint64
 	// lastEnd is only on the Run goroutine.
@@ -458,14 +462,26 @@ func (b *Beacons) SetIdentity(identity string) {
 	b.identity = identity
 }
 
-// EmitMessagePublic reports whether PUBLIC may call the
-// pg_logical_emit_message variant beacons use, which lets any role that can
-// connect write messages into the WAL. Beacons stay unforgeable either way
-// (they are authenticated); revoking it is defence in depth.
+// EmitMessageBytesSignature is the bytea variant of pg_logical_emit_message
+// on a server of the given version. Beacons do not use it, but it writes the
+// same messages. Verified on 13 to 16 (boolean, text, bytea) and 17, 18
+// (boolean, text, bytea, boolean).
+func EmitMessageBytesSignature(serverVersion int) string {
+	if serverVersion >= 170000 {
+		return "pg_logical_emit_message(boolean, text, bytea, boolean)"
+	}
+	return "pg_logical_emit_message(boolean, text, bytea)"
+}
+
+// EmitMessagePublic reports whether PUBLIC may call either
+// pg_logical_emit_message variant (text or bytea), which lets any role that
+// can connect write messages into the WAL. Beacons stay unforgeable either way
+// (they are authenticated), but slot owner tags are not (#557): any such role
+// can name another connector as a slot's owner.
 func EmitMessagePublic(ctx context.Context, pool *pgxpool.Pool, serverVersion int) (bool, error) {
 	var public bool
-	err := pool.QueryRow(ctx, "SELECT has_function_privilege('public', $1, 'EXECUTE')",
-		EmitMessageSignature(serverVersion)).Scan(&public)
+	err := pool.QueryRow(ctx, "SELECT has_function_privilege('public', $1, 'EXECUTE') OR has_function_privilege('public', $2, 'EXECUTE')",
+		EmitMessageSignature(serverVersion), EmitMessageBytesSignature(serverVersion)).Scan(&public)
 	return public, err
 }
 
@@ -625,7 +641,9 @@ func (b *Beacons) record(start, covered pglogrepl.LSN) pendingBeacon {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	nonce := randomHex(16)
-	p := pendingBeacon{nonce: nonce, start: start, covered: covered, content: beaconContent(b.identity, b.slot, nonce, start, covered)}
+	// The owner fields go after the MAC, outside it: see ownerFields.
+	p := pendingBeacon{nonce: nonce, start: start, covered: covered,
+		content: beaconContent(b.identity, b.slot, nonce, start, covered) + ownerFields(b.slot, b.owner)}
 	b.attempts = append(b.attempts, p)
 	if len(b.attempts) > maxBeaconAttempts {
 		b.attempts = b.attempts[len(b.attempts)-maxBeaconAttempts:]

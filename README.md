@@ -213,8 +213,10 @@ the previous behaviour back.
 #### Logical Replication Configuration
 
 When the connector switches to CDC mode, it attempts to run the initial setup commands
-to create its logical replication slot and publication. It will connect to an existing
-slot if one with the configured name exists.
+to create its logical replication slot and publication. A source with a saved position
+resumes from the slot with the configured name. A new source (no saved position) uses an
+existing slot of that name only if it created it itself; see
+[One slot per source](#one-slot-per-source).
 
 The Postgres user specified in the connection URL must have sufficient privileges to
 run all of these setup commands, or it will fail.
@@ -243,9 +245,98 @@ pipelines:
           level: info
 ```
 
-:warning: When the connector or pipeline is deleted, the connector will automatically
-attempt to delete the replication slot and publication. This is the default behaviour
-and can be disabled by setting `logrepl.autoCleanup` to `false`.
+:warning: When the connector or pipeline is deleted, the connector drops the replication
+slot and the publication it created (`logrepl.autoCleanup: true`, the default; set it to
+`false` to keep them). It drops only what it can prove it created, see below.
+
+#### One slot per source
+
+Every source defaults to the slot `conduitslot` and the publication `conduitpub`. **Give
+each source on a database its own `logrepl.slotName` and `logrepl.publicationName`.** Two
+sources on one slot consume each other's changes, and before v0.28.5 deleting either one
+dropped the slot the other depended on, with every change it had not delivered (#557).
+
+Since v0.28.5 the connector fails closed instead:
+
+- Every slot identity beacon the source writes into the WAL also carries an owner tag, a
+  hash of the Conduit connector ID and the slot name, and the source writes one more
+  when it stops. The last owner tag a slot still decodes names the source that owns it.
+  A slot created by anything else carries none.
+- A source with no saved position that finds an existing slot of its name uses it only
+  if the slot's owner tag is its own (an earlier start that stopped before saving a
+  position). Otherwise it refuses to start with `postgres.source.slot_owned_elsewhere`,
+  which names the slot and the reason: another connection streams from it, another
+  source owns it, it carries no owner tag (created by hand, by another client, or by a
+  version before v0.28.5 that has not run since), or the server cannot carry owner tags
+  (Postgres 13, a standby). Fix: set a unique `logrepl.slotName` and
+  `logrepl.publicationName`. If the slot is left over and nothing uses it, drop it
+  (`SELECT pg_drop_replication_slot('<slot>')`). To take a slot over on purpose, start once
+  with `logrepl.allowSlotTakeover: true` and remove it afterwards: from then on the slot
+  carries this source's owner tag. Taking over a slot another source or client still uses
+  is data loss for that one: it loses the changes this source consumes. It can also lose
+  changes this source has not read yet: if this source ran before on a slot of this name
+  and that slot was dropped and created again, the takeover adopts the new slot, and the
+  changes the old one held that were never delivered are lost. Set it only when you accept
+  that.
+- A source with a saved position is checked by its position (see
+  [Resuming on a replication slot that was replaced](#resuming-on-a-replication-slot-that-was-replaced)).
+  Pipelines that ran before the upgrade keep running with no setting. If its slot carries
+  another connector's owner mark (`logrepl.slotName` was changed to another source's slot),
+  it refuses to start with `postgres.source.slot_owned_elsewhere`, unless
+  `logrepl.allowSlotTakeover: true`.
+- Deleting a source drops its slot only if the slot's last owner tag is its own, and
+  never terminates the connection that streams from a slot: a slot still in use after
+  10 seconds is kept. It drops the publication only if the connector created it (it
+  writes an owner tag into the publication's comment) and no logical replication slot
+  remains in the database, since any of them may stream from it. Everything kept is
+  logged as a warning, `postgres.cleanup.slot_kept` or `postgres.cleanup.publication_kept`,
+  with the reason and the statement that drops it by hand. **A kept slot retains WAL**:
+  check for these warnings after deleting a source, and drop the slot once you know
+  nothing uses it. Slots of sources deleted before they ever ran on v0.28.5, slots on
+  Postgres 13 or a standby, and publications created before v0.28.5 are always kept.
+- A kept publication is not inert: a source created later with the same
+  `logrepl.publicationName` uses it as it is. Since v0.28.5 a source refuses to start
+  when its publication exists and does not publish every configured table, or does not
+  publish INSERT, UPDATE and DELETE, with `postgres.source.publication_mismatch` (#511):
+  Postgres would stream nothing of those tables and the source would see no change,
+  with no error. A publication that publishes more tables than configured (a superset,
+  `FOR ALL TABLES`, `FOR TABLES IN SCHEMA`) is accepted, as before. Row filters and column
+  lists on a publication you created are honoured as your choice: the connector does not
+  check them, and Postgres streams only the rows and columns they select.
+
+Two residual risks of the owner tag, accepted by the maintainers for v0.28.5:
+
+- **Same connector ID in two Conduit instances.** The tag is derived from the Conduit
+  connector ID, and a pipeline provisioned from a config file has a deterministic ID
+  (`<pipeline>:<connector>`). Two Conduit instances that run the same pipeline file
+  against one database with the same slot name compute the same tag, so the second
+  instance's first start takes over the first instance's stopped slot, and either
+  instance's delete can drop it. The other instance's next restart is then refused (the
+  slot identity check, #442), so it is not silent, but changes are consumed by the wrong
+  instance. Give each instance its own `logrepl.slotName` and `logrepl.publicationName`.
+- **Forged owner tags.** The tag is a hash of the connector ID, not a secret, and it is
+  not authenticated. Any role that can call `pg_logical_emit_message` (Postgres grants it
+  to `PUBLIC`) and knows or guesses another connector's ID can write a message that names
+  that connector as the slot's owner, so that connector's delete drops the slot. The role
+  needs no `REPLICATION` attribute. Mitigation: revoke the function from `PUBLIC` and grant
+  it only to the connector's role. The signatures differ by version (checked on 13.x,
+  14.x, 16.16, 17.5 and 18.7):
+
+  ```sql
+  -- Postgres 13 to 16
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text) FROM PUBLIC;
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, bytea) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text) TO <connector role>;
+  -- Postgres 17 and later
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) FROM PUBLIC;
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, bytea, boolean) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) TO <connector role>;
+  ```
+
+  The connector writes only the `text` variant; a superuser keeps both. It logs
+  `postgres.source.slot_beacon_public` at start while `PUBLIC` can still call it. A
+  forged message can also make a slot unprovable (its delete then keeps it, and a fresh
+  start refuses it); that direction fails closed.
 
 #### Resuming after the replication slot was lost
 
@@ -259,12 +350,39 @@ copied to a standby before Postgres 17, or without `failover=true`). The connect
 does not carry on from there. It refuses to start with the error code
 `postgres.source.slot_wal_gap`, which names the slot, the position the pipeline
 stopped at and the WAL position a new slot would start at. The same applies to a
-position saved during an initial snapshot. A pipeline with no position (a fresh
-start) creates its slot as usual.
+position saved during an initial snapshot.
+
+A pipeline with no position creates its slot only on the connector's **first start**.
+Conduit saves a position only when a record is acknowledged, so a pipeline that stopped
+before its first acknowledgement (a destination that failed from the start, a crash, a
+deploy) restarts with no position, on the slot its first start created. Since v0.28.5, if
+that slot is gone, the source refuses to start with `postgres.source.start_position_lost`
+(path `logrepl.slotName`) instead of creating a new slot at the current WAL: that would
+skip everything the first run read but did not deliver and every change made while no slot
+existed, and a snapshot would not bring back rows deleted in the meantime. The source tells
+a first start from a restart by Conduit's lifecycle call: Conduit calls the connector's
+`LifecycleOnCreated` once, before a new connector's first start, and not on a restart.
+To continue, recreate the source connector (for a pipeline config file, give the connector
+a new `id`), which starts it as new and accepts that changes since the first start may be
+missing; or, if `logrepl.slotName` was changed, set it back. The refusal also covers a
+first start that failed before it created the slot (a wrong table, a publication
+mismatch), which lost nothing: the source cannot tell the two apart, so recreate the
+connector after fixing the cause. A host that opens the source without the lifecycle call
+(an embedder using the SDK directly, or a Conduit version without lifecycle events) must
+call `LifecycleOnCreated` before a new source's first `Open`, or every such start whose slot
+does not exist yet is refused.
+
+While a source streams, a slot dropped under it (dropping an active slot terminates its
+connection first) stops the read with `postgres.source.slot_lost`, and the restart is
+refused as above. A slot dropped and created again under the same name while the source
+streams stops the read with `postgres.source.slot_replaced`.
 
 To recover, first check that `logrepl.slotName` is the name the pipeline has
 always used. Then re-snapshot: stop the pipeline, delete the source connector and
-create it again so it has no position. With `snapshotMode: initial` every table is
+create it again so it has no position. If the slot is still there after the delete (a
+`postgres.cleanup.slot_kept` warning, or `logrepl.autoCleanup: false`), drop it first or
+give the new connector its own `logrepl.slotName`: a new connector does not take over a
+slot it did not create. With `snapshotMode: initial` every table is
 read again and every row is delivered again, so the destination must tolerate
 duplicates (an upsert or keyed destination does).
 
@@ -337,8 +455,9 @@ What it needs and what it costs:
   a replaced slot is refused. Treat the position store as sensitive. A beacon holds no
   row data and no configuration.
 - Hardening: `pg_logical_emit_message` lets any role that can connect write messages into
-  the WAL. Consider `REVOKE EXECUTE ON FUNCTION <signature above> FROM PUBLIC` together
-  with the `GRANT` to the connector's role; the connector logs
+  the WAL, including forged slot owner tags (see "Forged owner tags" above). Revoke both
+  variants from `PUBLIC` (the `text` and the `bytea` one, with the statements above for
+  your version) together with the `GRANT` to the connector's role; the connector logs
   `postgres.source.slot_beacon_public` at start while PUBLIC still has it.
 - **Who can read the key.** Records carry their positions, Conduit hands them to
   destinations, and its API returns the source's position (`sourceState.position`). So
@@ -433,7 +552,9 @@ slot was advanced to, and the first start after a promotion can be refused with
 `postgres.source.slot_replaced` (no data is lost; check the slot and start once with
 `logrepl.allowWALGap: true`). After a promotion, set `synchronized_standby_slots` on
 the new primary to slots that exist there: decoding a failover slot waits for every
-slot it names.
+slot it names. The connector does not create failover slots, so a `failover = true`
+slot is created by hand before the pipeline's first start, and that start needs
+`logrepl.allowSlotTakeover: true` once (see [One slot per source](#one-slot-per-source)).
 
 After a `pg_upgrade`: the new cluster can have another system identifier, and the
 migrated slot is a new slot, so the start is refused with
@@ -498,9 +619,18 @@ no position, with `snapshotMode: initial`. In a pipeline config file, editing th
 connector's settings is an update that keeps the position: remove the connector from the
 file, or give it a new `id`. Every row is delivered again, so the
 destination must tolerate duplicates (an upsert or keyed destination does). With
-`logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
-slot and publication and the new connector creates them. With `false` they stay, and the
-new connector reuses them.
+`logrepl.autoCleanup: true` (the default), deleting the connector drops the replication
+slot and publication it created, when it can prove it created them, and the new connector
+creates them. With `false`, or for a slot the delete cannot prove the connector created (it
+logs `postgres.cleanup.slot_kept`), they stay, and the new connector refuses the old slot
+with `postgres.source.slot_owned_elsewhere`: drop it first, or give the new connector its own
+`logrepl.slotName`. A publication is also kept while any logical replication slot remains
+in the database, and always when it was created before v0.28.5 (it logs
+`postgres.cleanup.publication_kept`). If the kept publication does not publish every table
+the new connector is configured with (the usual reason to re-snapshot is an added table), the
+new connector refuses to start with `postgres.source.publication_mismatch`: add the tables
+(`ALTER PUBLICATION <name> ADD TABLE <table>`), drop the publication, or give the new
+connector its own `logrepl.publicationName`.
 
 ### Table Names and `opencdc.collection`
 
@@ -1758,6 +1888,40 @@ pipelines:
           # Type: string
           # Required: no
           json.invalidUTF8: "base64"
+          # LogreplAllowPublicationFilters lets the source stream from a
+          # publication that has a row filter (`FOR TABLE t WHERE ...`) or a
+          # column list (`FOR TABLE t (a, b)`) on a configured table (Postgres
+          # 15+). Postgres then leaves out the rows the filter rejects and the
+          # columns not listed, before the source sees them and with no error,
+          # so the start is refused by default with
+          # `postgres.source.publication_filtered`. Set this only if the
+          # publication filters on purpose and the destination must not get
+          # those rows or columns (DATA LOSS otherwise: they are never
+          # delivered); every start then logs a warning naming the filtered
+          # tables.
+          # Type: bool
+          # Required: no
+          logrepl.allowPublicationFilters: "false"
+          # LogreplAllowSlotTakeover lets a source with no saved position (a new
+          # connector, or one that never saved a position) use a replication
+          # slot that already exists although it cannot prove it created that
+          # slot. Two sources on the same slot consume each other's changes, and
+          # deleting one drops the slot the other depends on, so this is refused
+          # by default with the error `postgres.source.slot_owned_elsewhere`:
+          # most often a second source on the same database that kept the
+          # default `logrepl.slotName`. Give each source its own
+          # `logrepl.slotName` and `logrepl.publicationName` instead. Set this
+          # only to take over a slot on purpose (DATA LOSS for any other source
+          # or client still using it: it loses the changes this source
+          # consumes), and remove it after the first start: from then on the
+          # slot carries this connector's owner mark. It can also lose changes
+          # this source has not read yet: if this source ran before on a slot of
+          # this name and that slot was replaced, the takeover adopts the
+          # replacement, and the changes the old slot held that were never
+          # delivered are lost. Set it only when you accept that.
+          # Type: bool
+          # Required: no
+          logrepl.allowSlotTakeover: "false"
           # LogreplAllowTruncateSkip lets the logical replication source skip a
           # TRUNCATE. OpenCDC has no truncate operation (and the Debezium mode
           # does not emit truncate events), so a TRUNCATE cannot be delivered,
@@ -1810,7 +1974,13 @@ pipelines:
           # Required: no
           logrepl.allowWALGap: "false"
           # LogreplAutoCleanup determines if the replication slot and
-          # publication should be removed when the connector is deleted.
+          # publication should be removed when the connector is deleted. Either
+          # is removed only if this connector created it (it carries this
+          # connector's owner mark, written since v0.28.5), and the publication
+          # only if no other logical replication slot remains in the database;
+          # anything else is kept and logged with `postgres.cleanup.slot_kept`
+          # or `postgres.cleanup.publication_kept`. Another backend that streams
+          # from the slot is never terminated.
           # Type: bool
           # Required: no
           logrepl.autoCleanup: "true"

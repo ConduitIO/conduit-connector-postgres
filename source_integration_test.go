@@ -62,7 +62,7 @@ func TestSource_Open(t *testing.T) {
 	is.NoErr(err)
 
 	defer func() {
-		is.NoErr(logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{
+		is.NoErr(forceCleanup(context.Background(), logrepl.CleanupConfig{
 			URL:             test.RepmgrConnString,
 			SlotName:        slotName,
 			PublicationName: publicationName,
@@ -130,14 +130,23 @@ func TestSource_Read(t *testing.T) {
 			"tables":       table,
 			"snapshotMode": "initial",
 			"cdcMode":      "logrepl",
+			// A slot of its own: the default conduitslot is shared by the
+			// whole server, and a leftover one refuses other tests' sources
+			// (#557).
+			"logrepl.slotName":        table,
+			"logrepl.publicationName": table,
 		},
 		s.Config(),
 		Connector.NewSpecification().SourceParams,
 	)
 	is.NoErr(err)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
+	})
 
 	err = s.Open(ctx, nil)
 	is.NoErr(err)
+	t.Cleanup(func() { _ = s.Teardown(context.Background()) })
 
 	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

@@ -71,18 +71,23 @@ func (d *pgDriver) BeforeTest(t *testing.T) {
 
 func (d *pgDriver) AfterTest(t *testing.T) {
 	ctx := context.Background()
-	_ = logrepl.Cleanup(ctx, logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: d.slot, PublicationName: d.pub})
+	_ = forceCleanup(ctx, logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: d.slot, PublicationName: d.pub})
 	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
 	_, _ = conn.Exec(ctx, "DROP TABLE IF EXISTS "+d.table)
 }
 
 func (d *pgDriver) SourceConfig(*testing.T) config.Config {
+	// logrepl.allowSlotTakeover: the harness runs the source with no
+	// connector ID, so a restart that saved no position cannot prove the
+	// slot is its own (#557). The ownership checks have their own tests
+	// (source_slot_owner_test.go).
 	return config.Config{
 		"url":                                test.RepmgrConnString,
 		"tables":                             d.table,
 		"cdcMode":                            "logrepl",
 		"logrepl.slotName":                   d.slot,
 		"logrepl.publicationName":            d.pub,
+		"logrepl.allowSlotTakeover":          "true",
 		"logrepl.withAvroSchema":             "false",
 		"logrepl.schemaDrift.policy":         "evolve",
 		"sdk.schema.extract.key.enabled":     "false",
