@@ -468,11 +468,15 @@ func warnEmitMessagePublic(ctx context.Context, pool *pgxpool.Pool, serverVersio
 		return
 	}
 	sig := internal.EmitMessageSignature(serverVersion)
+	bytesSig := internal.EmitMessageBytesSignature(serverVersion)
 	sdk.Logger(ctx).Warn().
 		Str("code", string(CodeSlotBeaconPublic)).
-		Msgf("every role that can connect may call %s and write logical decoding messages into the WAL. "+
-			"The connector's slot identity beacons are authenticated and cannot be forged that way, but as hardening "+
-			"run `REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC` and `GRANT EXECUTE ON FUNCTION %s TO <connector role>`", sig, sig, sig)
+		Msgf("every role that can connect may call pg_logical_emit_message and write logical decoding messages into "+
+			"the WAL. The slot identity beacons are authenticated and cannot be forged that way, but the slot owner "+
+			"tags are not: any such role that knows or guesses a Conduit connector ID can write a tag naming that "+
+			"connector as the owner of this source's slot, and deleting that connector then drops this slot with every "+
+			"change it had not delivered. Fix: `REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC; REVOKE EXECUTE ON FUNCTION %s "+
+			"FROM PUBLIC; GRANT EXECUTE ON FUNCTION %s TO <connector role>`", sig, bytesSig, sig)
 }
 
 // warnReplacedAccepted logs the accepted data loss of logrepl.allowWALGap on

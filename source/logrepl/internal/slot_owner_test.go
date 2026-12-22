@@ -17,6 +17,7 @@ package internal
 import (
 	"testing"
 
+	"github.com/conduitio/conduit-connector-postgres/test"
 	"github.com/matryer/is"
 )
 
@@ -33,4 +34,31 @@ func TestBeaconOwnerFields_StillVerify(t *testing.T) {
 	is.Equal(ownerOf(c, "slot2"), "") // a beacon of another slot names no owner of this one
 	is.Equal(ownerFields("slot", ""), "")
 	is.Equal(ownerOf([]byte(beaconContent(key, "slot", "n1", 0x100, 0x100)), "slot"), "") // before v0.28.5
+}
+
+// EmitMessagePublic reports either variant: the bytea one writes the same
+// messages, so revoking only the text one leaves owner tags forgeable.
+func TestEmitMessagePublic_EitherVariant(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url := test.CreateDatabase(ctx, t, test.RepmgrConnString)
+	pool := test.ConnectPool(ctx, t, url)
+	var version int
+	is.NoErr(pool.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version))
+
+	public, err := EmitMessagePublic(ctx, pool, version)
+	is.NoErr(err)
+	is.True(public) // the default grant
+
+	_, err = pool.Exec(ctx, "REVOKE EXECUTE ON FUNCTION "+EmitMessageSignature(version)+" FROM PUBLIC")
+	is.NoErr(err)
+	public, err = EmitMessagePublic(ctx, pool, version)
+	is.NoErr(err)
+	is.True(public) // the bytea variant is still PUBLIC's
+
+	_, err = pool.Exec(ctx, "REVOKE EXECUTE ON FUNCTION "+EmitMessageBytesSignature(version)+" FROM PUBLIC")
+	is.NoErr(err)
+	public, err = EmitMessagePublic(ctx, pool, version)
+	is.NoErr(err)
+	is.True(!public)
 }
