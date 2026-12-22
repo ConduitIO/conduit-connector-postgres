@@ -267,16 +267,13 @@ func dropSlotIfOwned(ctx context.Context, pool *pgxpool.Pool, c CleanupConfig) e
 	if err != nil {
 		return fmt.Errorf("failed to clean up replication slot %q: %w", c.SlotName, err)
 	}
-	mine := internal.OwnerTag(c.OwnerID, c.SlotName)
-	var owner string
-	switch {
-	case !server.BeaconsSupported():
+	if !server.BeaconsSupported() {
 		keepSlot(ctx, c, "this server (Postgres 13, or a standby) cannot carry the owner marks that prove which source created it")
 		return nil
-	case mine == "":
-		keepSlot(ctx, c, "this connector has no Conduit connector ID to prove it by")
-		return nil
-	default:
+	}
+	mine := internal.OwnerTag(c.OwnerID, c.SlotName)
+	var owner string
+	if mine != "" {
 		pctx, cancel := context.WithTimeout(ctx, cleanupOwnerTimeout)
 		owner, err = internal.FindSlotOwner(pctx, pool, c.SlotName, c.PublicationName)
 		cancel()
@@ -288,12 +285,18 @@ func dropSlotIfOwned(ctx context.Context, pool *pgxpool.Pool, c CleanupConfig) e
 
 	// Invariant 3 (#557): only the source that last used the slot may drop
 	// it. Another source on the same slot name would lose its slot and every
-	// change it had not delivered yet.
-	// guard: logrepl-cleanup-slot-not-owned-kept tests=^TestSlotOwner_DeleteSecondSource_KeepsFirstSlot$|^Test_Cleanup_ForeignSlot_Kept$ pkgs=./
-	if owner != mine {
+	// change it had not delivered yet. Without a connector ID there is no
+	// tag to prove it by: mine and an unmarked slot's owner are both "", so
+	// the mine == "" half is what keeps a hand-made or pre-v0.28.5 slot then.
+	// One decision, one guard (review F2 on #558).
+	// guard: logrepl-cleanup-slot-not-owned-kept tests=^TestSlotOwner_DeleteSecondSource_KeepsFirstSlot$|^Test_Cleanup_ForeignSlot_Kept$|^Test_Cleanup_NoConnectorID_UnmarkedSlot_Kept$ pkgs=./
+	if mine == "" || owner != mine {
 		reason := "it holds no owner mark of this connector: it was created by another source or client, or last used " +
 			"by a connector version before v0.28.5"
-		if owner != "" {
+		switch {
+		case mine == "":
+			reason = "this connector has no Conduit connector ID to prove it by"
+		case owner != "":
 			reason = fmt.Sprintf("its last owner mark is another Conduit source's (owner tag %s)", shortTag(owner))
 		}
 		keepSlot(ctx, c, reason)

@@ -125,6 +125,24 @@ func Test_Cleanup_ForeignSlot_Kept(t *testing.T) {
 	is.Equal(publicationCount(ctx, t, test.RepmgrConnString, table), 1)
 }
 
+// A delete that carries no connector ID (an embedder, or an older host) keeps
+// a slot created by hand or by a connector version before v0.28.5. Such a
+// slot holds no owner mark, so its owner reads as "", and with no ID this
+// connector's tag is "" as well: only the mine == "" half of the guard tells
+// them apart (review F2 on #558).
+func Test_Cleanup_NoConnectorID_UnmarkedSlot_Kept(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
+	table := test.SetupTestTable(ctx, t, conn)
+	test.CreatePublication(t, conn, table, []string{table})
+	test.CreateReplicationSlot(t, conn, table)
+
+	is.NoErr(Cleanup(ctx, CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table}))
+	is.Equal(slotCount(ctx, t, test.RepmgrConnString, table), 1)
+	is.Equal(publicationCount(ctx, t, test.RepmgrConnString, table), 1)
+}
+
 // A publication this connector did not create is kept even when no slot is
 // left that could use it (#557).
 func Test_Cleanup_ForeignPublication_Kept(t *testing.T) {
