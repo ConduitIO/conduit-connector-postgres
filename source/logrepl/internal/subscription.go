@@ -265,8 +265,37 @@ func CreateSubscription(
 	startLSN pglogrepl.LSN,
 	h Handler,
 ) (*Subscription, error) {
-	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, true)
+	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, slotCreate)
 }
+
+// ErrSlotExists is returned by CreateNewSubscription when the slot already
+// exists: someone else created it after the caller checked that it did not.
+var ErrSlotExists = errors.New("replication slot already exists")
+
+// CreateNewSubscription is CreateSubscription for a slot that must not exist
+// yet: a fresh start that found no slot (#557). A slot of that name created
+// in the meantime is someone else's, so it fails with ErrSlotExists instead
+// of taking that slot over.
+func CreateNewSubscription(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	slotName,
+	publication string,
+	tables []string,
+	startLSN pglogrepl.LSN,
+	h Handler,
+) (*Subscription, error) {
+	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, slotCreateNew)
+}
+
+// slotMode is how newSubscription gets its slot.
+type slotMode int
+
+const (
+	slotOpen      slotMode = iota // the slot must exist
+	slotCreate                    // create it, or use the one that exists
+	slotCreateNew                 // create it; one that exists is refused
+)
 
 // OpenSubscription is CreateSubscription for a slot that must already exist:
 // it never issues CREATE_REPLICATION_SLOT. Import mode uses it (#341, Nits:
@@ -282,7 +311,7 @@ func OpenSubscription(
 	startLSN pglogrepl.LSN,
 	h Handler,
 ) (*Subscription, error) {
-	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, false)
+	return newSubscription(ctx, pool, slotName, publication, tables, startLSN, h, slotOpen)
 }
 
 func newSubscription(
@@ -293,7 +322,7 @@ func newSubscription(
 	tables []string,
 	startLSN pglogrepl.LSN,
 	h Handler,
-	createSlot bool,
+	mode slotMode,
 ) (*Subscription, error) {
 	var err error
 
@@ -309,7 +338,7 @@ func newSubscription(
 	}()
 
 	var result pglogrepl.CreateReplicationSlotResult
-	if createSlot {
+	if mode != slotOpen {
 		result, err = pglogrepl.CreateReplicationSlot(
 			ctx,
 			conn.Conn().PgConn(),
@@ -324,6 +353,13 @@ func newSubscription(
 			// If creating the replication slot fails with code 42710, this means
 			// the replication slot already exists.
 			if !IsPgDuplicateErr(err) {
+				return nil, err
+			}
+			// Invariant 3 (#557): a fresh start that found no slot must not
+			// take over one created since; it is not this source's.
+			// guard: logrepl-create-new-slot-exclusive tests=^TestSlotOwner_SlotCreatedAfterCheck_Refused$ pkgs=./source/logrepl
+			if mode == slotCreateNew {
+				err = fmt.Errorf("%w: %q: %w", ErrSlotExists, slotName, err)
 				return nil, err
 			}
 			err = nil
@@ -1260,6 +1296,8 @@ func (s *Subscription) doneReplication() {
 	// talk on (startReplication released the old one), and using it
 	// panicked with a nil pointer dereference (#346).
 	if s.replicating && s.connUsable() {
+		// guard: logrepl-owner-mark-at-stop tests=^TestSlotOwner_DeleteAfterBusyStop_DropsOwnSlot$ pkgs=./
+		s.markOwner(tctx)
 		// SendStandbyCopyDone waits for the server's reply and ignores tctx,
 		// so a hung server would keep Run, the connection and the slot busy
 		// forever. A deadline on the socket bounds every step below.
@@ -1271,6 +1309,21 @@ func (s *Subscription) doneReplication() {
 	}
 
 	close(s.done)
+}
+
+// markOwner writes the owner mark (Beacons.EmitOwnerMark) while the stream
+// still holds the slot, so that the stopped slot decodes this source's owner
+// tag and a later delete can prove the slot is its own (#557). Only for a
+// stream that passed every start check (replicating). A failure is logged and
+// costs nothing but that proof: the delete then keeps the slot.
+func (s *Subscription) markOwner(ctx context.Context) {
+	if s.Beacons == nil {
+		return
+	}
+	if err := s.Beacons.EmitOwnerMark(ctx); err != nil {
+		sdk.Logger(ctx).Warn().Err(err).Str("slot", s.SlotName).
+			Msg("could not write the slot owner mark at stop; deleting this connector may keep the replication slot")
+	}
 }
 
 // sentStandbyDone signals replication done and submits the last flushed LSN.

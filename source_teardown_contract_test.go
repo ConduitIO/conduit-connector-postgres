@@ -77,7 +77,7 @@ func newTeardownContractEnv(t *testing.T) *teardownContractEnv {
 	}
 	t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE "+table) })
 	t.Cleanup(func() {
-		_ = logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{
+		_ = forceCleanup(context.Background(), logrepl.CleanupConfig{
 			URL: test.RepmgrConnString, SlotName: table, PublicationName: table,
 		})
 	})

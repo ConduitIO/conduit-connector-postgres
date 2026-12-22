@@ -1,0 +1,368 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package logrepl
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/conduitio/conduit-connector-postgres/source/cpool"
+	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
+	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Slot ownership (#557, docs/design-documents/20261222-slot-ownership.md).
+//
+// A source takes over an existing slot on a fresh start, and drops a slot or
+// a publication when it is deleted, only with proof that it is its own:
+//
+//   - the slot: the last owner tag the slot still decodes is this
+//     connector's (internal.FindSlotOwner);
+//   - the publication: its comment carries this connector's owner tag (the
+//     connector wrote it when it created the publication), and no logical
+//     slot of the database is left that could stream from it.
+//
+// A source with a saved position does not go through the fresh-start check:
+// its position is the evidence, and the slot identity (#442) proves the slot
+// is the position's.
+
+const (
+	// CodeSlotOwnedElsewhere: a fresh start (no saved position) found a slot
+	// of the configured name that this connector cannot prove it created.
+	CodeSlotOwnedElsewhere Code = "postgres.source.slot_owned_elsewhere"
+	// CodeSlotTakeoverAccepted is the warning of a fresh start that takes
+	// over such a slot because logrepl.allowSlotTakeover is set.
+	CodeSlotTakeoverAccepted Code = "postgres.source.slot_takeover_accepted"
+	// CodeCleanupSlotKept is the warning of a delete that leaves the slot in
+	// place because it cannot prove the slot is this connector's.
+	CodeCleanupSlotKept Code = "postgres.cleanup.slot_kept"
+	// CodeCleanupPublicationKept is the warning of a delete that leaves the
+	// publication in place.
+	CodeCleanupPublicationKept Code = "postgres.cleanup.publication_kept"
+)
+
+// cleanupOwnerTimeout bounds the peek a delete makes to find the slot's owner.
+const cleanupOwnerTimeout = 2 * time.Minute
+
+// publicationNamePath is the config path of the publication setting.
+const publicationNamePath = "logrepl.publicationName"
+
+// checkSlotOwnerAndIdentity runs the fresh-start ownership check (checkFreshStartSlot), then
+// the slot identity check (resolveSlotIdentity). slotExisted reports that the
+// fresh start found the slot and accepted it.
+func checkSlotOwnerAndIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (slotExisted bool, ident slotIdentityCheck, err error) {
+	if slotExisted, err = checkFreshStartSlot(ctx, pool, c, server); err != nil {
+		return false, slotIdentityCheck{}, err
+	}
+	ident, err = resolveSlotIdentity(ctx, pool, c, server)
+	return slotExisted, ident, err
+}
+
+// checkFreshStartSlot runs checkSlotOwnership for a fresh start (no saved
+// position, no import) and reports whether it accepted an existing slot. A
+// start with a saved position or an import is not checked here: its position
+// is its evidence (resolveSlotIdentity).
+func checkFreshStartSlot(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (bool, error) {
+	if c.Import != nil || hasSavedPosition(c) {
+		return false, nil
+	}
+	return checkSlotOwnership(ctx, pool, c, server)
+}
+
+// checkSlotOwnership is the fresh-start check (no saved position, no import):
+// it reports whether the slot exists, and refuses one that this connector
+// cannot prove it created, unless AllowSlotTakeover.
+//
+// Invariant 3 (#557): a slot of the same name may be another source's. Taking
+// it over consumes that source's changes, and a later delete of this source
+// would drop it.
+func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (bool, error) {
+	st, err := readSlotOnceFree(ctx, pool, c.SlotName)
+	if err != nil {
+		return false, err
+	}
+	if !st.Exists {
+		return false, nil
+	}
+	if st.Elsewhere {
+		return true, newSlotOwnedElsewhereError(c, "it is not a logical replication slot of this database (slot names are "+
+			"shared by every database of the server)")
+	}
+	if holder := st.Holder; holder != nil {
+		// Streaming cannot start on a held slot, whatever the settings say.
+		return true, newSlotOwnedElsewhereError(c, fmt.Sprintf("another connection streams from it (backend pid %d, "+
+			"application_name %q), so it is in use by another source or client", holder.PID, holder.AppName))
+	}
+
+	mine := internal.OwnerTag(c.OwnerID, c.SlotName)
+	var owner, reason string
+	switch {
+	case !server.BeaconsSupported():
+		reason = "this server (Postgres 13, or a standby) cannot carry the owner marks that would prove which source created it"
+	case mine == "":
+		reason = "the host that runs this connector passed no connector ID to prove it by (Conduit passes one to every connector it runs)"
+	default:
+		timeout := c.IdentityCheckTimeout
+		if timeout <= 0 {
+			timeout = defaultIdentityCheckTimeout
+		}
+		pctx, cancel := context.WithTimeout(ctx, timeout)
+		owner, err = internal.FindSlotOwner(pctx, pool, c.SlotName, c.PublicationName)
+		cancel()
+		switch {
+		case errors.Is(err, internal.ErrSlotActive):
+			return true, newSlotOwnedElsewhereError(c, "another connection started streaming from it during the check")
+		case err != nil:
+			return true, fmt.Errorf("failed to check who owns replication slot %q: %w", c.SlotName, err)
+		case owner == mine:
+			sdk.Logger(ctx).Info().Str("slot", c.SlotName).
+				Msg("the replication slot exists and was created by this connector (an earlier start that saved no position); using it")
+			return true, nil
+		case owner != "":
+			reason = fmt.Sprintf("its last owner mark is another Conduit source's (owner tag %s)", shortTag(owner))
+		default:
+			reason = "it holds no owner mark: it was created by another client, by hand, or by a connector " +
+				"version before v0.28.5 that has not run since"
+		}
+	}
+
+	// guard: logrepl-fresh-start-slot-not-owned-refused tests=^TestSlotOwner_TwoSourcesDefaultSlot_SecondRefused$|^TestSlotOwner_ForeignInactiveSlot_RefusedThenTakenOver$ pkgs=./
+	if !c.AllowSlotTakeover {
+		return true, newSlotOwnedElsewhereError(c, reason)
+	}
+	sdk.Logger(ctx).Warn().
+		Str("code", string(CodeSlotTakeoverAccepted)).
+		Str("slot", c.SlotName).
+		Msgf("SLOT TAKEOVER ACCEPTED (logrepl.allowSlotTakeover): replication slot %q exists and this connector cannot prove "+
+			"it created it (%s). This source now consumes it from its confirmed_flush_lsn: if another source or client uses "+
+			"it, that one loses the changes this source consumes, and its own restart is refused", c.SlotName, reason)
+	return true, nil
+}
+
+// readSlotOnceFree reads whether the slot exists and who holds it, waiting up
+// to slotInUseWait for a holder to let go: the walsender of an earlier start
+// of this source can still be on its way out.
+func readSlotOnceFree(ctx context.Context, pool *pgxpool.Pool, slot string) (internal.SlotState, error) {
+	deadline := time.Now().Add(slotInUseWait)
+	for {
+		st, err := internal.ReadSlotHolder(ctx, pool, slot)
+		if err != nil || st.Holder == nil || st.Elsewhere || time.Now().After(deadline) {
+			return st, err
+		}
+		select {
+		case <-ctx.Done():
+			return st, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func newSlotOwnedElsewhereError(c CDCConfig, reason string) *SlotError {
+	return &SlotError{
+		Code: CodeSlotOwnedElsewhere,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q already exists and this source has no saved position, so it would take the "+
+			"slot over, but it cannot prove it created the slot: %s. Two sources that use the same slot consume each other's "+
+			"changes, and deleting either one drops the slot the other depends on. The default slot name %q is the usual "+
+			"cause: a second source on the same database with the default logrepl.slotName", c.SlotName, reason, "conduitslot"),
+		Fix: fmt.Sprintf("Give this source a slot of its own: set `logrepl.slotName` to a name no other source or client uses "+
+			"(lower-case letters, digits and underscores), and `%s` to a publication name of its own, then start it again. "+
+			"If the slot is left over and nothing uses it any more, drop it (SELECT pg_drop_replication_slot('%s')) and start "+
+			"again. Only if you are certain this source should take over the slot and nothing else uses it, start once "+
+			"with `logrepl.allowSlotTakeover: true` and remove the setting afterwards", publicationNamePath, c.SlotName),
+	}
+}
+
+// CleanupConfig is what a deleted source's cleanup needs.
+type CleanupConfig struct {
+	URL             string
+	SlotName        string
+	PublicationName string
+	// OwnerID is the deleted connector's Conduit connector ID: the slot and
+	// the publication are dropped only if they carry its owner tag.
+	OwnerID string
+}
+
+// Cleanup drops the replication slot and the publication of a deleted source,
+// each only with proof that the source created it (#557):
+//
+//   - The slot is dropped only if the last owner mark it decodes is this
+//     connector's. A slot that is still streamed from after a short wait is
+//     kept: Cleanup never terminates another backend.
+//   - The publication is dropped only if its comment carries this
+//     connector's owner tag and no logical slot of the database remains,
+//     since any remaining slot may stream from it.
+//
+// Whatever is kept is logged as a warning with CodeCleanupSlotKept or
+// CodeCleanupPublicationKept, the reason, and the statement that drops it by
+// hand. Only a failure to do what it decided to do is returned as an error.
+func Cleanup(ctx context.Context, c CleanupConfig) error {
+	pool, err := cpool.New(ctx, c.URL)
+	if err != nil {
+		return fmt.Errorf("failed to connect to database: %w", err)
+	}
+	defer pool.Close()
+
+	var errs []error
+	if c.SlotName != "" {
+		if err := dropSlotIfOwned(ctx, pool, c); err != nil {
+			errs = append(errs, err)
+		}
+	} else {
+		sdk.Logger(ctx).Warn().Msg("cleanup: skipping replication slot cleanup, name is empty")
+	}
+	if c.PublicationName != "" {
+		if err := dropPublicationIfOwned(ctx, pool, c); err != nil {
+			errs = append(errs, err)
+		}
+	} else {
+		sdk.Logger(ctx).Warn().Msg("cleanup: skipping publication cleanup, name is empty")
+	}
+	return errors.Join(errs...)
+}
+
+func dropSlotIfOwned(ctx context.Context, pool *pgxpool.Pool, c CleanupConfig) error {
+	st, err := internal.ReadSlotHolder(ctx, pool, c.SlotName)
+	if err != nil {
+		return fmt.Errorf("failed to clean up replication slot %q: %w", c.SlotName, err)
+	}
+	if !st.Exists {
+		return nil
+	}
+	if st.Elsewhere {
+		keepSlot(ctx, c, "it is not a logical replication slot of this database")
+		return nil
+	}
+	if st.Holder != nil {
+		// A walsender that is going away (this source's, just stopped)
+		// releases the slot in a moment, and an active slot cannot be peeked
+		// or dropped. Nothing is terminated: the holder may be another
+		// source that streams from it.
+		var waitErr error
+		// guard: logrepl-cleanup-waits-for-inactive-slot tests=^Test_Cleanup_WaitsForOwnHolderToRelease$
+		func() { waitErr = waitSlotReleased(ctx, pool, c.SlotName, slotInactiveTimeout) }()
+		if waitErr != nil {
+			keepSlot(ctx, c, fmt.Sprintf("another connection still streams from it (%v); it is not terminated, since it "+
+				"may be another source's", waitErr))
+			return nil
+		}
+	}
+
+	server, err := internal.ReadServerInfo(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("failed to clean up replication slot %q: %w", c.SlotName, err)
+	}
+	mine := internal.OwnerTag(c.OwnerID, c.SlotName)
+	var owner string
+	switch {
+	case !server.BeaconsSupported():
+		keepSlot(ctx, c, "this server (Postgres 13, or a standby) cannot carry the owner marks that prove which source created it")
+		return nil
+	case mine == "":
+		keepSlot(ctx, c, "this connector has no Conduit connector ID to prove it by")
+		return nil
+	default:
+		pctx, cancel := context.WithTimeout(ctx, cleanupOwnerTimeout)
+		owner, err = internal.FindSlotOwner(pctx, pool, c.SlotName, c.PublicationName)
+		cancel()
+		if err != nil {
+			keepSlot(ctx, c, fmt.Sprintf("its owner could not be read: %v", err))
+			return nil
+		}
+	}
+
+	// Invariant 3 (#557): only the source that last used the slot may drop
+	// it. Another source on the same slot name would lose its slot and every
+	// change it had not delivered yet.
+	// guard: logrepl-cleanup-slot-not-owned-kept tests=^TestSlotOwner_DeleteSecondSource_KeepsFirstSlot$|^Test_Cleanup_ForeignSlot_Kept$ pkgs=./
+	if owner != mine {
+		reason := "it holds no owner mark of this connector: it was created by another source or client, or last used " +
+			"by a connector version before v0.28.5"
+		if owner != "" {
+			reason = fmt.Sprintf("its last owner mark is another Conduit source's (owner tag %s)", shortTag(owner))
+		}
+		keepSlot(ctx, c, reason)
+		return nil
+	}
+	if _, err := pool.Exec(ctx, "SELECT pg_drop_replication_slot($1)", c.SlotName); err != nil {
+		// An active slot cannot be dropped: whoever started streaming from
+		// it since the check keeps it.
+		return fmt.Errorf("failed to clean up replication slot %q: %w", c.SlotName, err)
+	}
+	sdk.Logger(ctx).Info().Str("slot", c.SlotName).Msg("cleanup: dropped the replication slot this connector created")
+	return nil
+}
+
+func keepSlot(ctx context.Context, c CleanupConfig, reason string) {
+	sdk.Logger(ctx).Warn().
+		Str("code", string(CodeCleanupSlotKept)).
+		Str("slot", c.SlotName).
+		Msgf("cleanup: replication slot %q is kept: %s. A slot nobody streams from retains WAL on the server. If no "+
+			"source or client uses it, drop it by hand: SELECT pg_drop_replication_slot('%s')", c.SlotName, reason, c.SlotName)
+}
+
+func dropPublicationIfOwned(ctx context.Context, pool *pgxpool.Pool, c CleanupConfig) error {
+	tag, exists, err := internal.PublicationOwner(ctx, pool, c.PublicationName)
+	if err != nil {
+		return fmt.Errorf("failed to clean up publication %q: %w", c.PublicationName, err)
+	}
+	if !exists {
+		return nil
+	}
+	mine := internal.PublicationOwnerTag(c.OwnerID, c.PublicationName)
+	// Invariant 3 (#557): a publication this connector did not create may be
+	// another source's or the user's.
+	// guard: logrepl-cleanup-publication-not-owned-kept tests=^Test_Cleanup_ForeignPublication_Kept$
+	if mine == "" || tag != mine {
+		keepPublication(ctx, c, "this connector did not create it (its comment carries no owner tag of this connector)")
+		return nil
+	}
+	slots, err := internal.LogicalSlots(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("failed to clean up publication %q: %w", c.PublicationName, err)
+	}
+	// Invariant 3 (#557): a slot that streams from a dropped publication
+	// stops, and on restart decodes nothing of the changes made while the
+	// publication was gone. Publications are not tied to slots, so any
+	// remaining logical slot of the database may use it.
+	// guard: logrepl-cleanup-publication-in-use-kept tests=^Test_Cleanup_PublicationWithOtherSlot_Kept$
+	if len(slots) > 0 {
+		keepPublication(ctx, c, fmt.Sprintf("logical replication slots %v remain in this database, and any of them may stream from it", slots))
+		return nil
+	}
+	if err := internal.DropPublication(ctx, pool, c.PublicationName, internal.DropPublicationOptions{IfExists: true}); err != nil {
+		return fmt.Errorf("failed to clean up publication %q: %w", c.PublicationName, err)
+	}
+	return nil
+}
+
+func keepPublication(ctx context.Context, c CleanupConfig, reason string) {
+	sdk.Logger(ctx).Warn().
+		Str("code", string(CodeCleanupPublicationKept)).
+		Str("publication", c.PublicationName).
+		Msgf("cleanup: publication %q is kept: %s. If nothing uses it, drop it by hand: DROP PUBLICATION \"%s\"",
+			c.PublicationName, reason, c.PublicationName)
+}
+
+// shortTag is what messages show of an owner tag.
+func shortTag(tag string) string {
+	if len(tag) > 8 {
+		return tag[:8]
+	}
+	return tag
+}

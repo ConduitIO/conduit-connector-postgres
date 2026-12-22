@@ -107,6 +107,10 @@ type Config struct {
 	// beacons (#508), or for a position written before v0.17.5 (#512). See
 	// CDCConfig.
 	AllowUnverifiedSlot bool
+	// OwnerID and AllowSlotTakeover decide whether a fresh start may use a
+	// slot that exists (#557). See CDCConfig.
+	OwnerID           string
+	AllowSlotTakeover bool
 	// IdentityCheckTimeout and BeaconFailureTimeout tune the slot identity
 	// (#442); zero means the default. See CDCConfig.
 	IdentityCheckTimeout time.Duration
@@ -417,6 +421,8 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		AllowWALGap:          c.conf.AllowWALGap,
 		AllowTruncateSkip:    c.conf.AllowTruncateSkip,
 		AllowUnverifiedSlot:  c.conf.AllowUnverifiedSlot,
+		OwnerID:              c.conf.OwnerID,
+		AllowSlotTakeover:    c.conf.AllowSlotTakeover,
 		IdentityCheckTimeout: c.conf.IdentityCheckTimeout,
 		BeaconFailureTimeout: c.conf.BeaconFailureTimeout,
 		JSON:                 c.conf.JSON,

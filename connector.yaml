@@ -192,8 +192,10 @@ specification:
     #### Logical Replication Configuration
 
     When the connector switches to CDC mode, it attempts to run the initial setup commands
-    to create its logical replication slot and publication. It will connect to an existing
-    slot if one with the configured name exists.
+    to create its logical replication slot and publication. A source with a saved position
+    resumes from the slot with the configured name. A new source (no saved position) uses an
+    existing slot of that name only if it created it itself; see
+    [One slot per source](#one-slot-per-source).
 
     The Postgres user specified in the connection URL must have sufficient privileges to
     run all of these setup commands, or it will fail.
@@ -222,9 +224,48 @@ specification:
               level: info
     ```
 
-    :warning: When the connector or pipeline is deleted, the connector will automatically
-    attempt to delete the replication slot and publication. This is the default behaviour
-    and can be disabled by setting `logrepl.autoCleanup` to `false`.
+    :warning: When the connector or pipeline is deleted, the connector drops the replication
+    slot and the publication it created (`logrepl.autoCleanup: true`, the default; set it to
+    `false` to keep them). It drops only what it can prove it created, see below.
+
+    #### One slot per source
+
+    Every source defaults to the slot `conduitslot` and the publication `conduitpub`. **Give
+    each source on a database its own `logrepl.slotName` and `logrepl.publicationName`.** Two
+    sources on one slot consume each other's changes, and before v0.28.5 deleting either one
+    dropped the slot the other depended on, with every change it had not delivered (#557).
+
+    Since v0.28.5 the connector fails closed instead:
+
+    - Every slot identity beacon the source writes into the WAL also carries an owner tag, a
+      hash of the Conduit connector ID and the slot name, and the source writes one more
+      when it stops. The last owner tag a slot still decodes names the source that owns it.
+      A slot created by anything else carries none.
+    - A source with no saved position that finds an existing slot of its name uses it only
+      if the slot's owner tag is its own (an earlier start that stopped before saving a
+      position). Otherwise it refuses to start with `postgres.source.slot_owned_elsewhere`,
+      which names the slot and the reason: another connection streams from it, another
+      source owns it, it carries no owner tag (created by hand, by another client, or by a
+      version before v0.28.5 that has not run since), or the server cannot carry owner tags
+      (Postgres 13, a standby). Fix: set a unique `logrepl.slotName` and
+      `logrepl.publicationName`. If the slot is left over and nothing uses it, drop it
+      (`SELECT pg_drop_replication_slot('<slot>')`). To take a slot over on purpose, start once
+      with `logrepl.allowSlotTakeover: true` and remove it afterwards: from then on the slot
+      carries this source's owner tag. Taking over a slot another source or client still uses
+      is data loss for that one: it loses the changes this source consumes.
+    - A source with a saved position is not affected: its position proves the slot (see
+      [Resuming on a replication slot that was replaced](#resuming-on-a-replication-slot-that-was-replaced)).
+      Pipelines that ran before the upgrade keep running with no setting.
+    - Deleting a source drops its slot only if the slot's last owner tag is its own, and
+      never terminates the connection that streams from a slot: a slot still in use after
+      10 seconds is kept. It drops the publication only if the connector created it (it
+      writes an owner tag into the publication's comment) and no logical replication slot
+      remains in the database, since any of them may stream from it. Everything kept is
+      logged as a warning, `postgres.cleanup.slot_kept` or `postgres.cleanup.publication_kept`,
+      with the reason and the statement that drops it by hand. **A kept slot retains WAL**:
+      check for these warnings after deleting a source, and drop the slot once you know
+      nothing uses it. Slots of sources deleted before they ever ran on v0.28.5, slots on
+      Postgres 13 or a standby, and publications created before v0.28.5 are always kept.
 
     #### Resuming after the replication slot was lost
 
@@ -243,7 +284,10 @@ specification:
 
     To recover, first check that `logrepl.slotName` is the name the pipeline has
     always used. Then re-snapshot: stop the pipeline, delete the source connector and
-    create it again so it has no position. With `snapshotMode: initial` every table is
+    create it again so it has no position. If the slot is still there after the delete (a
+    `postgres.cleanup.slot_kept` warning, or `logrepl.autoCleanup: false`), drop it first or
+    give the new connector its own `logrepl.slotName`: a new connector does not take over a
+    slot it did not create. With `snapshotMode: initial` every table is
     read again and every row is delivered again, so the destination must tolerate
     duplicates (an upsert or keyed destination does).
 
@@ -477,9 +521,12 @@ specification:
     connector's settings is an update that keeps the position: remove the connector from the
     file, or give it a new `id`. Every row is delivered again, so the
     destination must tolerate duplicates (an upsert or keyed destination does). With
-    `logrepl.autoCleanup: true` (the default), deleting the connector drops its replication
-    slot and publication and the new connector creates them. With `false` they stay, and the
-    new connector reuses them.
+    `logrepl.autoCleanup: true` (the default), deleting the connector drops the replication
+    slot and publication it created, and the new connector creates them. With `false`, or for
+    a slot the delete cannot prove the connector created (it logs `postgres.cleanup.slot_kept`),
+    they stay, and the new connector refuses the old slot with
+    `postgres.source.slot_owned_elsewhere`: drop it first, or give the new connector its own
+    `logrepl.slotName`.
 
     ### Table Names and `opencdc.collection`
 
@@ -1590,7 +1637,7 @@ specification:
     resolved (a column that does not exist). Earlier versions stored these silently
     (`1` in a boolean column became `true`, `20261012` in a date column became a
     date, `5/2` in a `bytea` column became the bytes of `2.5`).
-  version: v0.28.4
+  version: v0.28.5
   author: Meroxa, Inc.
   source:
     parameters:
@@ -1771,6 +1818,23 @@ specification:
         validations:
           - type: inclusion
             value: base64,halt
+      - name: logrepl.allowSlotTakeover
+        description: |-
+          LogreplAllowSlotTakeover lets a source with no saved position (a new
+          connector, or one that never saved a position) use a replication slot
+          that already exists although it cannot prove it created that slot. Two
+          sources on the same slot consume each other's changes, and deleting one
+          drops the slot the other depends on, so this is refused by default with
+          the error `postgres.source.slot_owned_elsewhere`: most often a second
+          source on the same database that kept the default
+          `logrepl.slotName`. Give each source its own `logrepl.slotName` and
+          `logrepl.publicationName` instead. Set this only to take over a slot on
+          purpose (DATA LOSS for any other source or client still using it: it
+          loses the changes this source consumes), and remove it after the first
+          start: from then on the slot carries this connector's owner mark.
+        type: bool
+        default: "false"
+        validations: []
       - name: logrepl.allowTruncateSkip
         description: |-
           LogreplAllowTruncateSkip lets the logical replication source skip a
@@ -1827,7 +1891,13 @@ specification:
       - name: logrepl.autoCleanup
         description: |-
           LogreplAutoCleanup determines if the replication slot and publication should be
-          removed when the connector is deleted.
+          removed when the connector is deleted. Either is removed only if this
+          connector created it (it carries this connector's owner mark, written
+          since v0.28.5), and the publication only if no other logical
+          replication slot remains in the database; anything else is kept and
+          logged with `postgres.cleanup.slot_kept` or
+          `postgres.cleanup.publication_kept`. Another backend that streams from
+          the slot is never terminated.
         type: bool
         default: "true"
         validations: []

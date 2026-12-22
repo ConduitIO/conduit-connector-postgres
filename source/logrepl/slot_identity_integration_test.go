@@ -114,7 +114,7 @@ func slotIDSetup(ctx context.Context, t *testing.T) (*pgxpool.Pool, string) {
 	requireIdentityServer(ctx, t, pool)
 	table := test.SetupTestTable(ctx, t, pool)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: pool.Config().ConnString(), SlotName: table, PublicationName: table})
 	})
 	return pool, table
 }
@@ -1343,7 +1343,7 @@ func TestSlotIdentity_StandbyLocalSlot_Refused(t *testing.T) {
 	test.SetupEmptyTestTableWithName(ctx, t, primary, table)
 	t.Cleanup(func() {
 		_, _ = standby.Exec(context.Background(), "SELECT pg_drop_replication_slot($1)", table)
-		_ = Cleanup(context.Background(), CleanupConfig{URL: pu, SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: pu, SlotName: table, PublicationName: table})
 	})
 
 	pos := slotGapRun1(ctx, t, primary, table) // run 1 on the primary

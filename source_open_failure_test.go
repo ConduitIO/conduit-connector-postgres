@@ -28,11 +28,12 @@ import (
 
 // TestSource_FailedCDCStartInOpenReleasesTheConnection: a second source opens
 // on a slot another walsender still holds (a restart after a crash while the
-// old walsender lingers). START_REPLICATION fails after the replication
-// connection was acquired. Open must report that failure and clean up what it
+// old walsender lingers). Open must report that failure and clean up what it
 // created: Source.Open never stores the iterator on failure, so nobody would
 // ever tear it down, and every retry used to leak one walsender and make
-// Teardown (pool.Close) wait for it.
+// Teardown (pool.Close) wait for it. Since #557 the start is refused before a
+// replication connection is acquired; the failure at START_REPLICATION itself
+// is TestCombinedIterator_FailedStartReleasesTheConnection.
 func TestSource_FailedCDCStartInOpenReleasesTheConnection(t *testing.T) {
 	ctx := context.Background()
 	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
@@ -42,7 +43,7 @@ func TestSource_FailedCDCStartInOpenReleasesTheConnection(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE "+table) })
 	t.Cleanup(func() {
-		_ = logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
 	})
 	walsenders := func() int {
 		var n int
@@ -74,14 +75,27 @@ func TestSource_FailedCDCStartInOpenReleasesTheConnection(t *testing.T) {
 	if n := walsenders(); n != 1 {
 		t.Fatalf("walsenders with A running = %d, want 1", n)
 	}
+	// B restarts from A's position, as a restart after a crash does. A fresh
+	// start (no position) on a held slot is refused before any connection is
+	// acquired (#557, TestSlotOwner_TwoSourcesDefaultSlot_SecondRefused).
+	if _, err := conn.Exec(ctx, "INSERT INTO "+table+" (id, name) VALUES (1, 'a')"); err != nil {
+		t.Fatal(err)
+	}
+	recs := readNThroughMiddleware(ctx, t, a, 1)
+	if err := a.Ack(ctx, recs[0].Position); err != nil {
+		t.Fatal(err)
+	}
 
 	b := newSrc()
-	err := b.Open(ctx, nil)
+	err := b.Open(ctx, recs[0].Position)
 	if err == nil {
 		t.Fatal("B.Open succeeded on a slot that is held by A")
 	}
-	if !strings.Contains(err.Error(), "logical replication did not start") {
-		t.Fatalf("B.Open error = %v, want it to say the replication did not start", err)
+	// Refused before any replication connection is acquired: the slot must be
+	// free to resume from it. A start that gets as far as START_REPLICATION
+	// and fails there is TestCombinedIterator_FailedStartReleasesTheConnection.
+	if !strings.Contains(err.Error(), "is in use by another connection") {
+		t.Fatalf("B.Open error = %v, want it to say the slot is in use", err)
 	}
 	start := time.Now()
 	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)

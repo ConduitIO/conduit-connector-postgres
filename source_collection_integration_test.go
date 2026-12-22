@@ -58,7 +58,7 @@ func openCollectionSource(ctx context.Context, t *testing.T, url, tables, slot s
 	// while this source still held it (#487).
 	t.Cleanup(func() {
 		is.NoErr(s.Teardown(context.Background()))
-		is.NoErr(logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{
+		is.NoErr(forceCleanup(context.Background(), logrepl.CleanupConfig{
 			URL: test.RepmgrConnString, SlotName: slot, PublicationName: slot,
 		}))
 	})
@@ -288,9 +288,12 @@ func TestSource_Collection_ReusedPublicationSameNameOtherSchema_Avro(t *testing.
 		is.NoErr(err)
 		return sub
 	}
-	is.Equal(subject(snap), table+"_payload")
-	is.Equal(subject(recs[0]), other+"."+table+"_payload")
-	is.Equal(subject(recs[1]), table+"_payload")
+	// The SDK prefixes the subject with the connector ID, which Conduit
+	// always passes (test.Context carries one).
+	prefix := sdk.ConnectorIDFromContext(ctx) + ":"
+	is.Equal(subject(snap), prefix+table+"_payload")
+	is.Equal(subject(recs[0]), prefix+other+"."+table+"_payload")
+	is.Equal(subject(recs[1]), prefix+table+"_payload")
 }
 
 // shortIdentifier is a unique table name short enough to take a suffix

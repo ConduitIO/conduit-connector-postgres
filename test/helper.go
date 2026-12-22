@@ -356,7 +356,10 @@ func IsPgError(is *is.I, err error, wantCode string) {
 }
 
 func Context(t *testing.T) context.Context {
-	ctx := context.Background()
+	// Conduit always runs a connector under a connector ID, and the source
+	// proves the slots it creates by it (#557): a test that stops a source
+	// before it saved a position and starts it again is the same connector.
+	ctx := WithConnectorID(context.Background(), "test:"+t.Name())
 	if testing.Short() || !testing.Verbose() {
 		return ctx
 	}

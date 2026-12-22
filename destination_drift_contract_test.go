@@ -73,7 +73,7 @@ func TestDriftMarker_SurvivesTransportAndIsRecognized(t *testing.T) {
 	is.NoErr(s.Open(ctx, nil))
 	t.Cleanup(func() {
 		_ = s.Teardown(context.Background())
-		_ = logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{
+		_ = forceCleanup(context.Background(), logrepl.CleanupConfig{
 			URL: test.RepmgrConnString, SlotName: slot, PublicationName: pub,
 		})
 	})

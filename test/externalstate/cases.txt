@@ -47,3 +47,10 @@ snapshot-restore|required|ext|go|./test/externalstate|^TestExternalState_Snapsho
 #    slot_identity_unverifiable (#508). test/unverifiable/run.sh, own compose
 #    project with the official images.
 slot-advanced-unverifiable|required|none|script|test/unverifiable/run.sh|-|-|-|-
+# 10. a slot shared by two sources under one name (the default conduitslot,
+#     #557): another source's fresh start is refused with
+#     slot_owned_elsewhere whether the owner streams or is stopped, and
+#     deleting the other source never drops the owner's slot or publication.
+#     Reused from the root package, base stack.
+slot-shared-name-refused|required|base|go|.|^TestSlotOwner_TwoSourcesDefaultSlot_SecondRefused$|1|-|-
+slot-shared-name-delete-keeps|required|base|go|.|^TestSlotOwner_DeleteSecondSource_KeepsFirstSlot$|1|-|-

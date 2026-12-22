@@ -58,7 +58,7 @@ func testCDCIteratorGate(ctx context.Context, t *testing.T, pool *pgxpool.Pool, 
 
 	t.Cleanup(func() {
 		is.NoErr(i.Teardown(ctx))
-		is.NoErr(Cleanup(ctx, CleanupConfig{
+		is.NoErr(forceCleanup(ctx, CleanupConfig{
 			URL:             pool.Config().ConnString(),
 			SlotName:        table,
 			PublicationName: table,

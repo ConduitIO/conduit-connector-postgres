@@ -28,6 +28,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/source"
 	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
+	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -105,7 +106,9 @@ func newImportFixture(t *testing.T) *importFixture {
 	t.Helper()
 	is := is.New(t)
 	logs := &lockedBuffer{}
-	ctx := zerolog.New(logs).Level(zerolog.DebugLevel).WithContext(context.Background())
+	// The connector ID Conduit runs the source under: it proves at delete
+	// that the source used the slot last (#557).
+	ctx := zerolog.New(logs).Level(zerolog.DebugLevel).WithContext(test.WithConnectorID(context.Background(), "test:"+t.Name()))
 	conn := test.ConnectSimple(ctx, t, test.RepmgrConnString)
 
 	suffix := time.Now().UnixNano() % 100000000
@@ -546,6 +549,9 @@ func TestImport_RecreatedConnectorSnapshotsSkippedRows(t *testing.T) {
 		is.NoErr(src.Teardown(context.Background()))
 	}
 
+	// The connector that used the slot last: the one a delete drops it for
+	// (#557).
+	lastCtx := f.ctx
 	for _, autoCleanup := range []bool{false, true} {
 		t.Run(fmt.Sprintf("autoCleanup=%v", autoCleanup), func(t *testing.T) {
 			is := is.New(t)
@@ -558,18 +564,35 @@ func TestImport_RecreatedConnectorSnapshotsSkippedRows(t *testing.T) {
 			deleted := baseCfg(autoCleanup)
 			deleted["snapshotMode"] = "never"
 			deleted["logrepl.import.debeziumOffset"] = setting
-			is.NoErr(Connector.NewSource().LifecycleOnDeleted(f.ctx, deleted))
+			is.NoErr(Connector.NewSource().LifecycleOnDeleted(lastCtx, deleted))
 			is.Equal(slotExists(), !autoCleanup)
+			// The publication is kept either way: the connector did not
+			// create it (Debezium's setup did), and Debezium's slot still
+			// streams from it (#557).
 			var pubExists bool
 			is.NoErr(f.conn.QueryRow(f.ctx, "SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)", f.pub).Scan(&pubExists))
-			is.Equal(pubExists, !autoCleanup)
+			is.True(pubExists)
 
-			// Creating it again: no position, snapshotMode initial, no import.
+			// Creating it again: a new connector (a new connector ID), no
+			// position, snapshotMode initial, no import.
+			ctx := test.WithConnectorID(f.ctx, fmt.Sprintf("test:%s:recreated", t.Name()))
 			src := Connector.NewSource()
-			is.NoErr(sdk.Util.ParseConfig(f.ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
-			is.NoErr(src.Open(f.ctx, nil))
+			is.NoErr(sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+			if !autoCleanup {
+				// The kept slot is the deleted connector's: the new one
+				// refuses it (#557), and the README's recovery drops it.
+				err := src.Open(ctx, nil)
+				is.Equal(logrepl.CodeOf(err), logrepl.CodeSlotOwnedElsewhere)
+				is.NoErr(src.Teardown(context.Background()))
+				_, err = f.conn.Exec(f.ctx, "SELECT pg_drop_replication_slot($1)", f.slot)
+				is.NoErr(err)
+				src = Connector.NewSource()
+				is.NoErr(sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+			}
+			is.NoErr(src.Open(ctx, nil))
+			lastCtx = ctx
 			defer func() { is.NoErr(src.Teardown(context.Background())) }()
-			ids, recs := readIDs(f.ctx, t, src, len(all))
+			ids, recs := readIDs(ctx, t, src, len(all))
 			sort.Strings(ids)
 			is.Equal(ids, all) // every row, including the skipped 1 and 2
 			for _, r := range recs {

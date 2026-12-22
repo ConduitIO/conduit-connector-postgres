@@ -379,6 +379,10 @@ type Beacons struct {
 	abandoned    atomic.Bool
 	probe        pglogrepl.LSN
 
+	// owner is the owner tag every beacon of this run carries (#557,
+	// SetOwner), "" for none. Under mu.
+	owner string
+
 	// cap is the r of the last received beacon.
 	cap atomic.Uint64
 	// lastEnd is only on the Run goroutine.
@@ -625,7 +629,9 @@ func (b *Beacons) record(start, covered pglogrepl.LSN) pendingBeacon {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	nonce := randomHex(16)
-	p := pendingBeacon{nonce: nonce, start: start, covered: covered, content: beaconContent(b.identity, b.slot, nonce, start, covered)}
+	// The owner fields go after the MAC, outside it: see ownerFields.
+	p := pendingBeacon{nonce: nonce, start: start, covered: covered,
+		content: beaconContent(b.identity, b.slot, nonce, start, covered) + ownerFields(b.slot, b.owner)}
 	b.attempts = append(b.attempts, p)
 	if len(b.attempts) > maxBeaconAttempts {
 		b.attempts = b.attempts[len(b.attempts)-maxBeaconAttempts:]

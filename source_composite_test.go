@@ -65,7 +65,7 @@ func compositeSource(ctx context.Context, t *testing.T, cfg map[string]string, t
 	}
 	t.Cleanup(func() {
 		_ = s.Teardown(context.Background())
-		_ = logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: slot, PublicationName: pub})
+		_ = forceCleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: slot, PublicationName: pub})
 	})
 	return s, s.Open(ctx, pos)
 }

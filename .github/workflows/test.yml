@@ -70,6 +70,24 @@ jobs:
       - name: Version 6 position on the v0.23.1 build
         run: make test-downgrade
 
+  # #557: a source that ran on v0.28.4 keeps its slot when another connector with
+  # the same slot name is deleted, resumes on this build with no setting, and
+  # its own delete drops the slot (docs/design-documents/20261222-slot-ownership.md).
+  upgrade-owned-slot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: v0.28.4 slot and position on this build
+        run: make test-upgrade-owned-slot
+
   # `make test` (the job above) never passes -tags conduitchaos, so it never
   # compiles internal/chaospoint's real (parking) implementation or, once
   # B0-2 lands, test/chaos itself. Without this job a rename anywhere the

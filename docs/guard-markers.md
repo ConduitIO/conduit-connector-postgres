@@ -108,3 +108,17 @@ One guard: the refusal of a slot past a position that carries no slot identity o
 (`logrepl-legacy-slot-refused` in `resolveSlotIdentity`), killed by
 `TestSlotIdentity_UpgradeFromV0173_RefusedThenAcceptedOnceThenEnforces` and
 `TestSlotIdentity_UpgradeFromV0173_AdvancedByAnotherClient_Refused`.
+
+## Slot ownership (#557)
+
+Six new guards (`docs/design-documents/20261222-slot-ownership.md`): the fresh-start refusal of a slot this connector
+cannot prove it created (`logrepl-fresh-start-slot-not-owned-refused`), the refusal of a slot created between that
+check and `CREATE_REPLICATION_SLOT` (`logrepl-create-new-slot-exclusive`, in `internal.newSubscription`), the delete
+keeping a slot whose last owner mark is not the connector's (`logrepl-cleanup-slot-not-owned-kept`), the delete keeping
+a publication without the connector's tag (`logrepl-cleanup-publication-not-owned-kept`) or while a logical slot
+remains in the database (`logrepl-cleanup-publication-in-use-kept`), and the owner mark written when a stream stops
+(`logrepl-owner-mark-at-stop`, a call statement; without it a slot acked past its last beacon is kept at delete).
+`logrepl-cleanup-waits-for-inactive-slot` stays, now killed by `Test_Cleanup_WaitsForOwnHolderToRelease`: the cleanup
+no longer terminates the holder, so without the wait a slot whose own walsender is still exiting is kept. The tests
+that need a database without other slots (`Test_Cleanup_ForeignPublication_Kept`,
+`Test_Cleanup_PublicationWithOtherSlot_Kept`) create one of their own (`test.CreateDatabase`).

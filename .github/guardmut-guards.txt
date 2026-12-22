@@ -54,13 +54,18 @@ logrepl-beacon-covers-confirmed
 logrepl-beacon-held-by-this-walsender
 logrepl-beacon-xid-first
 logrepl-checkslot-refusal
+logrepl-cleanup-publication-in-use-kept
+logrepl-cleanup-publication-not-owned-kept
+logrepl-cleanup-slot-not-owned-kept
 logrepl-cleanup-waits-for-inactive-slot
 logrepl-configured-table-ambiguous
 logrepl-covered-transaction-checked
 logrepl-covered-transient-refused
+logrepl-create-new-slot-exclusive
 logrepl-dbz-combined-no-snapshot
 logrepl-dbz-logical-message-refused
 logrepl-delete-null-key-refused
+logrepl-fresh-start-slot-not-owned-refused
 logrepl-gap-accepted-warning
 logrepl-idle-advance-beacon-cap
 logrepl-idle-cap-held
@@ -73,6 +78,7 @@ logrepl-json-raw-named
 logrepl-legacy-slot-refused
 logrepl-message-hook-error
 logrepl-newcdc-stops-handler
+logrepl-owner-mark-at-stop
 logrepl-publication-skips-truncate-refused
 logrepl-slot-invalidated-refused
 logrepl-teardown-releases-flush

@@ -73,6 +73,7 @@ func TestCombinedIterator_New(t *testing.T) {
 			TableKeys:       map[string]string{table: "id"},
 			PublicationName: table,
 			SlotName:        table,
+			OwnerID:         "test-connector", // the same connector across restarts (#557)
 			WithSnapshot:    true,
 		})
 		is.NoErr(err)
@@ -82,9 +83,10 @@ func TestCombinedIterator_New(t *testing.T) {
 		is.Equal(i.activeIterator, i.snapshotIterator)
 
 		is.NoErr(i.Teardown(ctx))
-		is.NoErr(Cleanup(context.Background(), CleanupConfig{
+		is.NoErr(forceCleanup(context.Background(), CleanupConfig{
 			URL:             pool.Config().ConnString(),
 			SlotName:        table,
+			OwnerID:         "test-connector", // the same connector across restarts (#557)
 			PublicationName: table,
 		}))
 	})
@@ -98,6 +100,7 @@ func TestCombinedIterator_New(t *testing.T) {
 			TableKeys:       map[string]string{table: "id"},
 			PublicationName: table,
 			SlotName:        table,
+			OwnerID:         "test-connector", // the same connector across restarts (#557)
 			WithSnapshot:    false,
 		})
 		is.NoErr(err)
@@ -107,9 +110,10 @@ func TestCombinedIterator_New(t *testing.T) {
 		is.Equal(i.snapshotIterator, nil)
 
 		is.NoErr(i.Teardown(ctx))
-		is.NoErr(Cleanup(context.Background(), CleanupConfig{
+		is.NoErr(forceCleanup(context.Background(), CleanupConfig{
 			URL:             pool.Config().ConnString(),
 			SlotName:        table,
+			OwnerID:         "test-connector", // the same connector across restarts (#557)
 			PublicationName: table,
 		}))
 	})
@@ -129,6 +133,7 @@ func TestCombinedIterator_New(t *testing.T) {
 			TableKeys:           map[string]string{table: "id"},
 			PublicationName:     table,
 			SlotName:            table,
+			OwnerID:             "test-connector", // the same connector across restarts (#557)
 			WithSnapshot:        true,
 			AllowUnverifiedSlot: true,
 		})
@@ -139,9 +144,10 @@ func TestCombinedIterator_New(t *testing.T) {
 		is.Equal(i.snapshotIterator, nil)
 
 		is.NoErr(i.Teardown(ctx))
-		is.NoErr(Cleanup(context.Background(), CleanupConfig{
+		is.NoErr(forceCleanup(context.Background(), CleanupConfig{
 			URL:             pool.Config().ConnString(),
 			SlotName:        table,
+			OwnerID:         "test-connector", // the same connector across restarts (#557)
 			PublicationName: table,
 		}))
 	})
@@ -162,6 +168,7 @@ func TestCombinedIterator_NextN(t *testing.T) {
 		TableKeys:       map[string]string{table: "id"},
 		PublicationName: table,
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		WithSnapshot:    true,
 	})
 	is.NoErr(err)
@@ -276,6 +283,7 @@ func TestCombinedIterator_NextN(t *testing.T) {
 			TableKeys:       map[string]string{table: "id"},
 			PublicationName: table,
 			SlotName:        table,
+			OwnerID:         "test-connector", // the same connector across restarts (#557)
 			WithSnapshot:    false,
 		})
 		is.NoErr(err)
@@ -348,6 +356,7 @@ func TestCombinedIterator_NextN(t *testing.T) {
 			TableKeys:       map[string]string{table: "id"},
 			PublicationName: table,
 			SlotName:        table,
+			OwnerID:         "test-connector", // the same connector across restarts (#557)
 			WithSnapshot:    true,
 		})
 		is.NoErr(err)
@@ -362,9 +371,10 @@ func TestCombinedIterator_NextN(t *testing.T) {
 		is.NoErr(i.Teardown(ctx))
 	})
 
-	is.NoErr(Cleanup(context.Background(), CleanupConfig{
+	is.NoErr(forceCleanup(context.Background(), CleanupConfig{
 		URL:             pool.Config().ConnString(),
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		PublicationName: table,
 	}))
 }
@@ -518,6 +528,7 @@ func TestCombinedIterator_ResumeMidSnapshot_ResumedTag(t *testing.T) {
 		TableKeys:       map[string]string{table: "id"},
 		PublicationName: table,
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		WithSnapshot:    true,
 		BatchSize:       2,
 		// 2-row snapshot pages: the page size is snapshot.fetchSize, not
@@ -565,6 +576,7 @@ func TestCombinedIterator_ResumeMidSnapshot_ResumedTag(t *testing.T) {
 		TableKeys:       map[string]string{table: "id"},
 		PublicationName: table,
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		WithSnapshot:    true,
 		BatchSize:       4,
 	})
@@ -598,9 +610,10 @@ drain:
 	}
 
 	is.NoErr(i2.Teardown(ctx))
-	is.NoErr(Cleanup(context.Background(), CleanupConfig{
+	is.NoErr(forceCleanup(context.Background(), CleanupConfig{
 		URL:             pool.Config().ConnString(),
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		PublicationName: table,
 	}))
 }
@@ -634,6 +647,7 @@ func TestCombinedIterator_ResumeAtSwitchoverBoundary(t *testing.T) {
 		TableKeys:       map[string]string{table: "id"},
 		PublicationName: table,
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		WithSnapshot:    true,
 		BatchSize:       2,
 	})
@@ -675,6 +689,7 @@ func TestCombinedIterator_ResumeAtSwitchoverBoundary(t *testing.T) {
 		TableKeys:       map[string]string{table: "id"},
 		PublicationName: table,
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		WithSnapshot:    true,
 		BatchSize:       2,
 	})
@@ -697,9 +712,10 @@ func TestCombinedIterator_ResumeAtSwitchoverBoundary(t *testing.T) {
 	is.True(cdcCount >= 1) // the post-crash row arrived via CDC (no gap)
 
 	is.NoErr(i2.Teardown(ctx))
-	is.NoErr(Cleanup(context.Background(), CleanupConfig{
+	is.NoErr(forceCleanup(context.Background(), CleanupConfig{
 		URL:             pool.Config().ConnString(),
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		PublicationName: table,
 	}))
 }
@@ -716,7 +732,7 @@ func TestCombinedIterator_TeardownRacesHandoff(t *testing.T) {
 	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 	table := test.SetupTestTable(ctx, t, pool)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
 	})
 
 	it, err := NewCombinedIterator(ctx, pool, Config{
@@ -725,6 +741,7 @@ func TestCombinedIterator_TeardownRacesHandoff(t *testing.T) {
 		TableKeys:       map[string]string{table: "id"},
 		PublicationName: table,
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		WithSnapshot:    true,
 	})
 	if err != nil {
@@ -780,7 +797,7 @@ func TestCombinedIterator_New_SnapshotInitFailureReleasesTheCDCIterator(t *testi
 	pool := test.ConnectPool(ctx, t, test.RepmgrConnString)
 	table := test.SetupTestTable(ctx, t, pool)
 	t.Cleanup(func() {
-		_ = Cleanup(context.Background(), CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
 	})
 
 	before := pool.Stat().AcquiredConns()
@@ -790,6 +807,7 @@ func TestCombinedIterator_New_SnapshotInitFailureReleasesTheCDCIterator(t *testi
 		TableKeys:       map[string]string{table: "no_such_column"},
 		PublicationName: table,
 		SlotName:        table,
+		OwnerID:         "test-connector", // the same connector across restarts (#557)
 		WithSnapshot:    true,
 	})
 	if err == nil {

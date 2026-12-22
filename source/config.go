@@ -88,7 +88,13 @@ type Config struct {
 	LogreplSlotName string `json:"logrepl.slotName" validate:"regex=^[a-z0-9_]+$" default:"conduitslot"`
 
 	// LogreplAutoCleanup determines if the replication slot and publication should be
-	// removed when the connector is deleted.
+	// removed when the connector is deleted. Either is removed only if this
+	// connector created it (it carries this connector's owner mark, written
+	// since v0.28.5), and the publication only if no other logical
+	// replication slot remains in the database; anything else is kept and
+	// logged with `postgres.cleanup.slot_kept` or
+	// `postgres.cleanup.publication_kept`. Another backend that streams from
+	// the slot is never terminated.
 	LogreplAutoCleanup bool `json:"logrepl.autoCleanup" default:"true"`
 
 	// LogreplAllowWALGap lets the connector resume from a saved position when
@@ -134,6 +140,20 @@ type Config struct {
 	// upgrading from a version that accepted such slots, or to resume from a
 	// snapshot position, and remove it after the first change was delivered.
 	LogreplAllowUnverifiedSlot bool `json:"logrepl.allowUnverifiedSlot" default:"false"`
+
+	// LogreplAllowSlotTakeover lets a source with no saved position (a new
+	// connector, or one that never saved a position) use a replication slot
+	// that already exists although it cannot prove it created that slot. Two
+	// sources on the same slot consume each other's changes, and deleting one
+	// drops the slot the other depends on, so this is refused by default with
+	// the error `postgres.source.slot_owned_elsewhere`: most often a second
+	// source on the same database that kept the default
+	// `logrepl.slotName`. Give each source its own `logrepl.slotName` and
+	// `logrepl.publicationName` instead. Set this only to take over a slot on
+	// purpose (DATA LOSS for any other source or client still using it: it
+	// loses the changes this source consumes), and remove it after the first
+	// start: from then on the slot carries this connector's owner mark.
+	LogreplAllowSlotTakeover bool `json:"logrepl.allowSlotTakeover" default:"false"`
 
 	// LogreplSlotIdentityCheckTimeout bounds the replication slot identity
 	// check at start (#442), which reads the slot without consuming it to

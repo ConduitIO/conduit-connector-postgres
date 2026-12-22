@@ -198,6 +198,9 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 		fallthrough
 	case source.CDCModeLogrepl:
 		cfg := s.logreplConfig(pos, imp)
+		// The connector ID is what proves later that this connector
+		// created its slot and publication (#557).
+		cfg.OwnerID = sdk.ConnectorIDFromContext(ctx)
 		cfg.SchemaDriftPolicy = driftPolicy
 		cfg.Debezium = dbz
 		i, err := logrepl.NewCombinedIterator(ctx, s.pool, cfg)
@@ -233,6 +236,7 @@ func (s *Source) logreplConfig(pos opencdc.Position, imp *dbzoffset.Import) logr
 		AllowWALGap:          s.config.LogreplAllowWALGap,
 		AllowTruncateSkip:    s.config.LogreplAllowTruncateSkip,
 		AllowUnverifiedSlot:  s.config.LogreplAllowUnverifiedSlot,
+		AllowSlotTakeover:    s.config.LogreplAllowSlotTakeover,
 		IdentityCheckTimeout: s.config.LogreplSlotIdentityCheckTimeout,
 		BeaconFailureTimeout: s.config.LogreplSlotIdentityBeaconFailureTimeout,
 		Import:               imp,
@@ -372,6 +376,9 @@ func (s *Source) LifecycleOnDeleted(ctx context.Context, cfg config.Config) erro
 			URL:             oldConfig.URL,
 			SlotName:        oldConfig.LogreplSlotName,
 			PublicationName: oldConfig.LogreplPublicationName,
+			// Invariant 3 (#557): only what this connector created is
+			// dropped.
+			OwnerID: sdk.ConnectorIDFromContext(ctx),
 		})
 	default:
 		sdk.Logger(ctx).Warn().Msgf("cannot handle CDC mode %q", oldConfig.CDCMode)

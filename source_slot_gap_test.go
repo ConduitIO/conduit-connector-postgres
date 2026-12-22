@@ -39,7 +39,7 @@ func TestSource_Open_SlotMissingWithPosition(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP TABLE "+table) })
 	t.Cleanup(func() {
-		_ = logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
+		_ = forceCleanup(context.Background(), logrepl.CleanupConfig{URL: test.RepmgrConnString, SlotName: table, PublicationName: table})
 	})
 	slots := func() int {
 		var n int

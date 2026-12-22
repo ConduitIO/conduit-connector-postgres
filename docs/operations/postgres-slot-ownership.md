@@ -1,0 +1,74 @@
+# Runbook: `postgres.source.slot_owned_elsewhere` and `postgres.cleanup.slot_kept`
+
+From v0.28.5 the Postgres source never takes over or drops a replication slot or a publication unless it can prove it
+created it (#557). Proof means an owner tag that the source writes into the WAL, with the Conduit connector ID hashed
+into it. The design is in `docs/design-documents/20261222-slot-ownership.md`. This page covers the four codes this adds.
+
+## `postgres.source.slot_owned_elsewhere`
+
+### Symptom
+
+A source with no saved position (a new connector, or one that never saved a position) fails to start. The error names
+the slot and gives the reason.
+
+### Diagnosis
+
+1. List the slot: `SELECT slot_name, database, active, active_pid, confirmed_flush_lsn FROM pg_replication_slots WHERE
+   slot_name = '<slot>';`
+2. Find out who else uses the name. If `active`, look up `active_pid` in `pg_stat_activity` (`application_name`,
+   `client_addr`). If inactive, check the other pipelines on this database for the same `logrepl.slotName`. The default
+   `conduitslot` is the usual cause.
+3. Match the reason in the error:
+   - **"another connection streams from it"**: another source or client holds the slot right now.
+   - **"its last owner mark is another Conduit source's"**: another connector used the slot last.
+   - **"it holds no owner mark"**: one of these created the slot: a person by hand, another client, or a connector
+     version before v0.28.5 that has not run since the upgrade. A connector that was deleted and created again to
+     re-snapshot, with the old slot kept, also lands here.
+   - **"not a logical replication slot of this database"**: the name is taken in another database (slot names are
+     shared by the whole server).
+   - **"this server ... cannot carry the owner marks"**: Postgres 13 or a standby.
+   - **"no connector ID"**: the host passed no connector ID (Conduit always passes one).
+
+### Remediation
+
+- **Two sources on one name:** give this source its own `logrepl.slotName` and `logrepl.publicationName`, then start
+  it again. Do not take the other source's slot.
+- **A slot left over that nothing uses:** drop it with `SELECT pg_drop_replication_slot('<slot>');` and start again.
+- **You want this source to take the slot over** (for example a hand-made slot, or a re-snapshot that should reuse the
+  old slot): start once with `logrepl.allowSlotTakeover: true`, then remove the setting. The start logs
+  `postgres.source.slot_takeover_accepted`. If another source or client still uses the slot, that one loses the
+  changes this source consumes.
+
+## `postgres.cleanup.slot_kept` and `postgres.cleanup.publication_kept`
+
+### Symptom
+
+A deleted source logs one of these warnings. The delete itself succeeds. **A kept slot retains WAL on the server**
+until someone drops it, so watch disk usage (`pg_replication_slots.wal_status`, `pg_wal` size).
+
+### Diagnosis
+
+The warning gives the reason and the statement that drops the object.
+
+- **Slot kept, "another connection still streams from it"**: another source or client is using the slot. Leave it.
+- **Slot kept, "its last owner mark is another Conduit source's"**: another source took the slot over (or uses the
+  same name). Leave it.
+- **Slot kept, "it holds no owner mark of this connector"**: one of these applies:
+  - the connector never ran on v0.28.5 or later;
+  - it crashed instead of stopping cleanly after acknowledging records;
+  - another client created the slot.
+- **Slot kept on Postgres 13 or a standby**: these servers can never prove ownership, so every slot is kept.
+- **Publication kept**: either the connector did not create it (publications created before v0.28.5 carry no tag), or
+  a logical replication slot remains in the database that may stream from it.
+
+### Remediation
+
+Check that no pipeline or client uses the slot: no other `logrepl.slotName` with that name, and
+`pg_replication_slots.active` is false. Then run the statement from the warning:
+
+```sql
+SELECT pg_drop_replication_slot('<slot>');
+DROP PUBLICATION "<publication>";
+```
+
+A publication retains nothing. Dropping one that a running source still uses stops that source.

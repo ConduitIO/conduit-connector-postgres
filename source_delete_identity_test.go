@@ -171,7 +171,7 @@ func TestSource_DeleteAndKeyChange_ReplicaIdentity(t *testing.T) {
 				is.NoErr(err)
 				t.Cleanup(func() {
 					is.NoErr(s.Teardown(context.Background()))
-					_ = logrepl.Cleanup(context.Background(), logrepl.CleanupConfig{
+					_ = forceCleanup(context.Background(), logrepl.CleanupConfig{
 						URL: test.RepmgrConnString, SlotName: slot, PublicationName: pub,
 					})
 				})

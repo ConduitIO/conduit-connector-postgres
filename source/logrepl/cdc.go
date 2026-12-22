@@ -90,6 +90,15 @@ type CDCConfig struct {
 	// v0.17.5, which has no identity (#512), refused otherwise with
 	// CodeSlotIdentityUnverified.
 	AllowUnverifiedSlot bool
+	// OwnerID is the Conduit connector ID (#557). The connector's beacons
+	// carry an owner tag derived from it, which proves later that this
+	// connector created the slot; it also tags a publication the connector
+	// creates. Empty: nothing is tagged, and nothing can be proven.
+	OwnerID string
+	// AllowSlotTakeover lets a fresh start use an existing slot that this
+	// connector cannot prove it created, with a warning; refused otherwise
+	// with CodeSlotOwnedElsewhere (#557).
+	AllowSlotTakeover bool
 	// IdentityCheckTimeout bounds the slot identity check's peek (#442);
 	// zero means defaultIdentityCheckTimeout.
 	IdentityCheckTimeout time.Duration
@@ -183,7 +192,10 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 		return nil, err
 	}
 
-	ident, err := resolveSlotIdentity(ctx, pool, c, server)
+	// Invariant 3 (#557): a fresh start uses an existing slot only if this
+	// connector created it (or logrepl.allowSlotTakeover). A saved position
+	// is its own evidence, checked by resolveSlotIdentity.
+	slotExisted, ident, err := checkSlotOwnerAndIdentity(ctx, pool, c, server)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +230,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 		}
 	}()
 
-	newSub := subscriptionOpener(c)
+	newSub := subscriptionOpener(c, slotExisted)
 	sub, err := newSub(
 		ctx,
 		pool,
@@ -308,9 +320,15 @@ func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler, s
 
 // subscriptionOpener picks how NewCDCIterator gets its subscription: creating
 // the slot only for a fresh start (or the explicit allowWALGap opt-in).
-func subscriptionOpener(c CDCConfig) func(context.Context, *pgxpool.Pool, string, string, []string, pglogrepl.LSN, internal.Handler) (*internal.Subscription, error) {
+// slotExisted is checkSlotOwnership's answer for a fresh start: it found the
+// slot and accepted it.
+func subscriptionOpener(c CDCConfig, slotExisted bool) func(context.Context, *pgxpool.Pool, string, string, []string, pglogrepl.LSN, internal.Handler) (*internal.Subscription, error) {
 	newSub := internal.CreateSubscription
 	switch {
+	case c.Import == nil && !hasSavedPosition(c) && !slotExisted:
+		// Invariant 3 (#557): the fresh start found no slot, so one that
+		// appears before the create is someone else's and is refused.
+		newSub = internal.CreateNewSubscription
 	case c.Import != nil:
 		// Import mode never creates the slot: a slot created now would start
 		// at the current WAL and miss everything since Debezium's offset.
@@ -351,6 +369,11 @@ func warnIfSlotCreatedForSavedPosition(ctx context.Context, c CDCConfig, sub *in
 // subscriptionError maps the error of opening or creating the subscription
 // to the coded error the operator acts on.
 func subscriptionError(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, err error) error {
+	if errors.Is(err, internal.ErrSlotExists) {
+		// Invariant 3 (#557): the fresh start found no slot, and one
+		// appeared before CREATE_REPLICATION_SLOT.
+		return newSlotOwnedElsewhereError(c, "another source or client created it after this start checked that it did not exist")
+	}
 	if !errors.Is(err, internal.ErrMissingSlot) {
 		return fmt.Errorf("failed to initialize subscription: %w", err)
 	}
@@ -475,6 +498,8 @@ func armSlotIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, sub *
 	}
 	if server.BeaconsSupported() && ident.identity != "" {
 		sub.Beacons = internal.NewBeacons(pool, c.SlotName, ident.identity)
+		// Every beacon names this connector as the slot's owner (#557).
+		sub.Beacons.SetOwner(internal.OwnerTag(c.OwnerID, c.SlotName))
 		sub.Beacons.SetPreStreamLimit(limit)
 		sub.Beacons.SetFailureTimeout(c.BeaconFailureTimeout)
 		warnEmitMessagePublic(ctx, pool, server.Version)
@@ -1141,7 +1166,9 @@ func createPublicationIfMissing(ctx context.Context, pool *pgxpool.Pool, c CDCCo
 		ctx,
 		pool,
 		c.PublicationName,
-		internal.CreatePublicationOptions{Tables: c.Tables},
+		// The owner tag in its comment lets a delete of this connector
+		// prove it created the publication (#557).
+		internal.CreatePublicationOptions{Tables: c.Tables, OwnerTag: internal.PublicationOwnerTag(c.OwnerID, c.PublicationName)},
 	)
 	if err == nil {
 		return nil
