@@ -82,6 +82,7 @@ logrepl-owner-mark-at-stop
 logrepl-publication-coverage-refused
 logrepl-publication-skips-operation-refused
 logrepl-publication-skips-truncate-refused
+logrepl-resume-foreign-slot-refused
 logrepl-slot-invalidated-refused
 logrepl-teardown-releases-flush
 logrepl-transient-check-refused

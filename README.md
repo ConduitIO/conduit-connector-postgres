@@ -274,9 +274,12 @@ Since v0.28.5 the connector fails closed instead:
   with `logrepl.allowSlotTakeover: true` and remove it afterwards: from then on the slot
   carries this source's owner tag. Taking over a slot another source or client still uses
   is data loss for that one: it loses the changes this source consumes.
-- A source with a saved position is not affected: its position proves the slot (see
+- A source with a saved position is checked by its position (see
   [Resuming on a replication slot that was replaced](#resuming-on-a-replication-slot-that-was-replaced)).
-  Pipelines that ran before the upgrade keep running with no setting.
+  Pipelines that ran before the upgrade keep running with no setting. If its slot carries
+  another connector's owner mark (`logrepl.slotName` was changed to another source's slot),
+  it refuses to start with `postgres.source.slot_owned_elsewhere`, unless
+  `logrepl.allowSlotTakeover: true`.
 - Deleting a source drops its slot only if the slot's last owner tag is its own, and
   never terminates the connection that streams from a slot: a slot still in use after
   10 seconds is kept. It drops the publication only if the connector created it (it

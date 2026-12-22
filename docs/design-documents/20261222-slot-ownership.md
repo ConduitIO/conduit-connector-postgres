@@ -37,10 +37,20 @@ This change makes ownership explicit and fails closed (Tier 1, invariant 3):
    logical slot remains in the database. Anything kept is logged with
    `postgres.cleanup.slot_kept` or `postgres.cleanup.publication_kept`, the reason, and the
    statement that drops it by hand. The delete itself succeeds.
-4. **Saved positions are unchanged.** A source with a saved position does not go through
-   the fresh-start check: its position is the evidence, and the slot identity check (#442)
-   already proves the slot is the position's. An upgraded pipeline on `conduitslot` keeps
-   running with no opt-in.
+4. **Saved positions.** A source with a saved position does not go through the fresh-start
+   check: its position is the evidence, and the slot identity check (#442) proves the slot
+   is the position's when it decodes the position's beacon. The identity check also accepts
+   a slot that has not moved past the position (covered), which another source's slot can
+   be after `logrepl.slotName` was changed to its name (review F3 on #558). So a resume on
+   a slot the identity check did not prove by beacon reads the slot's owner marks
+   (`checkResumeOwner`, `internal.ResumeOwner`) and refuses a slot whose owner is another
+   connector's, unless `logrepl.allowSlotTakeover`. A slot with no owner mark (last used
+   before v0.28.5) is accepted, so an upgraded pipeline on `conduitslot` keeps running with
+   no opt-in. The read stops as soon as the first owner mark after `confirmed_flush_lsn` is
+   this connector's, which for its own slot is the mark written when it last stopped;
+   otherwise it reads to the end of the WAL in rounds, like the identity check, and the last
+   mark decides. A read that fails or times out refuses the start
+   (`postgres.source.slot_identity_check_failed`).
 5. **Defaults are unchanged.** See "Alternatives", D.
 
 Roadmap: Phase 0 data-integrity floor (invariant 3). Lands as v0.28.5.

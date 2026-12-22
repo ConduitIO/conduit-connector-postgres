@@ -70,7 +70,73 @@ func checkSlotOwnerAndIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCCon
 		return false, slotIdentityCheck{}, err
 	}
 	ident, err = resolveSlotIdentity(ctx, pool, c, server)
-	return slotExisted, ident, err
+	if err != nil {
+		return slotExisted, ident, err
+	}
+	return slotExisted, ident, checkResumeOwner(ctx, pool, c, server, ident)
+}
+
+// checkResumeOwner refuses a start with a saved position on a slot whose
+// owner marks name another connector (review F3 on #558), unless
+// AllowSlotTakeover. The identity check proves a slot is the position's only
+// when it decodes the position's beacon; it also accepts a slot that has not
+// moved past the position (identityCovered), which another source's slot
+// can be after logrepl.slotName was changed to its name. A slot with no owner
+// tag (last used before v0.28.5) is accepted: an upgrade resumes with no
+// setting.
+func checkResumeOwner(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo, ident slotIdentityCheck) error {
+	if c.Import != nil || !hasSavedPosition(c) || !server.BeaconsSupported() {
+		return nil
+	}
+	switch ident.outcome {
+	case identityBeacon, identityNotChecked:
+		// The position's own beacon proves the slot, or there is no slot.
+		return nil
+	}
+	timeout := c.IdentityCheckTimeout
+	if timeout <= 0 {
+		timeout = defaultIdentityCheckTimeout
+	}
+	mine := internal.OwnerTag(c.OwnerID, c.SlotName)
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	owner, err := internal.ResumeOwner(pctx, pool, c.SlotName, c.PublicationName, mine)
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		// Fail closed: the check did not run.
+		return newSlotIdentityCheckFailedError(c.SlotName, "the owner", timeout, err)
+	}
+	// Invariant 3 (#557): a saved position does not make another source's
+	// slot this one's. Streaming from it consumes that source's changes.
+	// guard: logrepl-resume-foreign-slot-refused tests=^TestSlotOwner_ResumeOnOtherSourcesSlot_Refused$ pkgs=./
+	if owner != "" && owner != mine {
+		reason := fmt.Sprintf("its last owner mark is another Conduit source's (owner tag %s)", shortTag(owner))
+		if !c.AllowSlotTakeover {
+			return newSlotOwnedByOtherOnResumeError(c, reason)
+		}
+		sdk.Logger(ctx).Warn().
+			Str("code", string(CodeSlotTakeoverAccepted)).
+			Str("slot", c.SlotName).
+			Msgf("SLOT TAKEOVER ACCEPTED (logrepl.allowSlotTakeover): replication slot %q is not this source's (%s), "+
+				"and this source resumes from its saved position on it. The source that used it loses the changes "+
+				"this source consumes, and its own restart is refused", c.SlotName, reason)
+	}
+	return nil
+}
+
+func newSlotOwnedByOtherOnResumeError(c CDCConfig, reason string) *SlotError {
+	return &SlotError{
+		Code: CodeSlotOwnedElsewhere,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q belongs to another source: %s. This source has a saved position and "+
+			"would stream from it, consuming the other source's changes. The usual cause is logrepl.slotName changed to "+
+			"the name of another source's slot", c.SlotName, reason),
+		Fix: "Set `logrepl.slotName` back to this source's own slot. Only if you are certain this source should take " +
+			"the slot over and nothing else uses it, start once with `logrepl.allowSlotTakeover: true` and remove the " +
+			"setting afterwards",
+	}
 }
 
 // checkFreshStartSlot runs checkSlotOwnership for a fresh start (no saved

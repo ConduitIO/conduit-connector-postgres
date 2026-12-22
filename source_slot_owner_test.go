@@ -299,3 +299,60 @@ func TestSlotOwner_DeleteAfterBusyStop_DropsOwnSlot(t *testing.T) {
 	a.remove(ctx, t)
 	is.True(!slotExists(ctx, t, conn, "conduitslot"))
 }
+
+// A source with a saved position whose logrepl.slotName is changed to another
+// source's slot is refused, even though the slot has not moved past its
+// position (the identity check alone accepts that slot, review F3 on #558).
+// logrepl.allowSlotTakeover still overrides it.
+func TestSlotOwner_ResumeOnOtherSourcesSlot_Refused(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn, table := slotOwnerSetup(ctx, t)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), logrepl.CleanupConfig{URL: url, SlotName: "conduitslot_b"})
+	})
+
+	// B's slot is created first and B streams from it, so its confirmed
+	// position is behind anything A acks later.
+	b := newSlotOwnerSource(url, table, "pipeline-b:pg", "logrepl.slotName", "conduitslot_b")
+	is.NoErr(b.open(ctx, t))
+	insertRow(ctx, t, conn, table, 1)
+	_ = readNThroughMiddleware(b.ctx(ctx), t, b.src, 1) // streaming; not acked
+	b.teardown(ctx, t)
+
+	a := newSlotOwnerSource(url, table, "pipeline-a:pg")
+	is.NoErr(a.open(ctx, t))
+	insertRow(ctx, t, conn, table, 2)
+	is.Equal(a.readOne(ctx, t), int64(2))
+	a.teardown(ctx, t)
+
+	a.cfg["logrepl.slotName"] = "conduitslot_b"
+	err := a.open(ctx, t)
+	a.teardown(ctx, t)
+	is.True(err != nil) // before: A resumed on B's slot and consumed B's changes
+	is.Equal(logrepl.CodeOf(err), logrepl.CodeSlotOwnedElsewhere)
+
+	a.cfg["logrepl.allowSlotTakeover"] = "true"
+	is.NoErr(a.open(ctx, t))
+	a.teardown(ctx, t)
+}
+
+// A source resumes on its own slot after a busy stop and after an idle one,
+// with no setting: the owner marks it reads are its own.
+func TestSlotOwner_ResumeOnOwnSlot_Accepted(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn, table := slotOwnerSetup(ctx, t)
+
+	a := newSlotOwnerSource(url, table, "pipeline-a:pg")
+	is.NoErr(a.open(ctx, t))
+	t.Cleanup(func() { a.teardown(context.Background(), t) })
+	for i := 1; i <= 3; i++ {
+		insertRow(ctx, t, conn, table, i)
+		is.Equal(a.readOne(ctx, t), int64(i))
+		a.teardown(ctx, t)
+		is.NoErr(a.open(ctx, t))
+	}
+	insertRow(ctx, t, conn, table, 4)
+	is.Equal(a.readOne(ctx, t), int64(4))
+}

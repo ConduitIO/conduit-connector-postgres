@@ -229,6 +229,85 @@ func FindSlotOwner(ctx context.Context, pool *pgxpool.Pool, slot, publication st
 	return ownerOf(m.Content, slot), nil
 }
 
+// ResumeOwner returns the owner tag that decides whether a start with a saved
+// position may stream from slot (review F3 on #558): the last owner tag the
+// slot decodes, or mine as soon as the first one it decodes is mine. The
+// first owner tag after confirmed_flush_lsn was written by whoever streamed
+// from the slot while it was there (a beacon, or the mark at its stop), so a
+// slot this connector used decodes mine first, usually within the first
+// round, and the slot is not read further.
+// Anything else is read to the end of the WAL (in rounds, like FindBeacon),
+// and the last tag decides: a slot this connector took over decodes the
+// previous owner's mark before its own. "" when the slot decodes no owner
+// tag (one last used before v0.28.5, or by a run whose stop mark failed).
+// The slot must not be in use; ctx bounds the reads.
+func ResumeOwner(ctx context.Context, pool *pgxpool.Pool, slot, publication, mine string) (string, error) {
+	maxRows := findBeaconMaxRows
+	for limit := min(findBeaconFirstRound, maxRows); ; limit = nextFindBeaconLimit(limit, maxRows) {
+		tags, rows, err := ownerTagsRound(ctx, pool, slot, publication, &limit)
+		if err != nil {
+			return "", err
+		}
+		if len(tags) > 0 && tags[0] == mine {
+			return mine, nil
+		}
+		if rows < int64(limit) {
+			return lastTag(tags), nil // read to the end of the WAL
+		}
+		if limit >= maxRows {
+			tags, _, err := ownerTagsRound(ctx, pool, slot, publication, nil)
+			if err != nil {
+				return "", err
+			}
+			return lastTag(tags), nil
+		}
+	}
+}
+
+func lastTag(tags []string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	return tags[len(tags)-1]
+}
+
+// ownerTagsRound is one peek of ResumeOwner, with upto_nchanges limit (nil:
+// to the end of the WAL): the owner tags of slot's beacons in WAL order, and
+// how many changes it returned.
+func ownerTagsRound(ctx context.Context, pool *pgxpool.Pool, slot, publication string, limit *int) ([]string, int64, error) {
+	needle := []byte(";s=" + slot + ";o=")
+	var rows int64
+	var candidates [][]byte
+	err := pool.QueryRow(ctx, `
+		SELECT count(*),
+		       coalesce(array_agg(data ORDER BY n) FILTER (WHERE get_byte(data, 0) = 77 AND position($4::bytea IN data) > 0), '{}')
+		FROM pg_logical_slot_peek_binary_changes($1, NULL, $2,
+		     'proto_version', '1', 'publication_names', $3, 'messages', 'true')
+		     WITH ORDINALITY AS c(lsn, xid, data, n)`,
+		slot, limit, publication, needle).Scan(&rows, &candidates)
+	if err != nil {
+		if IsPgSlotActiveErr(err) {
+			return nil, 0, fmt.Errorf("%w: %w", ErrSlotActive, err)
+		}
+		return nil, 0, fmt.Errorf("failed to peek replication slot %q for its owner: %w", slot, err)
+	}
+	var tags []string
+	for _, data := range candidates {
+		msg, err := pglogrepl.Parse(data)
+		if err != nil {
+			continue
+		}
+		m, ok := msg.(*pglogrepl.LogicalDecodingMessage)
+		if !ok || m.Prefix != BeaconPrefix || !m.Transactional {
+			continue
+		}
+		if tag := ownerOf(m.Content, slot); tag != "" {
+			tags = append(tags, tag)
+		}
+	}
+	return tags, rows, nil
+}
+
 // IsPgSlotActiveErr reports whether err is Postgres refusing to use a slot
 // another process holds (SQLSTATE 55006, object_in_use).
 func IsPgSlotActiveErr(err error) bool {
