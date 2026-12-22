@@ -265,18 +265,21 @@ it is recreated, decodes nothing of what changed in between. Otherwise dropped.
 | Slot dropped and recreated by another client under the same name | that slot holds no mark of the old owner: kept at delete, refused at a fresh start | as above |
 | Another client starts streaming between the delete's check and its drop | `pg_drop_replication_slot` fails on an active slot; the delete returns an error and drops nothing | error from `LifecycleOnDeleted` |
 | Another client drops and recreates the slot between the delete's check and its drop | the new slot is dropped | none (residual; a window of one round trip, requires a third party using this slot name) |
-| A role with database access forges a beacon message naming connector B as owner of A's slot | B's delete drops A's slot | none. Residual, accepted by DeVaris on #558 (review F5): the tag is a hash of the connector ID, not a secret, and the role needs only EXECUTE on `pg_logical_emit_message` (PUBLIC by default), not `REPLICATION`. Mitigation in the README: revoke both variants from PUBLIC; `slot_beacon_public` warns at start while PUBLIC has it |
-| Two Conduit instances with the same connector ID on one database and slot (deterministic provisioned IDs, `<pipeline>:<connector>`) | indistinguishable owners: the second instance's fresh start takes over the first's stopped slot | the other instance's restart is refused (#442). Residual, accepted by DeVaris on #558 (review F4); the README tells operators to give each instance its own slot name |
+| A role with database access forges a beacon message naming connector B as owner of A's slot | B's delete drops A's slot | none. Residual, pending DeVaris's written acceptance on #558 (review F5; not yet given on the PR): the tag is a hash of the connector ID, not a secret, and the role needs only EXECUTE on `pg_logical_emit_message` (PUBLIC by default), not `REPLICATION`. Mitigation in the README: revoke both variants from PUBLIC; `slot_beacon_public` warns at start while PUBLIC has it |
+| Two Conduit instances with the same connector ID on one database and slot (deterministic provisioned IDs, `<pipeline>:<connector>`) | indistinguishable owners: the second instance's fresh start takes over the first's stopped slot | the other instance's restart is refused (#442). Residual, pending DeVaris's written acceptance on #558 (review F4; not yet given on the PR); the README tells operators to give each instance its own slot name |
 | Restart with no saved position (before the first ack) after the slot was dropped | refused before anything is created; every retry refused; recreate the connector | `postgres.source.start_position_lost` |
 | Same, `snapshotMode: initial` | refused (a new snapshot would not deliver the deletes in the gap) | `start_position_lost` |
-| First start failed before it created the slot, then restarted | refused although nothing was lost (indistinguishable from the case above) | `start_position_lost`; recreate the connector |
+| Restart with no saved position: the slot passes the owner check, then is dropped before the subscription opens it | refused; nothing is created (`OpenSubscription`, review N1 on #558) | `start_position_lost`; guard `logrepl-fresh-start-accepted-slot-never-created` |
+| First start failed before it created the slot (any refusal or error in the first `Open`), then restarted | refused although nothing was lost (indistinguishable from the case above). Conduit main and v0.12.2 to v0.23.0 record the start once `LifecycleOnCreated` succeeds, so only a failed `LifecycleOnCreated` is announced again; a failed `Open` is not (review N2 on #558, open: DeVaris to decide the structural fix) | `start_position_lost`; recreate the connector. The fixes of `publication_mismatch`, `publication_filtered` and `slot_owned_elsewhere` say so |
 | Host that does not call `LifecycleOnCreated` (embedder, Conduit without lifecycle events) | every new source whose slot does not exist yet is refused | `start_position_lost`; the host must call it before the first `Open` |
 | Conduit sends "created" again on a restart (engines affected by ConduitIO/conduit#3816) | the restart is taken for a first start: a missing slot is created as before | none here; fixed in Conduit (#3816/#3818) |
 | Slot dropped while the source streams | the read stops | `postgres.source.slot_lost`; the restart is refused (`slot_wal_gap` or `start_position_lost`) |
+| Slot dropped during the snapshot (it is inactive then) | the snapshot finishes; the hand-off to CDC stops | `slot_lost` (review N3 on #558); the restart is refused |
 | `logrepl.slotName` of a source with a position changed to another source's slot that has not moved past the position | refused | `slot_owned_elsewhere` (review F3); `allowSlotTakeover` overrides |
 | Kept or shared publication does not publish a configured table or an operation | refused at start | `postgres.source.publication_mismatch` (#511, review F1) |
+| Publication with a row filter or a column list on a configured table, a partition or a partition root of one (Postgres 15+) | refused at start; `logrepl.allowPublicationFilters` accepts it with a warning on every start | `postgres.source.publication_filtered`, `publication_filters_accepted` (review N6 on #558) |
 | Postgres 13 or a standby | fresh start on an existing slot refused; delete keeps the slot | `slot_owned_elsewhere`, `slot_kept` |
-| Peek slow (large backlog behind `confirmed_flush_lsn`) | fresh start: bounded by `logrepl.slotIdentity.checkTimeout`; delete: 2 minutes, then kept | `slot_kept` reason names the error |
+| Peek slow (large backlog behind `confirmed_flush_lsn`) | fresh start and the resume owner check: bounded by `logrepl.slotIdentity.checkTimeout`; delete: 2 minutes, then kept. The resume owner check reads a slot with no owner mark of this connector to the end (every v0.28.4 slot on its first start on v0.28.5): about 1 GB of WAL in 15 s measured, so tens of GB can outlast the default 10m (review N4 on #558); no shorter read proves no other owner's mark is further on | `slot_identity_check_failed`, whose text names the upgrade case and says to raise the timeout for that start; `slot_kept` reason names the error |
 | Publication shared with another source's slot, or any other slot in the database | publication kept | `publication_kept` |
 
 A kept slot retains WAL. That is the price of failing closed, and every kept slot is
@@ -285,7 +288,12 @@ logged with the reason and the statement that drops it.
 ## Upgrade and rollback
 
 - **Upgrade, running pipelines:** a position names the slot; resume is unchanged, no
-  opt-in. From the first start on v0.28.5 every beacon carries the owner tag.
+  opt-in, with three exceptions (review N5 on #558): a pipeline whose publication does not
+  cover its tables or filters them is refused (`publication_mismatch`, `publication_filtered`);
+  the first resume reads the WAL the slot retains for owner marks, which can need a longer
+  `logrepl.slotIdentity.checkTimeout` for a large backlog; and a v0.28.4 source that has not
+  acknowledged a record yet has no position, holds a slot with no owner mark, and is refused
+  with `slot_owned_elsewhere` until it starts once with `logrepl.allowSlotTakeover: true`. From the first start on v0.28.5 every beacon carries the owner tag.
   `test/upgrade/run-owned-slot.sh` runs a source on v0.28.4, then in this tree: deletes
   another connector with the same slot name (kept; v0.28.4 dropped it), resumes the v0.28.4
   position with no opt-in and delivers the next change, refuses a new connector with the
@@ -301,8 +309,9 @@ logged with the reason and the statement that drops it.
   The rule is "at least": a superset, `FOR ALL TABLES` or `FOR TABLES IN SCHEMA` publication
   is accepted, since the source names extra tables' records `<schema>.<table>` and loses
   nothing. Partitioned tables count as covered when they, an ancestor, or all their leaf
-  partitions are published. Row filters and column lists are not checked: on a publication
-  the user created they are the user's choice.
+  partitions are published. Row filters and column lists are refused (review N6 on #558,
+  `postgres.source.publication_filtered`) unless `logrepl.allowPublicationFilters`: Postgres
+  drops the rows and columns they exclude before the source sees them, with no error.
 - **Upgrade, a fresh start on a slot left behind** (a deleted and recreated connector,
   `logrepl.autoCleanup: false`, a slot created by hand): refused, and the README's
   re-snapshot procedures now say to drop the old slot or use the opt-in once.

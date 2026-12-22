@@ -125,8 +125,11 @@ and the replication slot does not exist. One of these happened:
 - the first run created the slot and stopped before any record was acknowledged, and the slot was dropped since (by
   hand, by a script, or invalidated and removed);
 - `logrepl.slotName` was changed after the first start;
-- the first start failed before it created the slot (a missing table, a publication mismatch). Nothing was lost then,
-  but the source cannot tell this case from the others.
+- the slot existed when this start checked it and was dropped before the start opened it (the message says "was
+  dropped before the start opened it");
+- the first start failed before it created the slot (a missing table, a publication mismatch or filter, a wrong
+  password, a network error). Conduit announces a connector's first start once, and a failed first `Open` does not
+  get the announcement again. Nothing was lost then, but the source cannot tell this case from the others.
 
 Check `pg_replication_slots` for the slot name, and the source's earlier logs for `Logical replication started`.
 
@@ -142,7 +145,8 @@ Check `pg_replication_slots` for the slot name, and the source's earlier logs fo
 
 ### Symptom
 
-A running source stops with `postgres.source.slot_lost`: its replication slot was dropped while it streamed from it.
+A running source stops with `postgres.source.slot_lost`: its replication slot was dropped while it streamed from it,
+or, at the hand-off from the snapshot to CDC, while the snapshot ran (the slot is not in use then).
 
 ### Diagnosis
 
@@ -156,3 +160,29 @@ Stop whatever drops the slot. The restart is refused (`postgres.source.slot_wal_
 `postgres.source.start_position_lost` without), because the changes the slot retained are gone: recreate the connector
 to snapshot again, or, with a saved position, accept the gap once with `logrepl.allowWALGap: true` and remove it after
 the first record is delivered.
+
+## `postgres.source.publication_filtered`
+
+### Symptom
+
+A source refuses to start with `postgres.source.publication_filtered` (path `logrepl.publicationName`), naming tables
+with `(row filter)` or `(column list)`.
+
+### Diagnosis
+
+The publication (Postgres 15+) has a row filter (`FOR TABLE t WHERE ...`) or a column list (`FOR TABLE t (a, b)`) on
+a configured table, or on a partition or partition root of one. Postgres does not stream the rows the filter rejects
+or the columns the list leaves out, and the source would never see them. The connector never creates such a
+publication. `SELECT * FROM pg_publication_tables WHERE pubname = '<publication>'` shows the `rowfilter` and
+`attnames` of each table.
+
+### Remediation
+
+- Remove the filters: `ALTER PUBLICATION "<publication>" SET TABLE ...` with every table of the publication and no
+  `WHERE` clause or column list. Changes the filters dropped before that are not streamed: re-snapshot if the
+  destination needs them.
+- If the filtering is on purpose and the destination must not get those rows and columns, set
+  `logrepl.allowPublicationFilters: true`. Every start then logs `postgres.source.publication_filters_accepted` with
+  the filtered tables.
+- If this was the connector's first start, recreate the connector after the fix (see
+  [`postgres.source.start_position_lost`](#postgressourcestart_position_lost)).
