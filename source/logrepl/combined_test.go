@@ -123,6 +123,12 @@ func TestCombinedIterator_New(t *testing.T) {
 
 		// A CDC position resumes on its slot, so the slot must exist (a missing
 		// one is postgres.source.slot_wal_gap, see slot_gap_integration_test.go).
+		// The publication first, as the connector creates them: a slot that
+		// predates its publication cannot decode any change written before
+		// the publication existed ("publication ... does not exist"), and the
+		// resume's owner check decodes the beacons other tests write into
+		// this shared database.
+		test.CreatePublication(t, pool, table, []string{table})
 		test.CreateReplicationSlot(t, pool, table)
 
 		// The position names no slot identity (as one written before
