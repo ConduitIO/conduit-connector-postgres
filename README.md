@@ -273,7 +273,11 @@ Since v0.28.5 the connector fails closed instead:
   (`SELECT pg_drop_replication_slot('<slot>')`). To take a slot over on purpose, start once
   with `logrepl.allowSlotTakeover: true` and remove it afterwards: from then on the slot
   carries this source's owner tag. Taking over a slot another source or client still uses
-  is data loss for that one: it loses the changes this source consumes.
+  is data loss for that one: it loses the changes this source consumes. It can also lose
+  changes this source has not read yet: if this source ran before on a slot of this name
+  and that slot was dropped and created again, the takeover adopts the new slot, and the
+  changes the old one held that were never delivered are lost. Set it only when you accept
+  that.
 - A source with a saved position is checked by its position (see
   [Resuming on a replication slot that was replaced](#resuming-on-a-replication-slot-that-was-replaced)).
   Pipelines that ran before the upgrade keep running with no setting. If its slot carries
@@ -370,7 +374,8 @@ does not exist yet is refused.
 
 While a source streams, a slot dropped under it (dropping an active slot terminates its
 connection first) stops the read with `postgres.source.slot_lost`, and the restart is
-refused as above.
+refused as above. A slot dropped and created again under the same name while the source
+streams stops the read with `postgres.source.slot_replaced`.
 
 To recover, first check that `logrepl.slotName` is the name the pipeline has
 always used. Then re-snapshot: stop the pipeline, delete the source connector and
@@ -1909,7 +1914,11 @@ pipelines:
           # only to take over a slot on purpose (DATA LOSS for any other source
           # or client still using it: it loses the changes this source
           # consumes), and remove it after the first start: from then on the
-          # slot carries this connector's owner mark.
+          # slot carries this connector's owner mark. It can also lose changes
+          # this source has not read yet: if this source ran before on a slot of
+          # this name and that slot was replaced, the takeover adopts the
+          # replacement, and the changes the old slot held that were never
+          # delivered are lost. Set it only when you accept that.
           # Type: bool
           # Required: no
           logrepl.allowSlotTakeover: "false"

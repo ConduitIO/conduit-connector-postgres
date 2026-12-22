@@ -371,3 +371,61 @@ func TestCheckResumeOwner_Timeout_NamesUpgradeCost(t *testing.T) {
 	c.IdentityCheckTimeout = 0 // the default
 	is.NoErr(checkResumeOwner(ctx, pool, c, server, slotIdentityCheck{outcome: identityCovered}))
 }
+
+// heldConfirmedLimit picks the limit VerifyHeld and the pre-stream beacon
+// guard hold the slot to. Review L3 on #558: a fresh start that read a NULL
+// confirmed_flush_lsn (confirmedRead with confirmed 0) keeps limit 0, which
+// refuses any slot, and never falls back to the slot the subscription found.
+func TestHeldConfirmedLimit(t *testing.T) {
+	const found = 0x200 // sub.ConfirmedFlushLSN: read after the checks, possibly another slot's
+	tests := []struct {
+		name  string
+		sub   *internal.Subscription
+		ident slotIdentityCheck
+		want  uint64
+	}{
+		{"created by this start", &internal.Subscription{TXSnapshotID: "snap", CreatedConfirmedLSN: 0x100, ConfirmedFlushLSN: found},
+			slotIdentityCheck{confirmed: 0x50, confirmedRead: true}, 0x100},
+		{"checked or read before the owner check", &internal.Subscription{ConfirmedFlushLSN: found},
+			slotIdentityCheck{confirmed: 0x50}, 0x50},
+		{"read as NULL before the owner check", &internal.Subscription{ConfirmedFlushLSN: found},
+			slotIdentityCheck{confirmed: 0, confirmedRead: true}, 0},
+		{"not read (import, slot missing at the identity check)", &internal.Subscription{ConfirmedFlushLSN: found},
+			slotIdentityCheck{}, found},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			is.New(t).Equal(uint64(heldConfirmedLimit(tt.sub, tt.ident)), tt.want)
+		})
+	}
+}
+
+// Review L1 on #558: a fresh start whose own slot was replaced finds a slot
+// with no owner mark of its own, and taking it over adopts the replacement.
+// The refusal's fix, which offers the takeover, and the takeover warning both
+// say that this source's own unread changes can be lost.
+func TestSlotTakeover_TextsNameThisSourcesLoss(t *testing.T) {
+	is := is.New(t)
+	const loss = "can also lose changes this source has not read yet"
+	e := newSlotOwnedElsewhereError(CDCConfig{SlotName: "s"}, "it holds no owner mark")
+	is.True(strings.Contains(e.Fix, loss))
+	is.True(strings.Contains(e.Fix, "only when you accept that"))
+	w := freshStartTakeoverWarning("s", "it holds no owner mark")
+	is.True(strings.HasPrefix(w, "SLOT TAKEOVER ACCEPTED"))
+	is.True(strings.Contains(w, loss))
+}
+
+// warnReplacedAccepted on a start with no saved position (logrepl.allowWALGap
+// accepting a fresh start's slot that changed after the check) names no
+// position, instead of describeSavedPosition's "snapshot in progress".
+func TestReplacedAcceptedText_NoSavedPosition(t *testing.T) {
+	is := is.New(t)
+	saved, msg := replacedAcceptedText(CDCConfig{SlotName: "s"})
+	is.Equal(saved, "none (this start has no saved position)")
+	is.True(!strings.Contains(msg, "saved position and"))
+	is.True(strings.Contains(msg, "changed after this start checked it"))
+
+	saved, msg = replacedAcceptedText(CDCConfig{SlotName: "s", LSN: 0x100})
+	is.Equal(saved, "last acked change at LSN 0/100")
+	is.True(strings.Contains(msg, "not the slot of the saved position"))
+}

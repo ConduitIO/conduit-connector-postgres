@@ -605,7 +605,9 @@ func streamHolderHook(pool *pgxpool.Pool, slot string, serverVersion int, beacon
 // accepted, or what a fresh start read before it accepted an existing slot
 // (review R1 on #558). Nothing holds the slot in between (on Postgres 17 it
 // is inactive right after CREATE_REPLICATION_SLOT), and a slot that replaced
-// it was created later, so its confirmed_flush_lsn is past this.
+// it was created later, so its confirmed_flush_lsn is past this: creating a
+// logical slot writes a running-xacts record and starts at or after its end,
+// so its consistent point is past all WAL that existed before.
 func heldConfirmedLimit(sub *internal.Subscription, ident slotIdentityCheck) pglogrepl.LSN {
 	// Invariant 3 (review R1 on #558): not sub.ConfirmedFlushLSN, which is
 	// read after the create and would be the replacement's if the created
@@ -614,6 +616,9 @@ func heldConfirmedLimit(sub *internal.Subscription, ident slotIdentityCheck) pgl
 	if sub.TXSnapshotID != "" {
 		return sub.CreatedConfirmedLSN
 	}
+	// Invariant 3 (review L3 on #558): confirmedRead keeps a NULL read (0)
+	// as the limit, which refuses any slot.
+	// guard: logrepl-checked-slot-limit tests=^TestHeldConfirmedLimit$
 	if ident.confirmed != 0 || ident.confirmedRead {
 		return ident.confirmed
 	}
@@ -917,14 +922,31 @@ func (i *CDCIterator) streamError(err error) error {
 	return i.slotLostOr(err, "while this source streamed from it", fmt.Errorf("logical replication error: %w", err))
 }
 
-// slotLostOr returns CodeSlotLost when the slot no longer exists, and
-// otherwise (the slot exists, or the check cannot tell) fallback. when says
-// when the slot was lost, for the message.
+// slotLostOr returns CodeSlotLost when the slot no longer exists,
+// CodeSlotReplaced when a slot of that name exists but is not the one this
+// run streamed from, and otherwise (the same slot, or the check cannot tell)
+// fallback. when says when the slot was lost, for the message.
 func (i *CDCIterator) slotLostOr(err error, when string, fallback error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), slotLostCheckTimeout)
 	defer cancel()
 	st, checkErr := internal.ReadSlotHolder(ctx, i.pool, i.config.SlotName)
-	if checkErr != nil || st.Exists {
+	if checkErr != nil {
+		return fallback
+	}
+	if st.Exists {
+		// Invariant 3 (review R6 on #558): dropping the slot and creating it
+		// again under the same name while the source streams ends the
+		// walsender with the same 57P01 a plain terminate gives. The slot
+		// that is there now is another one when it is not a logical slot of
+		// this database, or when its confirmed_flush_lsn is past every
+		// position this run's slot could have reached (a slot created later
+		// starts past all WAL that existed before, see ConfirmedFlushBound).
+		// A walsender ended with the slot kept leaves it at or below the
+		// bound, and the error is the server's, as before.
+		// guard: logrepl-stream-slot-replaced tests=^TestCDCIterator_SlotReplacedMidRun_SlotReplaced$
+		if bound, ok := i.sub.ConfirmedFlushBound(); ok && (st.Elsewhere || st.ConfirmedFlushLSN > bound) {
+			return newSlotReplacedWhileStreamingError(i.config.SlotName, when, err, st, bound)
+		}
 		return fallback
 	}
 	return &SlotError{
@@ -940,6 +962,32 @@ func (i *CDCIterator) slotLostOr(err error, when string, fallback error) error {
 			"`logrepl.allowWALGap: true` and remove it after the first record was delivered; before the first " +
 			"acknowledgement logrepl.allowWALGap does not apply, and the restart is refused with " +
 			"postgres.source.start_position_lost whatever it says",
+	}
+}
+
+// newSlotReplacedWhileStreamingError is CodeSlotReplaced for a slot that was
+// dropped and created again (or consumed by another client) while this run
+// streamed from it (review R6 on #558).
+func newSlotReplacedWhileStreamingError(slot, when string, err error, st internal.SlotState, bound pglogrepl.LSN) *SlotError {
+	what := fmt.Sprintf("its confirmed_flush_lsn %s is past %s, the highest position this source's slot could have "+
+		"reached", st.ConfirmedFlushLSN, bound)
+	if st.Elsewhere {
+		what = "it is not a logical slot of this database"
+	}
+	return &SlotError{
+		Code: CodeSlotReplaced,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q was replaced %s (%v): a slot of that name exists, but %s, so it was "+
+			"dropped and created again under the same name, or another client consumed or advanced it. The changes the "+
+			"original slot retained past the last acknowledged position are gone, so the source stops; a restart is "+
+			"refused for the same reason (postgres.source.slot_replaced, or postgres.source.slot_owned_elsewhere before "+
+			"the first acknowledgement)", slot, when, err, what),
+		Fix: "Find out what replaced or moved the slot (an operator, a script that drops and creates it, another " +
+			"source with the same logrepl.slotName, another client consuming it) and stop it. Then recreate the source " +
+			"connector to snapshot the tables again; for a pipeline from a configuration file, give the source " +
+			"connector a new id. Only with a saved position (the source acknowledged a record before), if the changes " +
+			"in the gap are not needed, start once with `logrepl.allowWALGap: true` and remove it after the first " +
+			"record was delivered",
 	}
 }
 

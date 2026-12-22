@@ -53,6 +53,7 @@ logrepl-avro-unchanged-toast-refused
 logrepl-beacon-covers-confirmed
 logrepl-beacon-held-by-this-walsender
 logrepl-beacon-xid-first
+logrepl-checked-slot-limit
 logrepl-checkslot-refusal
 logrepl-cleanup-publication-in-use-kept
 logrepl-cleanup-publication-not-owned-kept
@@ -66,10 +67,12 @@ logrepl-created-slot-limit-consistent-point
 logrepl-dbz-combined-no-snapshot
 logrepl-dbz-logical-message-refused
 logrepl-delete-null-key-refused
+logrepl-flush-bound-recorded
 logrepl-fresh-start-accepted-slot-limit
 logrepl-fresh-start-accepted-slot-never-created
 logrepl-fresh-start-slot-not-owned-refused
 logrepl-gap-accepted-warning
+logrepl-held-confirmed-recorded
 logrepl-idle-advance-beacon-cap
 logrepl-idle-cap-held
 logrepl-import-slot-ahead-refused
@@ -90,6 +93,7 @@ logrepl-publication-skips-truncate-refused
 logrepl-resume-foreign-slot-refused
 logrepl-slot-invalidated-refused
 logrepl-start-position-lost-refused
+logrepl-stream-slot-replaced
 logrepl-teardown-releases-flush
 logrepl-transient-check-refused
 logrepl-truncate-refused

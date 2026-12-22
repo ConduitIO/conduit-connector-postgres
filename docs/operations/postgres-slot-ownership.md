@@ -37,7 +37,10 @@ the slot and gives the reason.
 - **You want this source to take the slot over** (for example a hand-made slot, or a re-snapshot that should reuse the
   old slot): start once with `logrepl.allowSlotTakeover: true`, then remove the setting. The start logs
   `postgres.source.slot_takeover_accepted`. If another source or client still uses the slot, that one loses the
-  changes this source consumes.
+  changes this source consumes. Taking a slot over can also lose changes this source has not read yet: if this source
+  ran before on a slot of this name and that slot was dropped and created again (the reason then is usually "holds no
+  owner mark"), the takeover adopts the new slot, and the changes the old one held that were never delivered are lost.
+  Set it only when you accept that; otherwise recreate the source connector so it snapshots the tables again.
 
 ## `postgres.cleanup.slot_kept` and `postgres.cleanup.publication_kept`
 
@@ -160,6 +163,32 @@ Stop whatever drops the slot. The restart is refused (`postgres.source.slot_wal_
 `postgres.source.start_position_lost` without), because the changes the slot retained are gone: recreate the connector
 to snapshot again, or, with a saved position, accept the gap once with `logrepl.allowWALGap: true` and remove it after
 the first record is delivered.
+
+## `postgres.source.slot_replaced` while the source streams
+
+### Symptom
+
+A running source stops with `postgres.source.slot_replaced`, and the message says "was replaced while this source
+streamed from it".
+
+### Diagnosis
+
+The stream ended (usually `terminating connection due to administrator command`, SQLSTATE 57P01), and the slot of
+that name that exists now is not the one the source streamed from: its `confirmed_flush_lsn` is past every position
+the source's slot could have reached, or it is not a logical slot of this database. Something terminated the
+walsender, dropped the slot and created it again under the same name (a reset script, another source with the same
+`logrepl.slotName` on its first start), or another client consumed or advanced the slot once the walsender was gone.
+A walsender terminated with the slot kept does not give this code: the source stops with the server's error, and a
+restart resumes.
+
+### Remediation
+
+Stop whatever replaces or consumes the slot. The restart is refused (`postgres.source.slot_replaced` with a saved
+position, `postgres.source.slot_owned_elsewhere` without), because the changes the old slot retained are gone:
+recreate the connector to snapshot again, or, with a saved position, accept the gap once with
+`logrepl.allowWALGap: true` and remove it after the first record is delivered. Do not use
+`logrepl.allowSlotTakeover` to get past `slot_owned_elsewhere` here: it adopts the new slot and loses the same
+changes.
 
 ## `postgres.source.slot_replaced` on a start with no saved position
 

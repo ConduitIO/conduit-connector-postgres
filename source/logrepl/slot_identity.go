@@ -487,11 +487,27 @@ func warnEmitMessagePublic(ctx context.Context, pool *pgxpool.Pool, serverVersio
 // warnReplacedAccepted logs the accepted data loss of logrepl.allowWALGap on
 // a slot that is not the position's.
 func warnReplacedAccepted(ctx context.Context, c CDCConfig, confirmed pglogrepl.LSN) {
+	saved, msg := replacedAcceptedText(c)
 	sdk.Logger(ctx).Warn().
 		Str("code", string(CodeSlotReplaced)).
 		Str("slot", c.SlotName).
-		Str("saved_position", describeSavedPosition(c)).
+		Str("saved_position", saved).
 		Stringer("confirmed_flush_lsn", confirmed).
-		Msg("DATA LOSS ACCEPTED (logrepl.allowWALGap): the replication slot is not the slot of the saved position; " +
-			"every change between the saved position and the slot's confirmed_flush_lsn is skipped and will not be delivered")
+		Msg(msg)
+}
+
+// replacedAcceptedText is warnReplacedAccepted's saved_position field and
+// message. A start with no saved position (a fresh start whose checked slot
+// changed before the stream held it) has none to name: describeSavedPosition
+// would call it "snapshot in progress".
+func replacedAcceptedText(c CDCConfig) (saved, msg string) {
+	if !hasSavedPosition(c) {
+		return "none (this start has no saved position)",
+			"DATA LOSS ACCEPTED (logrepl.allowWALGap): the replication slot changed after this start checked it, and " +
+				"this start has no saved position, so the slot it checked was its only record of where to read from; " +
+				"every change that slot held and had not delivered is skipped and will not be delivered"
+	}
+	return describeSavedPosition(c),
+		"DATA LOSS ACCEPTED (logrepl.allowWALGap): the replication slot is not the slot of the saved position; " +
+			"every change between the saved position and the slot's confirmed_flush_lsn is skipped and will not be delivered"
 }

@@ -152,7 +152,11 @@ type Config struct {
 	// `logrepl.publicationName` instead. Set this only to take over a slot on
 	// purpose (DATA LOSS for any other source or client still using it: it
 	// loses the changes this source consumes), and remove it after the first
-	// start: from then on the slot carries this connector's owner mark.
+	// start: from then on the slot carries this connector's owner mark. It
+	// can also lose changes this source has not read yet: if this source ran
+	// before on a slot of this name and that slot was replaced, the takeover
+	// adopts the replacement, and the changes the old slot held that were
+	// never delivered are lost. Set it only when you accept that.
 	LogreplAllowSlotTakeover bool `json:"logrepl.allowSlotTakeover" default:"false"`
 
 	// LogreplAllowPublicationFilters lets the source stream from a

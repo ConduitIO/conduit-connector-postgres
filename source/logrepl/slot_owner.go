@@ -265,10 +265,24 @@ func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, se
 	sdk.Logger(ctx).Warn().
 		Str("code", string(CodeSlotTakeoverAccepted)).
 		Str("slot", c.SlotName).
-		Msgf("SLOT TAKEOVER ACCEPTED (logrepl.allowSlotTakeover): replication slot %q exists and this connector cannot prove "+
-			"it created it (%s). This source now consumes it from its confirmed_flush_lsn: if another source or client uses "+
-			"it, that one loses the changes this source consumes, and its own restart is refused", c.SlotName, reason)
+		Msg(freshStartTakeoverWarning(c.SlotName, reason))
 	return st, nil
+}
+
+// slotTakeoverLossNote is what a takeover can cost this source itself (review
+// L1 on #558): a fresh start whose own slot was replaced finds a slot with no
+// owner mark of its own, and taking it over adopts the replacement.
+const slotTakeoverLossNote = "Taking a slot over can also lose changes this source has not read yet: if this source ran " +
+	"before on a slot of this name and that slot was dropped and created again, the takeover adopts the new slot, and " +
+	"the changes the old one held that were never delivered are lost. Set logrepl.allowSlotTakeover only when you accept that"
+
+// freshStartTakeoverWarning is the SLOT TAKEOVER ACCEPTED warning of a fresh
+// start that takes over a slot it cannot prove it created.
+func freshStartTakeoverWarning(slot, reason string) string {
+	return fmt.Sprintf("SLOT TAKEOVER ACCEPTED (logrepl.allowSlotTakeover): replication slot %q exists and this connector "+
+		"cannot prove it created it (%s). This source now consumes it from its confirmed_flush_lsn: if another source or "+
+		"client uses it, that one loses the changes this source consumes, and its own restart is refused. %s",
+		slot, reason, slotTakeoverLossNote)
 }
 
 // readSlotOnceFree reads whether the slot exists and who holds it, waiting up
@@ -301,7 +315,8 @@ func newSlotOwnedElsewhereError(c CDCConfig, reason string) *SlotError {
 			"(lower-case letters, digits and underscores), and `%s` to a publication name of its own, then start it again. "+
 			"If the slot is left over and nothing uses it any more, drop it (SELECT pg_drop_replication_slot('%s')) and start "+
 			"again. Only if you are certain this source should take over the slot and nothing else uses it, start once "+
-			"with `logrepl.allowSlotTakeover: true` and remove the setting afterwards. %s", publicationNamePath, c.SlotName, firstStartRefusalNote),
+			"with `logrepl.allowSlotTakeover: true` and remove the setting afterwards. %s. %s", publicationNamePath, c.SlotName,
+			slotTakeoverLossNote, firstStartRefusalNote),
 	}
 }
 

@@ -218,6 +218,52 @@ type Subscription struct {
 	// The report never goes below it (see reportedPositions). Only touched on
 	// the goroutine running Run.
 	reportedFlush pglogrepl.LSN
+
+	// boundMu guards heldConfirmed, heldKnown and flushBound, which are
+	// written on the Run goroutine and read by ConfirmedFlushBound from the
+	// iterator's.
+	boundMu sync.Mutex
+	// heldConfirmed is the slot's confirmed_flush_lsn as read once the stream
+	// held it (checkHeldSlot, or checkImportSlot's floor); heldKnown says it
+	// was read.
+	heldConfirmed pglogrepl.LSN
+	heldKnown     bool
+	// flushBound is the highest flush position this run tried to send, set
+	// before the send: a send that failed may still have reached the server.
+	flushBound pglogrepl.LSN
+}
+
+// ConfirmedFlushBound is the highest confirmed_flush_lsn the slot this run
+// streamed from can have: the slot's own when the stream took hold of it, or
+// the highest flush position this run sent since, whichever is higher. ok is
+// false when the stream never held the slot (no bound is known).
+//
+// Only the walsender moves a held slot's confirmed_flush_lsn, and only to a
+// flush position its client reported; an inactive slot's does not move at
+// all. A slot of the same name found later with a higher confirmed_flush_lsn
+// is therefore another slot (created later, so its consistent point is past
+// every WAL position that existed before, including everything this run
+// reported) or one another client consumed or advanced (review R6 on #558).
+func (s *Subscription) ConfirmedFlushBound() (bound pglogrepl.LSN, ok bool) {
+	s.boundMu.Lock()
+	defer s.boundMu.Unlock()
+	return maxLSN(s.heldConfirmed, s.flushBound), s.heldKnown
+}
+
+// raiseFlushBound records a flush position about to be sent (see
+// ConfirmedFlushBound).
+func (s *Subscription) raiseFlushBound(flush pglogrepl.LSN) {
+	s.boundMu.Lock()
+	defer s.boundMu.Unlock()
+	s.flushBound = maxLSN(s.flushBound, flush)
+}
+
+// setHeldConfirmed records the slot's confirmed_flush_lsn as read while the
+// stream holds it (see ConfirmedFlushBound).
+func (s *Subscription) setHeldConfirmed(lsn pglogrepl.LSN) {
+	s.boundMu.Lock()
+	defer s.boundMu.Unlock()
+	s.heldConfirmed, s.heldKnown = lsn, true
 }
 
 type Handler func(context.Context, pglogrepl.Message, pglogrepl.LSN) (pglogrepl.LSN, error)
@@ -1021,6 +1067,12 @@ func (s *Subscription) sendStandbyStatusUpdate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Recorded before the send: a send that returns an error may still have
+	// reached the server, and the bound must cover it (ConfirmedFlushBound).
+	// Without it, a walsender ended with the slot kept would read as a
+	// replaced slot once the run reported past where it started.
+	// guard: logrepl-flush-bound-recorded tests=^TestCDCIterator_WalsenderTerminatedMidRun_SlotKept_NotReplaced$ pkgs=./source/logrepl
+	s.raiseFlushBound(flush)
 	if err := pglogrepl.SendStandbyStatusUpdate(ctx, pgConn, pglogrepl.StandbyStatusUpdate{
 		WALWritePosition: write,
 		WALFlushPosition: flush,
@@ -1147,6 +1199,7 @@ func (s *Subscription) checkImportSlot(ctx context.Context) error {
 			Fix: "Something else consumed Conduit's slot. Stop it. " + dbzoffset.FixBackToDebezium,
 		}
 	}
+	s.setHeldConfirmed(slot.ConfirmedFlushLSN)
 	return nil
 }
 
@@ -1161,7 +1214,14 @@ func (s *Subscription) checkHeldSlot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return s.VerifyHeld(ctx, slot)
+	if err := s.VerifyHeld(ctx, slot); err != nil {
+		return err
+	}
+	// Invariant 3 (review R6 on #558): the bound a stream error checks the
+	// slot against; without it a slot replaced mid-stream stops uncoded.
+	// guard: logrepl-held-confirmed-recorded tests=^TestCDCIterator_SlotReplacedMidRun_SlotReplaced$ pkgs=./source/logrepl
+	s.setHeldConfirmed(slot.ConfirmedFlushLSN)
+	return nil
 }
 
 // requestBeacon asks for a new slot identity beacon when an idle slot could
