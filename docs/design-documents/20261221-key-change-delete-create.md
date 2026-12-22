@@ -156,8 +156,11 @@ Against v0.28.2:
   new key, and the old key was already deleted by the acked delete. It writes its next position without
   the field. After the rollback, new key changes are emitted the old way again, which is the bug
   rolling back brings back.
-- **No format version bump.** The field is additive. A reader that drops it gets a duplicate, never a
-  gap, so no reader has to be refused, and a bump would make every rollback fail.
+- **No format version bump.** The field is additive. A reader that ignores it resumes one change early
+  and gets a duplicate, never a gap, so no reader has to be told the position is different, and there
+  is nothing for a version number to signal. (A bump would not break a rollback either: v0.28.2 reads
+  a position with a higher version, per the contract at `position.CurrentPositionVersion`. It would
+  only add a version that means nothing to any reader.)
 
 ## Observability
 

@@ -99,6 +99,7 @@ func genAnyPosition(t *rapid.T) Position {
 		TxXid:                   rapid.OneOf(rapid.Just(uint32(0)), rapid.Uint32()).Draw(t, "tx xid"),
 		TxCommitTime:            rapid.OneOf(rapid.Just(int64(0)), rapid.Int64()).Draw(t, "tx commit time"),
 		LowKeyGapChecked:        rapid.Bool().Draw(t, "low key gap checked"),
+		KeyChangeDelete:         rapid.Bool().Draw(t, "key change delete"),
 	}
 
 	switch rapid.IntRange(0, 2).Draw(t, "snapshots kind") {
