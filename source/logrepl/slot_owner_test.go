@@ -86,6 +86,63 @@ func TestSlotOwner_SlotCreatedAfterCheck_Refused(t *testing.T) {
 	is.Equal(CodeOf(err), CodeSlotOwnedElsewhere)
 }
 
+// Review N1 on #558: a restart with no saved position whose own slot passes
+// the owner check, and is dropped before the subscription opens it, is
+// refused with CodeStartPositionLost. Before the fix the subscription was
+// created with create-or-use, so a new slot was made at the current WAL and
+// the source started: the row inserted while the first run's slot existed was
+// never decoded.
+func TestStartPositionLost_SlotDroppedAfterOwnerCheck_Refused(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pool := test.ConnectPool(ctx, t, url)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	cfg := freshConfig(table, "conn-a")
+
+	// First start: creates the slot, streams, stops (owner mark).
+	i, err := NewCDCIterator(ctx, pool, cfg)
+	is.NoErr(err)
+	is.NoErr(i.StartSubscriber(ctx))
+	waitForTest(t, "stream started", i.subscriberReady)
+	is.NoErr(i.Teardown(ctx))
+	exec(ctx, t, conn, "INSERT INTO "+table+" (id, key) VALUES (1, 'k1')") // held by the slot, never delivered
+
+	// A restart before the first ack: the slot is this connector's and passes
+	// the owner check; someone drops it right after.
+	cfg.NotFirstStart = true
+	afterIdentityCheck = func() {
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			_, err := conn.Exec(ctx, "SELECT pg_drop_replication_slot($1)", table)
+			if err == nil {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("drop the slot: %v", err)
+				return
+			}
+			time.Sleep(100 * time.Millisecond) // the first run's walsender is on its way out
+		}
+	}
+	t.Cleanup(func() { afterIdentityCheck = nil })
+
+	i2, err := NewCDCIterator(ctx, pool, cfg)
+	afterIdentityCheck = nil
+	if err == nil {
+		_ = i2.Teardown(ctx)
+		t.Fatal("the restart opened on a slot created after the drop: row 1 is skipped")
+	}
+	is.Equal(CodeOf(err), CodeStartPositionLost)
+	is.True(strings.Contains(err.Error(), "was dropped before the start opened it"))
+	var n int
+	is.NoErr(conn.QueryRow(ctx, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1", table).Scan(&n))
+	is.Equal(n, 0) // no slot was created
+}
+
 func TestOwnerTag(t *testing.T) {
 	is := is.New(t)
 	is.Equal(internal.OwnerTag("", "conduitslot"), "")

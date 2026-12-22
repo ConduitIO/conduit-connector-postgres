@@ -65,6 +65,7 @@ logrepl-create-new-slot-exclusive
 logrepl-dbz-combined-no-snapshot
 logrepl-dbz-logical-message-refused
 logrepl-delete-null-key-refused
+logrepl-fresh-start-accepted-slot-never-created
 logrepl-fresh-start-slot-not-owned-refused
 logrepl-gap-accepted-warning
 logrepl-idle-advance-beacon-cap

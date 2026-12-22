@@ -335,6 +335,16 @@ func armDebezium(c CDCConfig, sub *internal.Subscription, handler *CDCHandler, s
 // slotExisted is checkSlotOwnership's answer for a fresh start: it found the
 // slot and accepted it.
 func subscriptionOpener(c CDCConfig, slotExisted bool) func(context.Context, *pgxpool.Pool, string, string, []string, pglogrepl.LSN, internal.Handler) (*internal.Subscription, error) {
+	// Invariant 3 (review N1 on #558): the fresh start accepted the
+	// slot that exists (its own, or a takeover). A slot dropped after
+	// that check must not be created again at the current WAL: the
+	// changes the dropped slot retained, and those made while no slot
+	// existed, would be skipped. subscriptionError refuses it with
+	// CodeStartPositionLost.
+	// guard: logrepl-fresh-start-accepted-slot-never-created tests=^TestStartPositionLost_SlotDroppedAfterOwnerCheck_Refused$
+	if c.Import == nil && !hasSavedPosition(c) && slotExisted {
+		return internal.OpenSubscription
+	}
 	newSub := internal.CreateSubscription
 	switch {
 	case c.Import == nil && !hasSavedPosition(c) && !slotExisted:
@@ -397,6 +407,11 @@ func subscriptionError(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, err
 			Message: fmt.Sprintf("replication slot %q does not exist (it was dropped after the preflight)", c.SlotName),
 			Fix:     "Conduit's slot does not exist, and import mode never creates one. " + dbzoffset.FixBackToDebezium,
 		}
+	}
+	if !hasSavedPosition(c) {
+		// A fresh start opens only a slot it found and accepted
+		// (subscriptionOpener); this one was dropped since.
+		return newSlotDroppedDuringStartError(c)
 	}
 	return newSlotGapError(c.SlotName, slotGapPositions{saved: describeSavedPosition(c), newSlotStart: currentWAL(ctx, pool)})
 }

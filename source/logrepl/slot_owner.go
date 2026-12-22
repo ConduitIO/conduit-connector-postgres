@@ -275,12 +275,33 @@ func newStartPositionLostError(c CDCConfig) *SlotError {
 			"created the slot and stopped before any record was acknowledged, and the slot was dropped since, or the slot "+
 			"name was changed. A new slot starts at the current end of the WAL, so every change since the first start "+
 			"that was not delivered would be skipped, and a snapshot would not bring back rows deleted in the meantime. "+
-			"The refusal also covers a first start that failed before it created the slot, which lost nothing; the "+
-			"source cannot tell the two apart", c.SlotName),
-		Fix: "Recreate the source connector, which starts it as new (a snapshot with snapshotMode: initial, the " +
-			"default), and accept that changes since the first start may be missing at the destination; for a " +
-			"pipeline from a configuration file, give the source connector a new id. If logrepl.slotName was changed, " +
-			"set it back",
+			"This is also the result of a first start that failed before it created the slot (for example refused "+
+			"with postgres.source.publication_mismatch, or a connection or permission error): then nothing was "+
+			"lost, but the source cannot tell the two cases apart", c.SlotName),
+		Fix: "If logrepl.slotName was changed, set it back. Otherwise recreate the source connector, which starts it as " +
+			"new (a snapshot with snapshotMode: initial, the default); for a pipeline from a configuration file, give " +
+			"the source connector a new id. If the connector's first start failed, nothing was lost. If an earlier " +
+			"run streamed from the slot (it was dropped since), changes since the first start may be missing at the " +
+			"destination",
+	}
+}
+
+// newSlotDroppedDuringStartError is CodeStartPositionLost for a start with no
+// saved position that found its slot and accepted it, after which the slot
+// was dropped before the subscription opened it (review N1 on #558).
+func newSlotDroppedDuringStartError(c CDCConfig) *SlotError {
+	return &SlotError{
+		Code: CodeStartPositionLost,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q existed when this start checked it and was dropped before the start "+
+			"opened it. The source has no saved position, so the slot was its only record of where to read from: a new "+
+			"slot would start at the current end of the WAL and skip every change the dropped slot held that was not "+
+			"delivered, and every change made while no slot existed. A snapshot would not bring back rows deleted in "+
+			"the meantime", c.SlotName),
+		Fix: "Find out what dropped the slot (an operator, a cleanup script, another connector's delete) and stop it. " +
+			"Then recreate the source connector, which starts it as new (a snapshot with snapshotMode: initial, the " +
+			"default), and accept that changes the dropped slot held may be missing at the destination; for a " +
+			"pipeline from a configuration file, give the source connector a new id",
 	}
 }
 
