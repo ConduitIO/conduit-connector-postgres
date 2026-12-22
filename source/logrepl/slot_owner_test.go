@@ -16,6 +16,7 @@ package logrepl
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -141,6 +142,145 @@ func TestStartPositionLost_SlotDroppedAfterOwnerCheck_Refused(t *testing.T) {
 	var n int
 	is.NoErr(conn.QueryRow(ctx, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = $1", table).Scan(&n))
 	is.Equal(n, 0) // no slot was created
+}
+
+// Review R1 on #558: the slot passes the fresh-start owner check, and someone
+// drops it and creates it again under the same name before the subscription
+// opens it. The new slot starts at the current WAL, so row 1, which the
+// checked slot held, would be skipped. Before, the start accepted it: its
+// limit was the confirmed_flush_lsn of whatever slot OpenSubscription found.
+func TestSlotOwner_SlotReplacedAfterOwnerCheck_Refused(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pool := test.ConnectPool(ctx, t, url)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	cfg := freshConfig(table, "conn-a")
+
+	// First start: creates the slot, streams, stops (owner mark).
+	i, err := NewCDCIterator(ctx, pool, cfg)
+	is.NoErr(err)
+	is.NoErr(i.StartSubscriber(ctx))
+	waitForTest(t, "stream started", i.subscriberReady)
+	is.NoErr(i.Teardown(ctx))
+	exec(ctx, t, conn, "INSERT INTO "+table+" (id, key) VALUES (1, 'k1')") // held by the slot, never delivered
+
+	cfg.NotFirstStart = true
+	afterIdentityCheck = func() {
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			_, err := conn.Exec(ctx, "SELECT pg_drop_replication_slot($1)", table)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("drop the slot: %v", err)
+				return
+			}
+			time.Sleep(100 * time.Millisecond) // the first run's walsender is on its way out
+		}
+		if _, err := conn.Exec(ctx, "SELECT pg_create_logical_replication_slot($1, 'pgoutput')", table); err != nil {
+			t.Errorf("create the slot again: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterIdentityCheck = nil })
+
+	i2, err := NewCDCIterator(ctx, pool, cfg)
+	afterIdentityCheck = nil
+	if err == nil {
+		// The refusal may also come when the stream holds the slot.
+		err = i2.StartSubscriber(ctx)
+		if err == nil {
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			recs, rerr := i2.NextN(rctx, 10)
+			cancel()
+			_ = i2.Teardown(ctx)
+			t.Fatalf("SILENT SKIP: the restart streamed from the replaced slot (read %d records, err %v); row 1 is lost", len(recs), rerr)
+		}
+		_ = i2.Teardown(ctx)
+	}
+	is.Equal(CodeOf(err), CodeSlotReplaced)
+	is.True(strings.Contains(err.Error(), "changed after this start checked it"))
+	is.True(strings.Contains(err.Error(), "This start has no saved position"))
+}
+
+// Review R1 on #558, the same window on a slot this start created: it is
+// dropped and created again between CREATE_REPLICATION_SLOT and the read that
+// follows it. The snapshot is exported from the created slot, so row 1,
+// written after its consistent point and before the new slot's, would be in
+// neither the snapshot nor the stream. Before, the limit was the
+// confirmed_flush_lsn read after the create, which is the new slot's.
+func TestSlotIdentity_SlotReplacedRightAfterCreate_Refused(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pool := test.ConnectPool(ctx, t, url)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	internal.AfterSlotCreateHook = func() error {
+		exec(ctx, t, conn, "INSERT INTO "+table+" (id, key) VALUES (1, 'k1')")
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			_, err := conn.Exec(ctx, "SELECT pg_drop_replication_slot($1)", table)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("drop the slot: %w", err)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_, err := conn.Exec(ctx, "SELECT pg_create_logical_replication_slot($1, 'pgoutput')", table)
+		return err
+	}
+	t.Cleanup(func() { internal.AfterSlotCreateHook = nil })
+
+	i, err := NewCDCIterator(ctx, pool, freshConfig(table, "conn-a"))
+	internal.AfterSlotCreateHook = nil
+	if err == nil {
+		err = i.StartSubscriber(ctx)
+		if err == nil {
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			recs, rerr := i.NextN(rctx, 10)
+			cancel()
+			_ = i.Teardown(ctx)
+			t.Fatalf("SILENT SKIP: the start streamed from the replaced slot (read %d records, err %v); row 1 is lost", len(recs), rerr)
+		}
+		_ = i.Teardown(ctx)
+	}
+	is.Equal(CodeOf(err), CodeSlotReplaced)
+}
+
+// Review R3 on #558: a fresh start whose owner check could not run (here its
+// timeout ends before the peek) fails closed with a code, like a resume's.
+func TestSlotOwner_FreshStartOwnerCheckFailed_Coded(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pool := test.ConnectPool(ctx, t, url)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	cfg := freshConfig(table, "conn-a")
+	i, err := NewCDCIterator(ctx, pool, cfg)
+	is.NoErr(err)
+	is.NoErr(i.Teardown(ctx))
+
+	cfg.NotFirstStart = true
+	cfg.IdentityCheckTimeout = time.Nanosecond
+	i2, err := NewCDCIterator(ctx, pool, cfg)
+	if err == nil {
+		_ = i2.Teardown(ctx)
+		t.Fatal("the start used the slot although its owner check did not run")
+	}
+	is.Equal(CodeOf(err), CodeSlotIdentityCheckFailed)
+	is.True(strings.Contains(err.Error(), "could not check the owner of replication slot"))
 }
 
 func TestOwnerTag(t *testing.T) {

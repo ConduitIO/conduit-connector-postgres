@@ -156,6 +156,12 @@ type SlotState struct {
 	Elsewhere bool
 	// Holder is the walsender that streams from it, nil when inactive.
 	Holder *SlotHolder
+	// ConfirmedFlushLSN is the slot's confirmed_flush_lsn as read in the
+	// same row as Holder, 0 when it is NULL (a physical slot, or an
+	// invalidated logical one). An inactive slot's confirmed_flush_lsn does
+	// not move, so a slot of the same name found later with a higher one is
+	// another slot, or one another client consumed (review R1 on #558).
+	ConfirmedFlushLSN pglogrepl.LSN
 }
 
 // ReadSlotHolder reads whether slot exists, whether it is a logical slot of
@@ -163,12 +169,13 @@ type SlotState struct {
 func ReadSlotHolder(ctx context.Context, pool *pgxpool.Pool, slot string) (SlotState, error) {
 	var active, here bool
 	var pid *int32
-	var app *string
+	var app, confirmed *string
 	err := pool.QueryRow(ctx, `
 		SELECT s.active, s.active_pid, a.application_name,
-		       s.slot_type = 'logical' AND s.database IS NOT DISTINCT FROM current_database()
+		       s.slot_type = 'logical' AND s.database IS NOT DISTINCT FROM current_database(),
+		       s.confirmed_flush_lsn::text
 		FROM pg_replication_slots s LEFT JOIN pg_stat_activity a ON a.pid = s.active_pid
-		WHERE s.slot_name = $1`, slot).Scan(&active, &pid, &app, &here)
+		WHERE s.slot_name = $1`, slot).Scan(&active, &pid, &app, &here, &confirmed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SlotState{}, nil
 	}
@@ -176,6 +183,11 @@ func ReadSlotHolder(ctx context.Context, pool *pgxpool.Pool, slot string) (SlotS
 		return SlotState{}, fmt.Errorf("failed to read replication slot %q: %w", slot, err)
 	}
 	st := SlotState{Exists: true, Elsewhere: !here}
+	if confirmed != nil {
+		if st.ConfirmedFlushLSN, err = pglogrepl.ParseLSN(*confirmed); err != nil {
+			return SlotState{}, fmt.Errorf("failed to parse confirmed_flush_lsn %q of replication slot %q: %w", *confirmed, slot, err)
+		}
+	}
 	if !active {
 		return st, nil
 	}

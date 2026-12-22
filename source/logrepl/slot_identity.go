@@ -154,6 +154,11 @@ type slotIdentityCheck struct {
 	// confirmed is the slot's confirmed_flush_lsn when it was checked, 0 when
 	// the slot was not read.
 	confirmed pglogrepl.LSN
+	// confirmedRead: confirmed is the slot's as a fresh start read it before
+	// its owner check, and holds even when 0 (a NULL confirmed_flush_lsn), so
+	// heldConfirmedLimit never falls back to the slot the subscription found
+	// (review R1 on #558).
+	confirmedRead bool
 	// bound is the saved position's CoveredThrough, 0 when it has none.
 	bound pglogrepl.LSN
 	// beaconLSN is the end LSN of the beacon found (identityBeacon).

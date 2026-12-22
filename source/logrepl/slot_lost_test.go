@@ -17,6 +17,7 @@ package logrepl
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +65,14 @@ func TestCDCIterator_SlotDroppedMidRun_SlotLost(t *testing.T) {
 	_, err = i.NextN(rctx, 1)
 	is.True(err != nil)
 	is.Equal(CodeOf(err), CodeSlotLost)
+
+	// Review R2 on #558: logrepl.allowWALGap helps only a source with a saved
+	// position; before the first ack the restart is start_position_lost
+	// whatever it says, so the fix must not offer it unqualified.
+	var se *SlotError
+	is.True(errors.As(err, &se))
+	is.True(strings.Contains(se.Fix, "Only with a saved position"))
+	is.True(strings.Contains(se.Fix, "before the first acknowledgement logrepl.allowWALGap does not apply"))
 }
 
 // Review N3 on #558: the slot is not held during the snapshot, so it can be

@@ -37,3 +37,14 @@ func TestSource_LogreplConfig_SnapshotFetchSize(t *testing.T) {
 	is.Equal(conf.SnapshotFetchSize, 777) // snapshot.fetchSize must reach the logrepl config
 	is.Equal(conf.BatchSize, 5)           // sdk.batch.size stays the CDC batch size
 }
+
+// Review R5 on #558: logrepl.allowPublicationFilters must reach the logrepl
+// config, and stays off unless set.
+func TestSource_LogreplConfig_AllowPublicationFilters(t *testing.T) {
+	is := is.New(t)
+	for _, allow := range []bool{false, true} {
+		s := &Source{config: source.Config{LogreplAllowPublicationFilters: allow}}
+		s.config.BatchSize = lang.Ptr(5)
+		is.Equal(s.logreplConfig(nil, nil).AllowPublicationFilters, allow)
+	}
+}

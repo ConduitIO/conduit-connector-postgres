@@ -600,14 +600,21 @@ func streamHolderHook(pool *pgxpool.Pool, slot string, serverVersion int, beacon
 }
 
 // heldConfirmedLimit is the highest confirmed_flush_lsn the slot may have
-// until the stream holds it: what the identity check accepted, or, for a
-// slot this run created or a fresh start, what the subscription read right
-// after creating or opening it. Nothing holds the slot in between (on
-// Postgres 17 it is inactive right after CREATE_REPLICATION_SLOT), and a slot
-// that replaced it was created later, so its confirmed_flush_lsn is past
-// this.
+// until the stream holds it: for a slot this run created, the consistent
+// point CREATE_REPLICATION_SLOT returned; otherwise what the identity check
+// accepted, or what a fresh start read before it accepted an existing slot
+// (review R1 on #558). Nothing holds the slot in between (on Postgres 17 it
+// is inactive right after CREATE_REPLICATION_SLOT), and a slot that replaced
+// it was created later, so its confirmed_flush_lsn is past this.
 func heldConfirmedLimit(sub *internal.Subscription, ident slotIdentityCheck) pglogrepl.LSN {
-	if sub.TXSnapshotID == "" && ident.confirmed != 0 {
+	// Invariant 3 (review R1 on #558): not sub.ConfirmedFlushLSN, which is
+	// read after the create and would be the replacement's if the created
+	// slot was dropped and created again in between.
+	// guard: logrepl-created-slot-limit-consistent-point tests=^TestSlotIdentity_SlotReplacedRightAfterCreate_Refused$
+	if sub.TXSnapshotID != "" {
+		return sub.CreatedConfirmedLSN
+	}
+	if ident.confirmed != 0 || ident.confirmedRead {
 		return ident.confirmed
 	}
 	return sub.ConfirmedFlushLSN
@@ -617,12 +624,38 @@ func heldConfirmedLimit(sub *internal.Subscription, ident slotIdentityCheck) pgl
 // refused like a replaced one, anything else is slot_beacon_failed.
 func beaconError(c CDCConfig, serverVersion int, err error) error {
 	if errors.Is(err, internal.ErrSlotNotHeld) {
+		if !hasSavedPosition(c) {
+			return newSlotChangedAfterCheckError(c, 0, err.Error())
+		}
 		e := newSlotReplacedError(c.SlotName, describeSavedPosition(c), 0)
 		e.Message = fmt.Sprintf("replication slot %q changed after this start checked it (%v): it was dropped and created again, "+
 			"or another client moved it. Common causes: a third party recreating the slot, another pipeline or tool consuming it", c.SlotName, err)
 		return e
 	}
 	return newSlotBeaconError(c.SlotName, serverVersion, err)
+}
+
+// newSlotChangedAfterCheckError is CodeSlotReplaced for a slot that moved past
+// the limit this start checked it at. With a saved position it is
+// newSlotReplacedError; a start with no saved position (review R1 on #558)
+// has only the slot it checked to read from, so its text says that.
+func newSlotChangedAfterCheckError(c CDCConfig, confirmed pglogrepl.LSN, detail string) *SlotError {
+	if hasSavedPosition(c) {
+		return newSlotReplacedError(c.SlotName, describeSavedPosition(c), confirmed)
+	}
+	return &SlotError{
+		Code: CodeSlotReplaced,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q changed after this start checked it (%s): it was dropped and created "+
+			"again under the same name, or another client consumed or advanced it. This start has no saved position, so "+
+			"the slot it checked was its only record of where to read from, and streaming from the slot as it is now would "+
+			"skip every change the checked slot held that was not delivered. Common causes: a script that drops and "+
+			"creates the slot, another source with the same logrepl.slotName starting for the first time, or another "+
+			"client consuming the slot", c.SlotName, detail),
+		Fix: "Find out what replaced or moved the slot and stop it. Then recreate the source connector, which starts it as " +
+			"new (a snapshot with snapshotMode: initial, the default), and accept that changes the checked slot held may be " +
+			"missing at the destination; for a pipeline from a configuration file, give the source connector a new id",
+	}
 }
 
 // verifyHeldSlot returns the check run once the stream holds the slot
@@ -638,7 +671,8 @@ func verifyHeldSlot(c CDCConfig, limit pglogrepl.LSN, beacons *internal.Beacons,
 		// guard: logrepl-verifyheld-limit tests=^TestSlotIdentity_RecreatedAfterIdentityCheck_Refused$|^TestSlotIdentity_FreshStartSlotReplacedMidSnapshot_Refused$
 		if slot.ConfirmedFlushLSN > limit {
 			if !c.AllowWALGap {
-				return newSlotReplacedError(c.SlotName, describeSavedPosition(c), slot.ConfirmedFlushLSN)
+				return newSlotChangedAfterCheckError(c, slot.ConfirmedFlushLSN,
+					fmt.Sprintf("its confirmed_flush_lsn %s is past %s, where it was when this start checked it", slot.ConfirmedFlushLSN, limit))
 			}
 			warnReplacedAccepted(ctx, c, slot.ConfirmedFlushLSN)
 			// The accepted slot gets an identity of its own, stamped now.
@@ -901,8 +935,11 @@ func (i *CDCIterator) slotLostOr(err error, when string, fallback error) error {
 			"same reason (postgres.source.slot_wal_gap, or postgres.source.start_position_lost before the first "+
 			"acknowledgement)", i.config.SlotName, when, err),
 		Fix: "Find out what dropped the slot (an operator, a script, another connector's delete) and stop it. Then " +
-			"recreate the source connector to snapshot the tables again, or, if the changes in the gap are not needed, " +
-			"start once with `logrepl.allowWALGap: true` and remove it after the first record was delivered",
+			"recreate the source connector to snapshot the tables again. Only with a saved position (the source " +
+			"acknowledged a record before), if the changes in the gap are not needed, start once with " +
+			"`logrepl.allowWALGap: true` and remove it after the first record was delivered; before the first " +
+			"acknowledgement logrepl.allowWALGap does not apply, and the restart is refused with " +
+			"postgres.source.start_position_lost whatever it says",
 	}
 }
 
@@ -1235,7 +1272,10 @@ func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, ser
 		return err
 	}
 	// Whoever created it, it must not filter rows or columns of c.Tables, in
-	// import mode too (review N6 on #558).
+	// import mode too (review N6 on #558): an import skips the coverage check
+	// below, so this is its only check that Postgres streams every row and
+	// column of c.Tables.
+	// guard: logrepl-publication-filters-checked-in-import tests=^TestPublicationFilters_ImportMode_Refused$
 	if err := checkPublicationFilters(ctx, pool, c, server); err != nil {
 		return err
 	}

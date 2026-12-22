@@ -63,6 +63,13 @@ type Subscription struct {
 	// subscription creation (F0 in the offset-import design).
 	ConfirmedFlushLSN pglogrepl.LSN
 
+	// CreatedConfirmedLSN is the confirmed_flush_lsn of the slot this call
+	// created, as CREATE_REPLICATION_SLOT returned it (its consistent
+	// point); 0 when the call did not create the slot. ConfirmedFlushLSN is
+	// read after the create, so it is another slot's if the created one was
+	// dropped and created again in between (review R1 on #558).
+	CreatedConfirmedLSN pglogrepl.LSN
+
 	// OnSkip, when set, is called for every change the resume point or the
 	// import's partial rule skips, before it is dropped. The Debezium mode
 	// uses it to keep numbering a transaction's events across the skipped
@@ -372,6 +379,14 @@ func newSubscription(
 	// created: CREATE_REPLICATION_SLOT succeeded in this call (a duplicate
 	// error leaves SnapshotName empty).
 	created := result.SnapshotName != ""
+	var createdConfirmed pglogrepl.LSN
+	if created {
+		if createdConfirmed, err = pglogrepl.ParseLSN(result.ConsistentPoint); err != nil {
+			err = &SlotCreatedError{ConsistentPoint: result.ConsistentPoint,
+				Err: fmt.Errorf("failed to parse the consistent point of replication slot %q: %w", slotName, err)}
+			return nil, err
+		}
+	}
 
 	// AfterSlotCreateHook is a test seam, see its doc.
 	if hook := AfterSlotCreateHook; created && hook != nil {
@@ -419,6 +434,8 @@ func newSubscription(
 		Resume:            ResumePoint{LSN: startLSN},
 		RestartLSN:        slotInfo.RestartLSN,
 		ConfirmedFlushLSN: slotInfo.ConfirmedFlushLSN,
+
+		CreatedConfirmedLSN: createdConfirmed,
 
 		conn: conn,
 		pool: pool,

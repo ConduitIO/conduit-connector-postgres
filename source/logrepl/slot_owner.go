@@ -69,12 +69,25 @@ const publicationNamePath = "logrepl.publicationName"
 // the slot identity check (resolveSlotIdentity). slotExisted reports that the
 // fresh start found the slot and accepted it.
 func checkSlotOwnerAndIdentity(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (slotExisted bool, ident slotIdentityCheck, err error) {
-	if slotExisted, err = checkFreshStartSlot(ctx, pool, c, server); err != nil {
+	st, err := checkFreshStartSlot(ctx, pool, c, server)
+	if err != nil {
 		return false, slotIdentityCheck{}, err
 	}
+	slotExisted = st.Exists
 	ident, err = resolveSlotIdentity(ctx, pool, c, server)
 	if err != nil {
 		return slotExisted, ident, err
+	}
+	// Invariant 3 (review R1 on #558): the fresh start accepted the slot as
+	// it was before the owner check, with this confirmed_flush_lsn. Nothing
+	// moves an inactive slot, so a slot of the same name past it when the
+	// start stamps it or the stream holds it (heldConfirmedLimit) was dropped
+	// and created again, or consumed by another client, after the check:
+	// streaming from it would skip what the checked slot held. Without this
+	// the limit is whatever slot OpenSubscription finds, which accepts any.
+	// guard: logrepl-fresh-start-accepted-slot-limit tests=^TestSlotOwner_SlotReplacedAfterOwnerCheck_Refused$
+	if slotExisted {
+		ident.confirmed, ident.confirmedRead = st.ConfirmedFlushLSN, true
 	}
 	return slotExisted, ident, checkResumeOwner(ctx, pool, c, server, ident)
 }
@@ -162,12 +175,13 @@ func newSlotOwnedByOtherOnResumeError(c CDCConfig, reason string) *SlotError {
 }
 
 // checkFreshStartSlot runs checkSlotOwnership for a fresh start (no saved
-// position, no import) and reports whether it accepted an existing slot. A
-// start with a saved position or an import is not checked here: its position
-// is its evidence (resolveSlotIdentity).
-func checkFreshStartSlot(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (bool, error) {
+// position, no import). The returned state's Exists reports that it accepted
+// an existing slot, and its ConfirmedFlushLSN is where that slot was before
+// the owner check. A start with a saved position or an import is not checked
+// here: its position is its evidence (resolveSlotIdentity).
+func checkFreshStartSlot(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (internal.SlotState, error) {
 	if c.Import != nil || hasSavedPosition(c) {
-		return false, nil
+		return internal.SlotState{}, nil
 	}
 	return checkSlotOwnership(ctx, pool, c, server)
 }
@@ -179,10 +193,12 @@ func checkFreshStartSlot(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, s
 // Invariant 3 (#557): a slot of the same name may be another source's. Taking
 // it over consumes that source's changes, and a later delete of this source
 // would drop it.
-func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (bool, error) {
+func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) (internal.SlotState, error) {
+	// The confirmed_flush_lsn read here, before the owner check, is the limit
+	// the accepted slot is held to (checkSlotOwnerAndIdentity).
 	st, err := readSlotOnceFree(ctx, pool, c.SlotName)
 	if err != nil {
-		return false, err
+		return internal.SlotState{}, err
 	}
 	// Invariant 3 (#558 review): an earlier run of this connector streamed
 	// from a slot that is gone, and acked nothing (or it would have a
@@ -191,18 +207,18 @@ func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, se
 	// would be skipped. A snapshot would not bring back the deletes.
 	// guard: logrepl-start-position-lost-refused tests=^TestStartPositionLost_SlotDroppedBeforeFirstAck_Refused$|^TestStartPositionLost_SnapshotMode_Refused$ pkgs=./
 	if !st.Exists && c.NotFirstStart {
-		return false, newStartPositionLostError(c)
+		return st, newStartPositionLostError(c)
 	}
 	if !st.Exists {
-		return false, nil
+		return st, nil
 	}
 	if st.Elsewhere {
-		return true, newSlotOwnedElsewhereError(c, "it is not a logical replication slot of this database (slot names are "+
+		return st, newSlotOwnedElsewhereError(c, "it is not a logical replication slot of this database (slot names are "+
 			"shared by every database of the server)")
 	}
 	if holder := st.Holder; holder != nil {
 		// Streaming cannot start on a held slot, whatever the settings say.
-		return true, newSlotOwnedElsewhereError(c, fmt.Sprintf("another connection streams from it (backend pid %d, "+
+		return st, newSlotOwnedElsewhereError(c, fmt.Sprintf("another connection streams from it (backend pid %d, "+
 			"application_name %q), so it is in use by another source or client", holder.PID, holder.AppName))
 	}
 
@@ -223,13 +239,17 @@ func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, se
 		cancel()
 		switch {
 		case errors.Is(err, internal.ErrSlotActive):
-			return true, newSlotOwnedElsewhereError(c, "another connection started streaming from it during the check")
+			return st, newSlotOwnedElsewhereError(c, "another connection started streaming from it during the check")
+		case err != nil && ctx.Err() != nil:
+			return st, err // stopped, not a verdict
 		case err != nil:
-			return true, fmt.Errorf("failed to check who owns replication slot %q: %w", c.SlotName, err)
+			// Fail closed with a code (review R3 on #558): the check did not
+			// run, so the slot may be another source's.
+			return st, newSlotOwnerCheckFailedError(c.SlotName, timeout, err)
 		case owner == mine:
 			sdk.Logger(ctx).Info().Str("slot", c.SlotName).
 				Msg("the replication slot exists and was created by this connector (an earlier start that saved no position); using it")
-			return true, nil
+			return st, nil
 		case owner != "":
 			reason = fmt.Sprintf("its last owner mark is another Conduit source's (owner tag %s)", shortTag(owner))
 		default:
@@ -240,7 +260,7 @@ func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, se
 
 	// guard: logrepl-fresh-start-slot-not-owned-refused tests=^TestSlotOwner_TwoSourcesDefaultSlot_SecondRefused$|^TestSlotOwner_ForeignInactiveSlot_RefusedThenTakenOver$ pkgs=./
 	if !c.AllowSlotTakeover {
-		return true, newSlotOwnedElsewhereError(c, reason)
+		return st, newSlotOwnedElsewhereError(c, reason)
 	}
 	sdk.Logger(ctx).Warn().
 		Str("code", string(CodeSlotTakeoverAccepted)).
@@ -248,7 +268,7 @@ func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, se
 		Msgf("SLOT TAKEOVER ACCEPTED (logrepl.allowSlotTakeover): replication slot %q exists and this connector cannot prove "+
 			"it created it (%s). This source now consumes it from its confirmed_flush_lsn: if another source or client uses "+
 			"it, that one loses the changes this source consumes, and its own restart is refused", c.SlotName, reason)
-	return true, nil
+	return st, nil
 }
 
 // readSlotOnceFree reads whether the slot exists and who holds it, waiting up

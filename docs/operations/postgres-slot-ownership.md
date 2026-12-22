@@ -161,6 +161,26 @@ Stop whatever drops the slot. The restart is refused (`postgres.source.slot_wal_
 to snapshot again, or, with a saved position, accept the gap once with `logrepl.allowWALGap: true` and remove it after
 the first record is delivered.
 
+## `postgres.source.slot_replaced` on a start with no saved position
+
+### Symptom
+
+A source with no saved position refuses to start with `postgres.source.slot_replaced`, and the message says "changed
+after this start checked it" and "This start has no saved position".
+
+### Diagnosis
+
+The start found its slot and accepted it, then, before the stream held it, the slot of that name moved past the
+`confirmed_flush_lsn` the start read: it was dropped and created again under the same name (a reset script, another
+source with the same `logrepl.slotName` on its first start), or another client consumed or advanced it. Streaming
+from it would skip the changes the checked slot held.
+
+### Remediation
+
+Stop whatever replaces or consumes the slot. Then recreate the source connector, as for
+[`postgres.source.start_position_lost`](#postgressourcestart_position_lost); changes the checked slot held may be
+missing at the destination.
+
 ## `postgres.source.publication_filtered`
 
 ### Symptom

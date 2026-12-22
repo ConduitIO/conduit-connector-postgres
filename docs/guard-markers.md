@@ -121,4 +121,10 @@ remains in the database (`logrepl-cleanup-publication-in-use-kept`), and the own
 `logrepl-cleanup-waits-for-inactive-slot` stays, now killed by `Test_Cleanup_WaitsForOwnHolderToRelease`: the cleanup
 no longer terminates the holder, so without the wait a slot whose own walsender is still exiting is kept. The tests
 that need a database without other slots (`Test_Cleanup_ForeignPublication_Kept`,
-`Test_Cleanup_PublicationWithOtherSlot_Kept`) create one of their own (`test.CreateDatabase`).
+`Test_Cleanup_PublicationWithOtherSlot_Kept`) create one of their own (`test.CreateDatabase`). Review round 3 on #558 adds three:
+`logrepl-fresh-start-accepted-slot-limit` holds a slot a fresh start accepted to the `confirmed_flush_lsn` read before
+the owner check, killed by `TestSlotOwner_SlotReplacedAfterOwnerCheck_Refused`;
+`logrepl-created-slot-limit-consistent-point` holds a slot the start created to the consistent point
+`CREATE_REPLICATION_SLOT` returned, killed by `TestSlotIdentity_SlotReplacedRightAfterCreate_Refused`; and
+`logrepl-publication-filters-checked-in-import` runs the publication filter check in import mode, killed by
+`TestPublicationFilters_ImportMode_Refused`.

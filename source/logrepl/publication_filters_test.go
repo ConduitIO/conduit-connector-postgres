@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-postgres/source/dbzoffset"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl/internal"
 	"github.com/conduitio/conduit-connector-postgres/test"
 	"github.com/jackc/pgx/v5"
@@ -151,4 +153,58 @@ func TestPublicationFilters_OtherTableFiltered_Accepted(t *testing.T) {
 	logs, err := filtersIterator(ctx, t, url, pub, false, t1)
 	is.NoErr(err)
 	is.True(!strings.Contains(logs, string(CodePublicationFiltersAccepted)))
+}
+
+// Review R5 on #558: the filter check runs in import mode too, which skips the
+// coverage check (the import preflight checks the tables). Moving the filter
+// check after the import return would make an import stream silently through
+// a filtered publication.
+func TestPublicationFilters_ImportMode_Refused(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	requireFilterServer(ctx, t, url)
+	pool := test.ConnectPool(ctx, t, url)
+	server, err := internal.ReadServerInfo(ctx, pool)
+	is.NoErr(err)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pub := filteredPublication(ctx, t, conn, fmt.Sprintf("FOR TABLE %q WHERE (id > 100)", table))
+
+	err = ensurePublication(ctx, pool, CDCConfig{
+		Tables: []string{table}, PublicationName: pub, Import: &dbzoffset.Import{},
+	}, server)
+	is.Equal(CodeOf(err), CodePublicationFiltered)
+}
+
+// Review R5 on #558: logrepl.allowPublicationFilters reaches the CDC iterator
+// through the combined iterator's config; without it the start is refused,
+// with it the start succeeds and warns.
+func TestPublicationFilters_CombinedConfigWiring(t *testing.T) {
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	requireFilterServer(ctx, t, url)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pub := filteredPublication(ctx, t, conn, fmt.Sprintf("FOR TABLE %q WHERE (id > 100)", table))
+	pool := test.ConnectPool(ctx, t, url)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: pub, PublicationName: pub})
+	})
+	for _, allow := range []bool{false, true} {
+		is := is.New(t)
+		// The combined iterator logs from its goroutines too, also after
+		// Teardown returns.
+		logs := &syncBuffer{}
+		lctx := zerolog.New(logs).WithContext(ctx)
+		it, err := NewCombinedIterator(lctx, pool, Config{
+			Position: opencdc.Position{}, Tables: []string{table}, TableKeys: map[string]string{table: "id"},
+			PublicationName: pub, SlotName: pub, OwnerID: "conn-a", AllowPublicationFilters: allow,
+		})
+		if !allow {
+			is.Equal(CodeOf(err), CodePublicationFiltered)
+			continue
+		}
+		is.NoErr(err)
+		is.NoErr(it.Teardown(ctx))
+		is.True(strings.Contains(logs.String(), string(CodePublicationFiltersAccepted)))
+	}
 }
