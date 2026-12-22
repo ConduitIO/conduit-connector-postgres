@@ -105,7 +105,7 @@ func insert(ctx context.Context, t *testing.T, pool *pgxpool.Pool, table, key st
 func config(table string, pos opencdc.Position) logrepl.Config {
 	return logrepl.Config{
 		Position: pos, Tables: []string{table}, TableKeys: map[string]string{table: "id"},
-		PublicationName: table, SlotName: table, BatchSize: 10,
+		PublicationName: table, SlotName: table, BatchSize: 10, OwnerID: "test:" + table, // one connector across restarts (#557)
 	}
 }
 
@@ -143,7 +143,11 @@ func TestFailover_SlotIdentitySurvivesPromotion(t *testing.T) {
 	// Run 1 on the primary: one acked record, then idle long enough for the
 	// connector to advance the slot past the saved position, a beacon at a
 	// time.
-	it, err := logrepl.NewCombinedIterator(ctx, primary, config(table, nil))
+	// The slot was created by hand (failover=true), so the first start takes
+	// it over explicitly (#557).
+	first := config(table, nil)
+	first.AllowSlotTakeover = true
+	it, err := logrepl.NewCombinedIterator(ctx, primary, first)
 	is.NoErr(err)
 	insert(ctx, t, primary, table, "acked")
 	recs, err := it.NextN(ctx, 1)

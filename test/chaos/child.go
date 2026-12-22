@@ -33,6 +33,7 @@ import (
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
 	"github.com/conduitio/conduit-connector-postgres/source/position"
 	"github.com/conduitio/conduit-connector-postgres/source/snapshot"
+	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
@@ -159,6 +160,13 @@ func runRealChild() {
 		// pages and a kill lands between them.
 		cfg["snapshot.fetchSize"] = strconv.Itoa(batchSize)
 	}
+
+	// Conduit runs a connector under a stable connector ID, and the source
+	// proves by it that a slot it finds on a start with no saved position
+	// is its own (#557): a kill before the first ack restarts with no
+	// position on the slot this child created. Every run of one scenario is
+	// the same connector, so the ID is derived from the slot.
+	ctx = test.WithConnectorID(ctx, "chaos:"+slot)
 
 	if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), postgres.Connector.NewSpecification().SourceParams); err != nil {
 		childFatalf("parse config: %v", err)

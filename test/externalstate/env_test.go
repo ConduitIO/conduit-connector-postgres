@@ -32,6 +32,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	postgres "github.com/conduitio/conduit-connector-postgres"
 	"github.com/conduitio/conduit-connector-postgres/source/logrepl"
+	"github.com/conduitio/conduit-connector-postgres/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -134,6 +135,9 @@ func (s scenario) open(ctx context.Context, url string, pos opencdc.Position, ex
 	for k, v := range extra {
 		cfg[k] = v
 	}
+	// One connector per scenario, as Conduit runs it: a restart with no
+	// saved position proves by this ID that the slot is its own (#557).
+	ctx = test.WithConnectorID(ctx, "externalstate:"+s.table)
 	src := postgres.Connector.NewSource()
 	if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), postgres.Connector.NewSpecification().SourceParams); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)

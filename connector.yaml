@@ -456,7 +456,9 @@ specification:
     `postgres.source.slot_replaced` (no data is lost; check the slot and start once with
     `logrepl.allowWALGap: true`). After a promotion, set `synchronized_standby_slots` on
     the new primary to slots that exist there: decoding a failover slot waits for every
-    slot it names.
+    slot it names. The connector does not create failover slots, so a `failover = true`
+    slot is created by hand before the pipeline's first start, and that start needs
+    `logrepl.allowSlotTakeover: true` once (see [One slot per source](#one-slot-per-source)).
 
     After a `pg_upgrade`: the new cluster can have another system identifier, and the
     migrated slot is a new slot, so the start is refused with
