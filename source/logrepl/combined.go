@@ -111,6 +111,9 @@ type Config struct {
 	// slot that exists (#557). See CDCConfig.
 	OwnerID           string
 	AllowSlotTakeover bool
+	// AllowPublicationFilters accepts a publication that filters rows or
+	// columns of a configured table, with a warning. See CDCConfig.
+	AllowPublicationFilters bool
 	// NotFirstStart: the source opens with no saved position and the host
 	// did not say this is the connector's first start. See CDCConfig.
 	NotFirstStart bool
@@ -418,19 +421,20 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		// Seed the handler with the start position so DBZ-3 carry-forward fields
 		// (e.g. SnapshotLowWatermarkLSN) survive across the snapshot->CDC handoff
 		// and every subsequent CDC restart.
-		StartPosition:        pos,
-		SchemaDriftPolicy:    c.conf.SchemaDriftPolicy,
-		Import:               c.conf.Import,
-		AllowWALGap:          c.conf.AllowWALGap,
-		AllowTruncateSkip:    c.conf.AllowTruncateSkip,
-		AllowUnverifiedSlot:  c.conf.AllowUnverifiedSlot,
-		OwnerID:              c.conf.OwnerID,
-		AllowSlotTakeover:    c.conf.AllowSlotTakeover,
-		NotFirstStart:        c.conf.NotFirstStart,
-		IdentityCheckTimeout: c.conf.IdentityCheckTimeout,
-		BeaconFailureTimeout: c.conf.BeaconFailureTimeout,
-		JSON:                 c.conf.JSON,
-		Debezium:             c.conf.Debezium,
+		StartPosition:           pos,
+		SchemaDriftPolicy:       c.conf.SchemaDriftPolicy,
+		Import:                  c.conf.Import,
+		AllowWALGap:             c.conf.AllowWALGap,
+		AllowTruncateSkip:       c.conf.AllowTruncateSkip,
+		AllowUnverifiedSlot:     c.conf.AllowUnverifiedSlot,
+		OwnerID:                 c.conf.OwnerID,
+		AllowSlotTakeover:       c.conf.AllowSlotTakeover,
+		AllowPublicationFilters: c.conf.AllowPublicationFilters,
+		NotFirstStart:           c.conf.NotFirstStart,
+		IdentityCheckTimeout:    c.conf.IdentityCheckTimeout,
+		BeaconFailureTimeout:    c.conf.BeaconFailureTimeout,
+		JSON:                    c.conf.JSON,
+		Debezium:                c.conf.Debezium,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create CDC iterator: %w", err)

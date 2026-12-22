@@ -155,6 +155,17 @@ type Config struct {
 	// start: from then on the slot carries this connector's owner mark.
 	LogreplAllowSlotTakeover bool `json:"logrepl.allowSlotTakeover" default:"false"`
 
+	// LogreplAllowPublicationFilters lets the source stream from a
+	// publication that has a row filter (`FOR TABLE t WHERE ...`) or a column
+	// list (`FOR TABLE t (a, b)`) on a configured table (Postgres 15+).
+	// Postgres then leaves out the rows the filter rejects and the columns
+	// not listed, before the source sees them and with no error, so the start
+	// is refused by default with `postgres.source.publication_filtered`. Set
+	// this only if the publication filters on purpose and the destination
+	// must not get those rows or columns (DATA LOSS otherwise: they are never
+	// delivered); every start then logs a warning naming the filtered tables.
+	LogreplAllowPublicationFilters bool `json:"logrepl.allowPublicationFilters" default:"false"`
+
 	// LogreplSlotIdentityCheckTimeout bounds the replication slot identity
 	// check at start (#442), which reads the slot without consuming it to
 	// find the connector's identity beacon. It decodes from the slot's

@@ -1883,6 +1883,20 @@ pipelines:
           # Type: string
           # Required: no
           json.invalidUTF8: "base64"
+          # LogreplAllowPublicationFilters lets the source stream from a
+          # publication that has a row filter (`FOR TABLE t WHERE ...`) or a
+          # column list (`FOR TABLE t (a, b)`) on a configured table (Postgres
+          # 15+). Postgres then leaves out the rows the filter rejects and the
+          # columns not listed, before the source sees them and with no error,
+          # so the start is refused by default with
+          # `postgres.source.publication_filtered`. Set this only if the
+          # publication filters on purpose and the destination must not get
+          # those rows or columns (DATA LOSS otherwise: they are never
+          # delivered); every start then logs a warning naming the filtered
+          # tables.
+          # Type: bool
+          # Required: no
+          logrepl.allowPublicationFilters: "false"
           # LogreplAllowSlotTakeover lets a source with no saved position (a new
           # connector, or one that never saved a position) use a replication
           # slot that already exists although it cannot prove it created that

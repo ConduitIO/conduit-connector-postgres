@@ -99,6 +99,10 @@ type CDCConfig struct {
 	// connector cannot prove it created, with a warning; refused otherwise
 	// with CodeSlotOwnedElsewhere (#557).
 	AllowSlotTakeover bool
+	// AllowPublicationFilters accepts, with a warning on every start, a
+	// publication with a row filter or a column list on a configured table
+	// (Postgres 15+); refused otherwise with CodePublicationFiltered.
+	AllowPublicationFilters bool
 	// NotFirstStart is set by the source for a start with no saved position
 	// that the host did not announce as the connector's first start (Conduit
 	// calls LifecycleOnCreated once, before a new connector's first Open). A
@@ -199,7 +203,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 	}
 	c.StartPosition.SystemIdentifier, c.StartPosition.Timeline = history.SystemID, history.Timeline
 
-	if err := ensurePublication(ctx, pool, c); err != nil {
+	if err := ensurePublication(ctx, pool, c, server); err != nil {
 		return nil, err
 	}
 
@@ -1219,13 +1223,20 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 // publication is used as it is, so it can stream tables that are not in
 // c.Tables (see CDCHandler.tableName), but it must publish every change of
 // c.Tables (checkPublicationCoverage, #511). It must publish TRUNCATE unless
-// logrepl.allowTruncateSkip (checkPublicationTruncate), in import mode too.
-func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
+// logrepl.allowTruncateSkip (checkPublicationTruncate), in import mode too, and
+// it must not filter the rows or columns of c.Tables unless
+// logrepl.allowPublicationFilters (checkPublicationFilters).
+func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, server internal.ServerInfo) error {
 	if err := createPublicationIfMissing(ctx, pool, c); err != nil {
 		return err
 	}
 	// Whoever created it, it must publish TRUNCATE (#344).
 	if err := checkPublicationTruncate(ctx, pool, c); err != nil {
+		return err
+	}
+	// Whoever created it, it must not filter rows or columns of c.Tables, in
+	// import mode too (review N6 on #558).
+	if err := checkPublicationFilters(ctx, pool, c, server); err != nil {
 		return err
 	}
 	if c.Import != nil {
