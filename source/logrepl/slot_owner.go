@@ -51,6 +51,9 @@ const (
 	// CodeCleanupSlotKept is the warning of a delete that leaves the slot in
 	// place because it cannot prove the slot is this connector's.
 	CodeCleanupSlotKept Code = "postgres.cleanup.slot_kept"
+	// CodeStartPositionLost: the source opens with no saved position, this is
+	// not the connector's first start, and its slot is gone.
+	CodeStartPositionLost Code = "postgres.source.start_position_lost"
 	// CodeCleanupPublicationKept is the warning of a delete that leaves the
 	// publication in place.
 	CodeCleanupPublicationKept Code = "postgres.cleanup.publication_kept"
@@ -162,6 +165,15 @@ func checkSlotOwnership(ctx context.Context, pool *pgxpool.Pool, c CDCConfig, se
 	if err != nil {
 		return false, err
 	}
+	// Invariant 3 (#558 review): an earlier run of this connector streamed
+	// from a slot that is gone, and acked nothing (or it would have a
+	// position). Creating a slot now starts at today's WAL: every change it
+	// read but did not deliver, and every change made while no slot existed,
+	// would be skipped. A snapshot would not bring back the deletes.
+	// guard: logrepl-start-position-lost-refused tests=^TestStartPositionLost_SlotDroppedBeforeFirstAck_Refused$|^TestStartPositionLost_SnapshotMode_Refused$ pkgs=./
+	if !st.Exists && c.NotFirstStart {
+		return false, newStartPositionLostError(c)
+	}
 	if !st.Exists {
 		return false, nil
 	}
@@ -251,6 +263,24 @@ func newSlotOwnedElsewhereError(c CDCConfig, reason string) *SlotError {
 			"If the slot is left over and nothing uses it any more, drop it (SELECT pg_drop_replication_slot('%s')) and start "+
 			"again. Only if you are certain this source should take over the slot and nothing else uses it, start once "+
 			"with `logrepl.allowSlotTakeover: true` and remove the setting afterwards", publicationNamePath, c.SlotName),
+	}
+}
+
+func newStartPositionLostError(c CDCConfig) *SlotError {
+	return &SlotError{
+		Code: CodeStartPositionLost,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("this source has no saved position and this is not its first start (Conduit announces a "+
+			"connector's first start once, before it opens), and replication slot %q does not exist. An earlier run "+
+			"created the slot and stopped before any record was acknowledged, and the slot was dropped since, or the slot "+
+			"name was changed. A new slot starts at the current end of the WAL, so every change since the first start "+
+			"that was not delivered would be skipped, and a snapshot would not bring back rows deleted in the meantime. "+
+			"The refusal also covers a first start that failed before it created the slot, which lost nothing; the "+
+			"source cannot tell the two apart", c.SlotName),
+		Fix: "Recreate the source connector, which starts it as new (a snapshot with snapshotMode: initial, the " +
+			"default), and accept that changes since the first start may be missing at the destination; for a " +
+			"pipeline from a configuration file, give the source connector a new id. If logrepl.slotName was changed, " +
+			"set it back",
 	}
 }
 

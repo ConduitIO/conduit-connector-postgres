@@ -172,8 +172,8 @@ func runRealChild() {
 		childFatalf("parse config: %v", err)
 	}
 
-	if err := src.Open(ctx, resumePosition); err != nil {
-		childFatalf("open: %v", err)
+	if err := openAsConduit(ctx, src, cfg, run, resumePosition); err != nil {
+		childFatalf("%v", err)
 	}
 	printMarkerf("OPENED")
 
@@ -286,6 +286,22 @@ func handleDriftHalt(ctx context.Context, src sdk.Source, err error, haltExpecte
 // window when it is the marker (durable but not yet acked — a kill here IS
 // the approval), then ack. Failures are fatal via childFatalf, with the
 // exact messages the inline loop used.
+// openAsConduit opens the source as Conduit does: it announces the
+// connector's first start once (LifecycleOnCreated) before it opens it. A
+// later start with no position is a restart before the first ack, which is
+// refused if the slot is gone (#558).
+func openAsConduit(ctx context.Context, src sdk.Source, cfg config.Config, run int, pos opencdc.Position) error {
+	if run == 1 {
+		if err := src.LifecycleOnCreated(ctx, cfg); err != nil {
+			return fmt.Errorf("lifecycle on created: %w", err)
+		}
+	}
+	if err := src.Open(ctx, pos); err != nil {
+		return fmt.Errorf("open: %w", err)
+	}
+	return nil
+}
+
 func appendAndAck(ctx context.Context, src sdk.Source, ledger *Ledger, run int, table string, rec opencdc.Record) {
 	entry, err := buildLedgerEntry(run, table, rec)
 	if err != nil {

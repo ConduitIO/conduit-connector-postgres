@@ -58,6 +58,31 @@ type Source struct {
 	// remembers the (table, column) pairs already warned about, for the life
 	// of the source. Built by jsonPolicy.
 	json *types.JSONPolicy
+	// created is set by LifecycleOnCreated: Conduit is starting this
+	// connector for the first time. Conduit calls it once per connector,
+	// on the plugin it then opens.
+	created bool
+}
+
+// assumeFirstStart is a test seam, false in production. This package's tests
+// open many new sources without the LifecycleOnCreated call Conduit makes
+// first, and set it in TestMain; the tests of the refusal clear it.
+var assumeFirstStart bool
+
+// LifecycleOnCreated records that this is the connector's first start. An
+// Open with no position that does not follow it is a restart before the
+// first acknowledgement, and a missing slot is then refused
+// (logrepl.CodeStartPositionLost).
+func (s *Source) LifecycleOnCreated(context.Context, config.Config) error {
+	s.created = true
+	return nil
+}
+
+// notFirstStart reports a start with no position (and no Debezium import)
+// that Conduit did not announce as the connector's first: a restart before
+// the first ack.
+func (s *Source) notFirstStart(pos opencdc.Position, imp *dbzoffset.Import) bool {
+	return len(pos) == 0 && imp == nil && !s.created && !assumeFirstStart
 }
 
 func (s *Source) Config() sdk.SourceConfig {
@@ -201,6 +226,7 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 		// The connector ID is what proves later that this connector
 		// created its slot and publication (#557).
 		cfg.OwnerID = sdk.ConnectorIDFromContext(ctx)
+		cfg.NotFirstStart = s.notFirstStart(pos, imp)
 		cfg.SchemaDriftPolicy = driftPolicy
 		cfg.Debezium = dbz
 		i, err := logrepl.NewCombinedIterator(ctx, s.pool, cfg)

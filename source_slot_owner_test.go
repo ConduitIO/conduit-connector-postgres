@@ -73,6 +73,17 @@ func (s *slotOwnerSource) open(ctx context.Context, t *testing.T) error {
 	return s.src.Open(s.ctx(ctx), s.pos)
 }
 
+// openFirst is open for the connector's first start: Conduit calls
+// LifecycleOnCreated on the plugin before it opens it.
+func (s *slotOwnerSource) openFirst(ctx context.Context, t *testing.T) error {
+	t.Helper()
+	is := is.New(t)
+	s.src = NewSource()
+	is.NoErr(sdk.Util.ParseConfig(ctx, s.cfg, s.src.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(s.src.LifecycleOnCreated(s.ctx(ctx), s.cfg))
+	return s.src.Open(s.ctx(ctx), s.pos)
+}
+
 func (s *slotOwnerSource) teardown(ctx context.Context, t *testing.T) {
 	t.Helper()
 	if s.src != nil {

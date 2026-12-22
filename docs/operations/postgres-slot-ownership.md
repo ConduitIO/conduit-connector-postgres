@@ -110,3 +110,49 @@ hand with a `publish` list; or a `tables` setting that gained a table the public
   when its slot's position was written: a publication created later makes Postgres skip the earlier WAL of its tables.
 - Or, if nothing else uses the publication, drop it (`DROP PUBLICATION "<publication>"`) before a new connector's
   first start.
+
+## `postgres.source.start_position_lost`
+
+### Symptom
+
+A source refuses to start with `postgres.source.start_position_lost` (path `logrepl.slotName`).
+
+### Diagnosis
+
+The source has no saved position, Conduit did not announce the start as the connector's first (`LifecycleOnCreated`),
+and the replication slot does not exist. One of these happened:
+
+- the first run created the slot and stopped before any record was acknowledged, and the slot was dropped since (by
+  hand, by a script, or invalidated and removed);
+- `logrepl.slotName` was changed after the first start;
+- the first start failed before it created the slot (a missing table, a publication mismatch). Nothing was lost then,
+  but the source cannot tell this case from the others.
+
+Check `pg_replication_slots` for the slot name, and the source's earlier logs for `Logical replication started`.
+
+### Remediation
+
+- If `logrepl.slotName` was changed, set it back.
+- Otherwise recreate the source connector (API: delete the connector and create it again; pipeline config file: give
+  the connector a new `id`). The new connector starts as new: with `snapshotMode: initial` it snapshots again, and rows
+  deleted upstream since the first start stay at the destination. With `snapshotMode: never` changes since the first
+  start are not delivered.
+
+## `postgres.source.slot_lost`
+
+### Symptom
+
+A running source stops with `postgres.source.slot_lost`: its replication slot was dropped while it streamed from it.
+
+### Diagnosis
+
+Dropping an active slot terminates its walsender first (`pg_terminate_backend`, then `pg_drop_replication_slot`).
+Find what did it: `logrepl.autoCleanup` of another connector configured with the same slot name on a version before
+v0.28.5, an operator, or a maintenance script. The server log shows the terminated walsender.
+
+### Remediation
+
+Stop whatever drops the slot. The restart is refused (`postgres.source.slot_wal_gap` with a saved position,
+`postgres.source.start_position_lost` without), because the changes the slot retained are gone: recreate the connector
+to snapshot again, or, with a saved position, accept the gap once with `logrepl.allowWALGap: true` and remove it after
+the first record is delivered.

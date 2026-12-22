@@ -142,6 +142,13 @@ func (s scenario) open(ctx context.Context, url string, pos opencdc.Position, ex
 	if err := sdk.Util.ParseConfig(ctx, cfg, src.Config(), postgres.Connector.NewSpecification().SourceParams); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if pos == nil {
+		// Each scenario opens with no position only for its first start,
+		// which Conduit announces with LifecycleOnCreated (#558).
+		if err := src.LifecycleOnCreated(ctx, cfg); err != nil {
+			return nil, fmt.Errorf("lifecycle on created: %w", err)
+		}
+	}
 	if err := src.Open(ctx, pos); err != nil {
 		_ = src.Teardown(context.Background())
 		return nil, err

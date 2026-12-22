@@ -99,6 +99,14 @@ type CDCConfig struct {
 	// connector cannot prove it created, with a warning; refused otherwise
 	// with CodeSlotOwnedElsewhere (#557).
 	AllowSlotTakeover bool
+	// NotFirstStart is set by the source for a start with no saved position
+	// that the host did not announce as the connector's first start (Conduit
+	// calls LifecycleOnCreated once, before a new connector's first Open). A
+	// fresh start that then finds no slot is refused with
+	// CodeStartPositionLost: an earlier run streamed from a slot that is gone,
+	// and nothing it read was acknowledged. False keeps the plain fresh
+	// start, for callers that open the iterator directly.
+	NotFirstStart bool
 	// IdentityCheckTimeout bounds the slot identity check's peek (#442);
 	// zero means defaultIdentityCheckTimeout.
 	IdentityCheckTimeout time.Duration
@@ -116,6 +124,9 @@ type CDCIterator struct {
 	config  CDCConfig
 	sub     *internal.Subscription
 	handler *CDCHandler
+	// pool reads whether the slot still exists when the stream fails
+	// (streamError).
+	pool *pgxpool.Pool
 
 	// batchesCh is a channel shared between this iterator and a CDCHandler,
 	// to which the CDCHandler is sending batches of records.
@@ -286,6 +297,7 @@ func NewCDCIterator(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) (*CDCI
 	started = true
 	return &CDCIterator{
 		config:       c,
+		pool:         pool,
 		batchesCh:    batchesCh,
 		sub:          sub,
 		handler:      handler,
@@ -813,7 +825,7 @@ func (i *CDCIterator) nextRecordsBatchBlocking(ctx context.Context) ([]opencdc.R
 		return nil, ctx.Err()
 	case <-i.sub.Done():
 		if err := i.sub.Err(); err != nil {
-			return nil, fmt.Errorf("logical replication error: %w", err)
+			return nil, i.streamError(err)
 		}
 		if err := ctx.Err(); err != nil {
 			// subscription is done because the context is canceled, we went
@@ -828,6 +840,39 @@ func (i *CDCIterator) nextRecordsBatchBlocking(ctx context.Context) ([]opencdc.R
 			Int("records", len(batch)).
 			Msg("CDCIterator.NextN received batch of records (blocking)")
 		return batch, nil
+	}
+}
+
+// CodeSlotLost: the stream stopped and its replication slot no longer
+// exists: it was dropped while the source streamed from it.
+const CodeSlotLost Code = "postgres.source.slot_lost"
+
+// slotLostCheckTimeout bounds the read of whether the slot still exists.
+const slotLostCheckTimeout = 5 * time.Second
+
+// streamError is the error of a stream that stopped with err. When the slot
+// is gone it is CodeSlotLost: dropping an active slot terminates its
+// walsender first, which the stream sees only as a server error (SQLSTATE
+// 57P01, "terminating connection due to administrator command"). A slot that
+// exists, or a check that cannot tell, leaves err as it is: the stream stops
+// either way.
+func (i *CDCIterator) streamError(err error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), slotLostCheckTimeout)
+	defer cancel()
+	st, checkErr := internal.ReadSlotHolder(ctx, i.pool, i.config.SlotName)
+	if checkErr != nil || st.Exists {
+		return fmt.Errorf("logical replication error: %w", err)
+	}
+	return &SlotError{
+		Code: CodeSlotLost,
+		Path: slotNamePath,
+		Message: fmt.Sprintf("replication slot %q was dropped while this source streamed from it (%v). The changes it "+
+			"retained past the last acknowledged position are gone, so the source stops; a restart is refused for the "+
+			"same reason (postgres.source.slot_wal_gap, or postgres.source.start_position_lost before the first "+
+			"acknowledgement)", i.config.SlotName, err),
+		Fix: "Find out what dropped the slot (an operator, a script, another connector's delete) and stop it. Then " +
+			"recreate the source connector to snapshot the tables again, or, if the changes in the gap are not needed, " +
+			"start once with `logrepl.allowWALGap: true` and remove it after the first record was delivered",
 	}
 }
 
@@ -857,7 +902,7 @@ func (i *CDCIterator) nextRecordsBatch(ctx context.Context) ([]opencdc.Record, e
 		return nil, ctx.Err()
 	case <-i.sub.Done():
 		if err := i.sub.Err(); err != nil {
-			return nil, fmt.Errorf("logical replication error: %w", err)
+			return nil, i.streamError(err)
 		}
 		if err := ctx.Err(); err != nil {
 			// Return what we have with the context error

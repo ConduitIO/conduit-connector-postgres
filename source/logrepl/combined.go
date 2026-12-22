@@ -111,6 +111,9 @@ type Config struct {
 	// slot that exists (#557). See CDCConfig.
 	OwnerID           string
 	AllowSlotTakeover bool
+	// NotFirstStart: the source opens with no saved position and the host
+	// did not say this is the connector's first start. See CDCConfig.
+	NotFirstStart bool
 	// IdentityCheckTimeout and BeaconFailureTimeout tune the slot identity
 	// (#442); zero means the default. See CDCConfig.
 	IdentityCheckTimeout time.Duration
@@ -423,6 +426,7 @@ func (c *CombinedIterator) initCDCIterator(ctx context.Context, pos position.Pos
 		AllowUnverifiedSlot:  c.conf.AllowUnverifiedSlot,
 		OwnerID:              c.conf.OwnerID,
 		AllowSlotTakeover:    c.conf.AllowSlotTakeover,
+		NotFirstStart:        c.conf.NotFirstStart,
 		IdentityCheckTimeout: c.conf.IdentityCheckTimeout,
 		BeaconFailureTimeout: c.conf.BeaconFailureTimeout,
 		JSON:                 c.conf.JSON,

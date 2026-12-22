@@ -1,0 +1,65 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package logrepl
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/conduitio/conduit-connector-postgres/test"
+	"github.com/matryer/is"
+)
+
+// A slot dropped while the source streams stops the read with
+// CodeSlotLost, not only the server's "terminating connection" error.
+func TestCDCIterator_SlotDroppedMidRun_SlotLost(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	table := test.SetupEmptyTestTable(ctx, t, conn)
+	pool := test.ConnectPool(ctx, t, url)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+	i, err := NewCDCIterator(ctx, pool, CDCConfig{
+		Tables: []string{table}, TableKeys: map[string]string{table: "id"},
+		PublicationName: table, SlotName: table, BatchSize: 2, OwnerID: "conn-a",
+	})
+	is.NoErr(err)
+	t.Cleanup(func() { _ = i.Teardown(context.Background()) })
+	is.NoErr(i.StartSubscriber(ctx))
+	waitForTest(t, "stream started", i.subscriberReady)
+
+	// What an operator does to drop a slot in use: end its walsender, then
+	// drop it before the source reconnects (it never does).
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, _ = conn.Exec(ctx, "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = $1 AND active", table)
+		if _, err := conn.Exec(ctx, "SELECT pg_drop_replication_slot($1)", table); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("could not drop the slot")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	_, err = i.NextN(rctx, 1)
+	is.True(err != nil)
+	is.Equal(CodeOf(err), CodeSlotLost)
+}

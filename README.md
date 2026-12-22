@@ -312,8 +312,31 @@ copied to a standby before Postgres 17, or without `failover=true`). The connect
 does not carry on from there. It refuses to start with the error code
 `postgres.source.slot_wal_gap`, which names the slot, the position the pipeline
 stopped at and the WAL position a new slot would start at. The same applies to a
-position saved during an initial snapshot. A pipeline with no position (a fresh
-start) creates its slot as usual.
+position saved during an initial snapshot.
+
+A pipeline with no position creates its slot only on the connector's **first start**.
+Conduit saves a position only when a record is acknowledged, so a pipeline that stopped
+before its first acknowledgement (a destination that failed from the start, a crash, a
+deploy) restarts with no position, on the slot its first start created. Since v0.28.5, if
+that slot is gone, the source refuses to start with `postgres.source.start_position_lost`
+(path `logrepl.slotName`) instead of creating a new slot at the current WAL: that would
+skip everything the first run read but did not deliver and every change made while no slot
+existed, and a snapshot would not bring back rows deleted in the meantime. The source tells
+a first start from a restart by Conduit's lifecycle call: Conduit calls the connector's
+`LifecycleOnCreated` once, before a new connector's first start, and not on a restart.
+To continue, recreate the source connector (for a pipeline config file, give the connector
+a new `id`), which starts it as new and accepts that changes since the first start may be
+missing; or, if `logrepl.slotName` was changed, set it back. The refusal also covers a
+first start that failed before it created the slot (a wrong table, a publication
+mismatch), which lost nothing: the source cannot tell the two apart, so recreate the
+connector after fixing the cause. A host that opens the source without the lifecycle call
+(an embedder using the SDK directly, or a Conduit version without lifecycle events) must
+call `LifecycleOnCreated` before a new source's first `Open`, or every such start whose slot
+does not exist yet is refused.
+
+While a source streams, a slot dropped under it (dropping an active slot terminates its
+connection first) stops the read with `postgres.source.slot_lost`, and the restart is
+refused as above.
 
 To recover, first check that `logrepl.slotName` is the name the pipeline has
 always used. Then re-snapshot: stop the pipeline, delete the source connector and
