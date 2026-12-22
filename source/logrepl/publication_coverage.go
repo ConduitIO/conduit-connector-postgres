@@ -119,7 +119,7 @@ func checkPublicationCoverage(ctx context.Context, pool *pgxpool.Pool, c CDCConf
 			Message: fmt.Sprintf("publication %q does not publish %s, so Postgres drops those changes of its tables before "+
 				"the source sees them, with no error", c.PublicationName, strings.Join(skipped, ", ")),
 			Fix: fmt.Sprintf("Make it publish every operation: `ALTER PUBLICATION %s SET (publish = 'insert, update, delete, truncate')`, "+
-				"then start the source again", pgx.Identifier{c.PublicationName}.Sanitize()),
+				"then start the source again. %s", pgx.Identifier{c.PublicationName}.Sanitize(), firstStartRefusalNote),
 		}
 	}
 
@@ -180,6 +180,6 @@ func newPublicationMismatchError(c CDCConfig, missing []string) *SlotError {
 			"that are not streamed; re-snapshot if the destination needs them). Or, for a source that has not saved a "+
 			"position yet, set `%s` to a name no other source uses, and the connector creates a publication for exactly "+
 			"its tables. If nothing else uses this publication, you can also drop it (DROP PUBLICATION %s) and start "+
-			"again", pgx.Identifier{c.PublicationName}.Sanitize(), publicationNamePath, pgx.Identifier{c.PublicationName}.Sanitize()),
+			"again. %s", pgx.Identifier{c.PublicationName}.Sanitize(), publicationNamePath, pgx.Identifier{c.PublicationName}.Sanitize(), firstStartRefusalNote),
 	}
 }

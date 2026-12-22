@@ -262,7 +262,7 @@ func newSlotOwnedElsewhereError(c CDCConfig, reason string) *SlotError {
 			"(lower-case letters, digits and underscores), and `%s` to a publication name of its own, then start it again. "+
 			"If the slot is left over and nothing uses it any more, drop it (SELECT pg_drop_replication_slot('%s')) and start "+
 			"again. Only if you are certain this source should take over the slot and nothing else uses it, start once "+
-			"with `logrepl.allowSlotTakeover: true` and remove the setting afterwards", publicationNamePath, c.SlotName),
+			"with `logrepl.allowSlotTakeover: true` and remove the setting afterwards. %s", publicationNamePath, c.SlotName, firstStartRefusalNote),
 	}
 }
 
@@ -486,3 +486,12 @@ func shortTag(tag string) string {
 	}
 	return tag
 }
+
+// firstStartRefusalNote ends the fix of a refusal that can stop a source's
+// first start before its slot exists (review N2 on #558). Conduit announces
+// the first start (LifecycleOnCreated) once, before an Open that may then
+// fail: the next start is not announced, finds no slot, and is refused with
+// CodeStartPositionLost although nothing was lost.
+const firstStartRefusalNote = "If this was the source connector's first start, recreate the connector after the fix " +
+	"instead of starting it again: a source that never saved a position and has no slot is refused on every later " +
+	"start (postgres.source.start_position_lost), since it cannot tell a failed first start from a lost slot"
