@@ -300,6 +300,40 @@ Since v0.28.5 the connector fails closed instead:
   lists on a publication you created are honoured as your choice: the connector does not
   check them, and Postgres streams only the rows and columns they select.
 
+Two residual risks of the owner tag, accepted by the maintainers for v0.28.5:
+
+- **Same connector ID in two Conduit instances.** The tag is derived from the Conduit
+  connector ID, and a pipeline provisioned from a config file has a deterministic ID
+  (`<pipeline>:<connector>`). Two Conduit instances that run the same pipeline file
+  against one database with the same slot name compute the same tag, so the second
+  instance's first start takes over the first instance's stopped slot, and either
+  instance's delete can drop it. The other instance's next restart is then refused (the
+  slot identity check, #442), so it is not silent, but changes are consumed by the wrong
+  instance. Give each instance its own `logrepl.slotName` and `logrepl.publicationName`.
+- **Forged owner tags.** The tag is a hash of the connector ID, not a secret, and it is
+  not authenticated. Any role that can call `pg_logical_emit_message` (Postgres grants it
+  to `PUBLIC`) and knows or guesses another connector's ID can write a message that names
+  that connector as the slot's owner, so that connector's delete drops the slot. The role
+  needs no `REPLICATION` attribute. Mitigation: revoke the function from `PUBLIC` and grant
+  it only to the connector's role. The signatures differ by version (checked on 13.x,
+  14.x, 16.16, 17.5 and 18.7):
+
+  ```sql
+  -- Postgres 13 to 16
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text) FROM PUBLIC;
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, bytea) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text) TO <connector role>;
+  -- Postgres 17 and later
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) FROM PUBLIC;
+  REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, bytea, boolean) FROM PUBLIC;
+  GRANT EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) TO <connector role>;
+  ```
+
+  The connector writes only the `text` variant; a superuser keeps both. It logs
+  `postgres.source.slot_beacon_public` at start while `PUBLIC` can still call it. A
+  forged message can also make a slot unprovable (its delete then keeps it, and a fresh
+  start refuses it); that direction fails closed.
+
 #### Resuming after the replication slot was lost
 
 The slot is what keeps Postgres from discarding the changes the pipeline has not
@@ -416,8 +450,9 @@ What it needs and what it costs:
   a replaced slot is refused. Treat the position store as sensitive. A beacon holds no
   row data and no configuration.
 - Hardening: `pg_logical_emit_message` lets any role that can connect write messages into
-  the WAL. Consider `REVOKE EXECUTE ON FUNCTION <signature above> FROM PUBLIC` together
-  with the `GRANT` to the connector's role; the connector logs
+  the WAL, including forged slot owner tags (see "Forged owner tags" above). Revoke both
+  variants from `PUBLIC` (the `text` and the `bytea` one, with the statements above for
+  your version) together with the `GRANT` to the connector's role; the connector logs
   `postgres.source.slot_beacon_public` at start while PUBLIC still has it.
 - **Who can read the key.** Records carry their positions, Conduit hands them to
   destinations, and its API returns the source's position (`sourceState.position`). So

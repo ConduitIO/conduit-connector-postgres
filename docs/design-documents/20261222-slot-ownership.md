@@ -185,6 +185,23 @@ is refused and a delete keeps the slot.
   certifies only what an earlier beacon of the run did (the last received `r`, or the
   stamp's), so it vouches for nothing new under the slot identity rules. Its failure is
   logged; the cost is a kept slot at delete.
+
+  Why it cannot widen what the identity check accepts (open item 3 of review round 1):
+  the check accepts a slot at `confirmed_flush_lsn` C only if the slot decodes a beacon
+  with this identity's MAC and `r >= C` (`verifyBeacon`). The mark carries
+  `r_m = max(cap, preStreamLimit)`, capped at its own insert position. Each of the two is
+  the `r` of an earlier beacon B0 of the same run, identity and slot: `preStreamLimit` is
+  the stamp's, which every start writes before streaming (or the start fails, or
+  `VerifyHeld` writes it once the stream holds the slot), and `cap` is the `r` of a beacon
+  the stream already delivered back. B0 was written while the run held the slot (Emit's
+  guard), so the slot decodes every transaction that commits after its own
+  `confirmed_flush_lsn`; B0 commits after its insert position `l0 >= r0`. For any C the
+  mark vouches for, `C <= r_m = r0 <= l0 < commit(B0)`, so the slot still decodes B0, which
+  vouches for C already. The set of accepted C is therefore the same with or without the
+  mark. If the stamp was deferred to `VerifyHeld` and failed there, the mark goes only into
+  the slot this run's walsender holds (`checkHeld` by PID and `backend_start`); a slot
+  that replaced it has `confirmed_flush_lsn > preStreamLimit = r_m`, so the mark does
+  not vouch for it.
 - `internal.FindSlotOwner` peeks the slot from its `confirmed_flush_lsn` to the end of the
   WAL and returns the tag of the **last** beacon that names this slot. Last, so that a
   takeover moves ownership: after `allowSlotTakeover`, the previous owner's delete finds
@@ -222,7 +239,11 @@ it is recreated, decodes nothing of what changed in between. Otherwise dropped.
 | --- | --- |
 | `logrepl-fresh-start-slot-not-owned-refused` | `TestSlotOwner_TwoSourcesDefaultSlot_SecondRefused`, `TestSlotOwner_ForeignInactiveSlot_RefusedThenTakenOver` |
 | `logrepl-create-new-slot-exclusive` | `TestSlotOwner_SlotCreatedAfterCheck_Refused` |
-| `logrepl-cleanup-slot-not-owned-kept` | `TestSlotOwner_DeleteSecondSource_KeepsFirstSlot`, `Test_Cleanup_ForeignSlot_Kept` |
+| `logrepl-cleanup-slot-not-owned-kept` (one condition, `mine == "" \|\| owner != mine`, since review F2) | `TestSlotOwner_DeleteSecondSource_KeepsFirstSlot`, `Test_Cleanup_ForeignSlot_Kept`, `Test_Cleanup_NoConnectorID_UnmarkedSlot_Kept` |
+| `logrepl-resume-foreign-slot-refused` (review F3) | `TestSlotOwner_ResumeOnOtherSourcesSlot_Refused` |
+| `logrepl-publication-coverage-refused` (#511, review F1) | `TestPublicationCoverage_MissingTable_Refused`, `TestPublicationCoverage_RecreatedOnOtherTable_Refused` |
+| `logrepl-publication-skips-operation-refused` (#511) | `TestPublicationCoverage_SkipsDelete_Refused` |
+| `logrepl-start-position-lost-refused` | `TestStartPositionLost_SlotDroppedBeforeFirstAck_Refused`, `TestStartPositionLost_SnapshotMode_Refused` |
 | `logrepl-cleanup-publication-not-owned-kept` | `Test_Cleanup_ForeignPublication_Kept` |
 | `logrepl-cleanup-publication-in-use-kept` | `Test_Cleanup_PublicationWithOtherSlot_Kept` |
 | `logrepl-cleanup-waits-for-inactive-slot` (kept, new test) | `Test_Cleanup_WaitsForOwnHolderToRelease` |
@@ -244,8 +265,16 @@ it is recreated, decodes nothing of what changed in between. Otherwise dropped.
 | Slot dropped and recreated by another client under the same name | that slot holds no mark of the old owner: kept at delete, refused at a fresh start | as above |
 | Another client starts streaming between the delete's check and its drop | `pg_drop_replication_slot` fails on an active slot; the delete returns an error and drops nothing | error from `LifecycleOnDeleted` |
 | Another client drops and recreates the slot between the delete's check and its drop | the new slot is dropped | none (residual; a window of one round trip, requires a third party using this slot name) |
-| A role with database access forges a beacon message naming connector B as owner of A's slot | B's delete drops A's slot | none (residual: the tag is a hash of the connector ID, not a secret; the same role could drop the slot directly if it has `REPLICATION`) |
-| Two Conduit instances with the same connector ID on one database and slot | indistinguishable owners | none (residual; they already share the slot by configuration) |
+| A role with database access forges a beacon message naming connector B as owner of A's slot | B's delete drops A's slot | none. Residual, accepted by DeVaris on #558 (review F5): the tag is a hash of the connector ID, not a secret, and the role needs only EXECUTE on `pg_logical_emit_message` (PUBLIC by default), not `REPLICATION`. Mitigation in the README: revoke both variants from PUBLIC; `slot_beacon_public` warns at start while PUBLIC has it |
+| Two Conduit instances with the same connector ID on one database and slot (deterministic provisioned IDs, `<pipeline>:<connector>`) | indistinguishable owners: the second instance's fresh start takes over the first's stopped slot | the other instance's restart is refused (#442). Residual, accepted by DeVaris on #558 (review F4); the README tells operators to give each instance its own slot name |
+| Restart with no saved position (before the first ack) after the slot was dropped | refused before anything is created; every retry refused; recreate the connector | `postgres.source.start_position_lost` |
+| Same, `snapshotMode: initial` | refused (a new snapshot would not deliver the deletes in the gap) | `start_position_lost` |
+| First start failed before it created the slot, then restarted | refused although nothing was lost (indistinguishable from the case above) | `start_position_lost`; recreate the connector |
+| Host that does not call `LifecycleOnCreated` (embedder, Conduit without lifecycle events) | every new source whose slot does not exist yet is refused | `start_position_lost`; the host must call it before the first `Open` |
+| Conduit sends "created" again on a restart (engines affected by ConduitIO/conduit#3816) | the restart is taken for a first start: a missing slot is created as before | none here; fixed in Conduit (#3816/#3818) |
+| Slot dropped while the source streams | the read stops | `postgres.source.slot_lost`; the restart is refused (`slot_wal_gap` or `start_position_lost`) |
+| `logrepl.slotName` of a source with a position changed to another source's slot that has not moved past the position | refused | `slot_owned_elsewhere` (review F3); `allowSlotTakeover` overrides |
+| Kept or shared publication does not publish a configured table or an operation | refused at start | `postgres.source.publication_mismatch` (#511, review F1) |
 | Postgres 13 or a standby | fresh start on an existing slot refused; delete keeps the slot | `slot_owned_elsewhere`, `slot_kept` |
 | Peek slow (large backlog behind `confirmed_flush_lsn`) | fresh start: bounded by `logrepl.slotIdentity.checkTimeout`; delete: 2 minutes, then kept | `slot_kept` reason names the error |
 | Publication shared with another source's slot, or any other slot in the database | publication kept | `publication_kept` |
