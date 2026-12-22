@@ -563,7 +563,7 @@ specification:
       the pipeline runs stops it before any record under the new shape is emitted. Dropping and
       adding the same primary key counts. See "Primary Key Changed" below.
     - **An update that changes a key column** (of a single-column or a composite key) is two
-      records, from v0.29.0 on ([#553](https://github.com/ConduitIO/conduit-connector-postgres/issues/553)):
+      records, from v0.28.4 on ([#553](https://github.com/ConduitIO/conduit-connector-postgres/issues/553)):
       a `delete` of the old key, then a `create` of the new key. The delete is the one a `DELETE`
       of the old row would give (its `Before` is the old row under `REPLICA IDENTITY FULL`); the
       create carries the new row. Any destination that applies records by key, this connector's
@@ -581,7 +581,7 @@ specification:
         type outside integer, `numeric`, text, `uuid`, `bool`, `bytea`, date, time, timestamp,
         `interval`, enum types and domains over them (a float or array key). See "Update That
         Changes a Primary Key".
-      - **Records from v0.27.0 to v0.28.2** are one `update` with the old key in the metadata
+      - **Records from v0.27.0 to v0.28.3** are one `update` with the old key in the metadata
         fields `postgres.key.old` and `postgres.key.check`. The Postgres destination still
         applies them as before: it checks that the record's Key is the key the check was made
         for (`postgres.destination.old_key_mismatch`) and that the key column types match
@@ -591,7 +591,7 @@ specification:
       - **Transactions at the destination.** The Postgres destination writes the delete and the
         create in one transaction when they are in one batch, which is the usual case. When a
         batch ends between them, the row is absent until the next batch commits.
-      - **Rollback** to v0.28.2 from a position at such a delete delivers that key change again
+      - **Rollback** to v0.28.2 or v0.28.3 from a position at such a delete delivers that key change again
         as one update: a duplicate, never a gap. Key changes after it are emitted the old way.
     - **Partitioned tables.** A leaf partition's rows arrive under the leaf's own name and
       carry an empty key; see Limitations.
@@ -608,7 +608,7 @@ specification:
 
     A primary-key-changing `UPDATE` is delivered as a delete of the old key and a create of the
     new key, so every destination that applies records by key removes the old row (v0.27.0 to
-    v0.28.2 sent one update with the old key in `postgres.key.old`, which only the Postgres
+    v0.28.3 sent one update with the old key in `postgres.key.old`, which only the Postgres
     destination read, [#553](https://github.com/ConduitIO/conduit-connector-postgres/issues/553);
     before v0.27.0 even the Postgres destination kept the old row,
     [#386](https://github.com/ConduitIO/conduit-connector-postgres/issues/386)).
@@ -1590,7 +1590,7 @@ specification:
     resolved (a column that does not exist). Earlier versions stored these silently
     (`1` in a boolean column became `true`, `20261012` in a date column became a
     date, `5/2` in a `bytea` column became the bytes of `2.5`).
-  version: v0.28.3
+  version: v0.28.4
   author: Meroxa, Inc.
   source:
     parameters:
