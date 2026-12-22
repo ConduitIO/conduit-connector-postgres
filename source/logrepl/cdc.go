@@ -732,7 +732,11 @@ func (i *CDCIterator) StartSubscriber(ctx context.Context) error {
 
 	<-i.sub.Ready()
 	if err := i.sub.StartErr(); err != nil {
-		return fmt.Errorf("logical replication did not start: %w", err)
+		// The slot is not held between NewCDCIterator and here, which can be
+		// hours during a snapshot, so anyone can drop it (review N3 on #558).
+		// Coded like a slot lost mid-stream.
+		return i.slotLostOr(err, "before this source started streaming from it (during the snapshot, or between the "+
+			"start and the stream)", fmt.Errorf("logical replication did not start: %w", err))
 	}
 
 	sdk.Logger(ctx).Info().
@@ -872,19 +876,26 @@ const slotLostCheckTimeout = 5 * time.Second
 // exists, or a check that cannot tell, leaves err as it is: the stream stops
 // either way.
 func (i *CDCIterator) streamError(err error) error {
+	return i.slotLostOr(err, "while this source streamed from it", fmt.Errorf("logical replication error: %w", err))
+}
+
+// slotLostOr returns CodeSlotLost when the slot no longer exists, and
+// otherwise (the slot exists, or the check cannot tell) fallback. when says
+// when the slot was lost, for the message.
+func (i *CDCIterator) slotLostOr(err error, when string, fallback error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), slotLostCheckTimeout)
 	defer cancel()
 	st, checkErr := internal.ReadSlotHolder(ctx, i.pool, i.config.SlotName)
 	if checkErr != nil || st.Exists {
-		return fmt.Errorf("logical replication error: %w", err)
+		return fallback
 	}
 	return &SlotError{
 		Code: CodeSlotLost,
 		Path: slotNamePath,
-		Message: fmt.Sprintf("replication slot %q was dropped while this source streamed from it (%v). The changes it "+
+		Message: fmt.Sprintf("replication slot %q was dropped %s (%v). The changes it "+
 			"retained past the last acknowledged position are gone, so the source stops; a restart is refused for the "+
 			"same reason (postgres.source.slot_wal_gap, or postgres.source.start_position_lost before the first "+
-			"acknowledgement)", i.config.SlotName, err),
+			"acknowledgement)", i.config.SlotName, when, err),
 		Fix: "Find out what dropped the slot (an operator, a script, another connector's delete) and stop it. Then " +
 			"recreate the source connector to snapshot the tables again, or, if the changes in the gap are not needed, " +
 			"start once with `logrepl.allowWALGap: true` and remove it after the first record was delivered",

@@ -16,9 +16,11 @@ package logrepl
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-postgres/test"
 	"github.com/matryer/is"
 )
@@ -62,4 +64,50 @@ func TestCDCIterator_SlotDroppedMidRun_SlotLost(t *testing.T) {
 	_, err = i.NextN(rctx, 1)
 	is.True(err != nil)
 	is.Equal(CodeOf(err), CodeSlotLost)
+}
+
+// Review N3 on #558: the slot is not held during the snapshot, so it can be
+// dropped then. The snapshot finishes, and the hand-off to CDC stops the read
+// with CodeSlotLost, like a slot dropped mid-stream. Before, the server's
+// "replication slot ... does not exist" error came through with no code.
+func TestCombinedIterator_SlotDroppedDuringSnapshot_SlotLost(t *testing.T) {
+	is := is.New(t)
+	ctx := test.Context(t)
+	url, conn := coverageSetup(ctx, t)
+	pool := test.ConnectPool(ctx, t, url)
+	table := test.SetupTestTable(ctx, t, pool)
+	t.Cleanup(func() {
+		_ = forceCleanup(context.Background(), CleanupConfig{URL: url, SlotName: table, PublicationName: table})
+	})
+
+	it, err := NewCombinedIterator(ctx, pool, Config{
+		Position:        opencdc.Position{},
+		Tables:          []string{table},
+		TableKeys:       map[string]string{table: "id"},
+		PublicationName: table,
+		SlotName:        table,
+		OwnerID:         "test-connector",
+		WithSnapshot:    true,
+	})
+	is.NoErr(err)
+	t.Cleanup(func() { _ = it.Teardown(context.Background()) })
+	it.beforeHandoff = func() {
+		_, err := conn.Exec(ctx, "SELECT pg_drop_replication_slot($1)", table)
+		is.NoErr(err) // inactive during the snapshot
+	}
+
+	var readErr error
+	for deadline := time.Now().Add(30 * time.Second); readErr == nil && time.Now().Before(deadline); {
+		nctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		recs, err := it.NextN(nctx, 10)
+		cancel()
+		for _, r := range recs {
+			is.NoErr(it.Ack(ctx, r.Position))
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			readErr = err
+		}
+	}
+	is.True(readErr != nil)
+	is.Equal(CodeOf(readErr), CodeSlotLost)
 }
