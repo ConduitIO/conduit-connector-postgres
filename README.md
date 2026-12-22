@@ -287,6 +287,15 @@ Since v0.28.5 the connector fails closed instead:
   check for these warnings after deleting a source, and drop the slot once you know
   nothing uses it. Slots of sources deleted before they ever ran on v0.28.5, slots on
   Postgres 13 or a standby, and publications created before v0.28.5 are always kept.
+- A kept publication is not inert: a source created later with the same
+  `logrepl.publicationName` uses it as it is. Since v0.28.5 a source refuses to start
+  when its publication exists and does not publish every configured table, or does not
+  publish INSERT, UPDATE and DELETE, with `postgres.source.publication_mismatch` (#511):
+  Postgres would stream nothing of those tables and the source would see no change,
+  with no error. A publication that publishes more tables than configured (a superset,
+  `FOR ALL TABLES`, `FOR TABLES IN SCHEMA`) is accepted, as before. Row filters and column
+  lists on a publication you created are honoured as your choice: the connector does not
+  check them, and Postgres streams only the rows and columns they select.
 
 #### Resuming after the replication slot was lost
 
@@ -545,11 +554,17 @@ connector's settings is an update that keeps the position: remove the connector 
 file, or give it a new `id`. Every row is delivered again, so the
 destination must tolerate duplicates (an upsert or keyed destination does). With
 `logrepl.autoCleanup: true` (the default), deleting the connector drops the replication
-slot and publication it created, and the new connector creates them. With `false`, or for
-a slot the delete cannot prove the connector created (it logs `postgres.cleanup.slot_kept`),
-they stay, and the new connector refuses the old slot with
-`postgres.source.slot_owned_elsewhere`: drop it first, or give the new connector its own
-`logrepl.slotName`.
+slot and publication it created, when it can prove it created them, and the new connector
+creates them. With `false`, or for a slot the delete cannot prove the connector created (it
+logs `postgres.cleanup.slot_kept`), they stay, and the new connector refuses the old slot
+with `postgres.source.slot_owned_elsewhere`: drop it first, or give the new connector its own
+`logrepl.slotName`. A publication is also kept while any logical replication slot remains
+in the database, and always when it was created before v0.28.5 (it logs
+`postgres.cleanup.publication_kept`). If the kept publication does not publish every table
+the new connector is configured with (the usual reason to re-snapshot is an added table), the
+new connector refuses to start with `postgres.source.publication_mismatch`: add the tables
+(`ALTER PUBLICATION <name> ADD TABLE <table>`), drop the publication, or give the new
+connector its own `logrepl.publicationName`.
 
 ### Table Names and `opencdc.collection`
 

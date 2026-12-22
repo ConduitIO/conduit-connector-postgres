@@ -253,7 +253,17 @@ logged with the reason and the statement that drops it.
   same slot name, and deletes the upgraded source (slot dropped).
 - **Upgrade, a pipeline deleted before it ever ran on v0.28.5:** its slot has no mark and
   is kept, with the drop statement. Publications created before v0.28.5 have no tag and are
-  kept (harmless: a publication retains nothing).
+  kept. That is not harmless (review F1 on #558): a later source with the same publication
+  name used it as it was, whatever tables it published (#511), and received no change of a
+  table it did not publish. This PR closes that: a start refuses an existing publication that
+  does not publish every configured table, or INSERT, UPDATE and DELETE, with
+  `postgres.source.publication_mismatch` (`checkPublicationCoverage`, guards
+  `logrepl-publication-coverage-refused` and `logrepl-publication-skips-operation-refused`).
+  The rule is "at least": a superset, `FOR ALL TABLES` or `FOR TABLES IN SCHEMA` publication
+  is accepted, since the source names extra tables' records `<schema>.<table>` and loses
+  nothing. Partitioned tables count as covered when they, an ancestor, or all their leaf
+  partitions are published. Row filters and column lists are not checked: on a publication
+  the user created they are the user's choice.
 - **Upgrade, a fresh start on a slot left behind** (a deleted and recreated connector,
   `logrepl.autoCleanup: false`, a slot created by hand): refused, and the README's
   re-snapshot procedures now say to drop the old slot or use the opt-in once.

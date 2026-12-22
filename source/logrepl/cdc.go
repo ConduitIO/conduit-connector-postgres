@@ -1146,14 +1146,23 @@ func newCDCIteratorHandler(ctx context.Context, pool *pgxpool.Pool, c CDCConfig,
 // slot's start makes pgoutput skip the earlier WAL of its tables. The
 // preflight checked that it exists and covers the tables. An existing
 // publication is used as it is, so it can stream tables that are not in
-// c.Tables (see CDCHandler.tableName). It must publish TRUNCATE unless
+// c.Tables (see CDCHandler.tableName), but it must publish every change of
+// c.Tables (checkPublicationCoverage, #511). It must publish TRUNCATE unless
 // logrepl.allowTruncateSkip (checkPublicationTruncate), in import mode too.
 func ensurePublication(ctx context.Context, pool *pgxpool.Pool, c CDCConfig) error {
 	if err := createPublicationIfMissing(ctx, pool, c); err != nil {
 		return err
 	}
 	// Whoever created it, it must publish TRUNCATE (#344).
-	return checkPublicationTruncate(ctx, pool, c)
+	if err := checkPublicationTruncate(ctx, pool, c); err != nil {
+		return err
+	}
+	if c.Import != nil {
+		// The import preflight checked the tables (postgres.import.publication_mismatch).
+		return nil
+	}
+	// Whoever created it, it must publish every change of c.Tables (#511).
+	return checkPublicationCoverage(ctx, pool, c)
 }
 
 // createPublicationIfMissing creates the publication for c.Tables unless it

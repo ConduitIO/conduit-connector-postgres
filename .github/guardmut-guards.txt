@@ -79,6 +79,8 @@ logrepl-legacy-slot-refused
 logrepl-message-hook-error
 logrepl-newcdc-stops-handler
 logrepl-owner-mark-at-stop
+logrepl-publication-coverage-refused
+logrepl-publication-skips-operation-refused
 logrepl-publication-skips-truncate-refused
 logrepl-slot-invalidated-refused
 logrepl-teardown-releases-flush

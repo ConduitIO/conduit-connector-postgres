@@ -59,7 +59,9 @@ The warning gives the reason and the statement that drops the object.
   - another client created the slot.
 - **Slot kept on Postgres 13 or a standby**: these servers can never prove ownership, so every slot is kept.
 - **Publication kept**: either the connector did not create it (publications created before v0.28.5 carry no tag), or
-  a logical replication slot remains in the database that may stream from it.
+  a logical replication slot remains in the database that may stream from it. A source created later with the same
+  `logrepl.publicationName` uses it; if it does not publish that source's tables, the source refuses to start with
+  `postgres.source.publication_mismatch` (see below).
 
 ### Remediation
 
@@ -71,4 +73,40 @@ SELECT pg_drop_replication_slot('<slot>');
 DROP PUBLICATION "<publication>";
 ```
 
-A publication retains nothing. Dropping one that a running source still uses stops that source.
+A publication retains no WAL, but it is not inert: a source created later with the same `logrepl.publicationName`
+uses it (see `postgres.source.publication_mismatch` below). Dropping one that a running source still uses stops that
+source.
+
+## `postgres.source.publication_mismatch`
+
+### Symptom
+
+A source refuses to start with `postgres.source.publication_mismatch` (path `logrepl.publicationName`). The message
+names the configured tables the publication does not publish (`<table> (does not exist)` for a table that is not
+there), or the operations (INSERT, UPDATE, DELETE) it does not publish.
+
+### Diagnosis
+
+The connector creates its publication only when none of that name exists, and otherwise uses the existing one. Find
+out what it publishes:
+
+```sql
+SELECT pubname, puballtables, pubinsert, pubupdate, pubdelete, pubtruncate, pubviaroot
+FROM pg_publication WHERE pubname = '<publication>';
+SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = '<publication>';
+```
+
+Usual causes: a publication kept by the delete of an earlier connector (`postgres.cleanup.publication_kept`), often
+during a re-snapshot after a table was added; a publication shared with another source on other tables; one made by
+hand with a `publish` list; or a `tables` setting that gained a table the publication does not publish.
+
+### Remediation
+
+- Add the tables: `ALTER PUBLICATION "<publication>" ADD TABLE <table>, ...`. Changes made to them before this are
+  not streamed: if the destination needs them, re-snapshot.
+- Or publish every operation: `ALTER PUBLICATION "<publication>" SET (publish = 'insert, update, delete, truncate')`.
+- Or, for a source with no saved position, set `logrepl.publicationName` to a name no other source uses; the connector
+  creates a publication for exactly its tables. A source with a saved position must keep a publication that existed
+  when its slot's position was written: a publication created later makes Postgres skip the earlier WAL of its tables.
+- Or, if nothing else uses the publication, drop it (`DROP PUBLICATION "<publication>"`) before a new connector's
+  first start.
