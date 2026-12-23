@@ -30,7 +30,7 @@ jobs:
       resolved-identity: ${{ steps.publish.outputs.resolved-identity }}
       hashes: ${{ steps.hash.outputs.hashes }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       # The Action uploads signed assets with `gh release upload` (no create),
       # so the release must exist first. release.yml (GoReleaser) also creates
@@ -94,7 +94,7 @@ jobs:
       id-token: write   # this job's own cosign identity must resolve the same as build's
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Open/update the index-repo PR
         uses: ConduitIO/connector-publish-action@19f3f9e2e6bcd04c6054ccf11e93d144b07a0417 # v1.0.8
